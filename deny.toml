@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cargo-deny configuration for Gimbal Text, copied from Gimbal Files at
+# 7a56702 and adjusted for this workspace. Every license below is compatible
+# with GPL-3.0-or-later and is the set the dependency tree actually uses.
+
+[graph]
+targets = []
+
+[advisories]
+# On by default: check the RustSec database for every crate in Cargo.lock.
+
+[licenses]
+allow = [
+    "GPL-3.0-or-later",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "ISC",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+# Only gt-ui may touch the toolkit. gt-core stays UI-agnostic (no GTK, no
+# GtkSourceView), and gt-save-root is a plain root-write helper. cargo-deny
+# checks wrappers against direct parents, so each toolkit crate lists the
+# crates that sit directly above it in the graph.
+deny = [
+    { crate = "gtk4", wrappers = ["gt-ui", "libadwaita", "sourceview5"], reason = "only gt-ui may use GTK" },
+    { crate = "gtk4-sys", wrappers = ["gtk4", "libadwaita-sys", "sourceview5-sys"], reason = "only gt-ui may use GTK" },
+    { crate = "gdk4-wayland", wrappers = ["gt-ui"], reason = "only gt-ui may use GDK" },
+    { crate = "gdk4-wayland-sys", wrappers = ["gdk4-wayland"], reason = "only gt-ui may use GDK" },
+    { crate = "gdk4", wrappers = ["gsk4", "gtk4", "libadwaita", "sourceview5", "gdk4-wayland"], reason = "only gt-ui may use GDK" },
+    { crate = "gdk4-sys", wrappers = ["gdk4", "gsk4-sys", "gtk4-sys", "libadwaita-sys", "sourceview5-sys"], reason = "only gt-ui may use GDK" },
+    { crate = "gsk4", wrappers = ["gtk4"], reason = "only gt-ui may use GSK" },
+    { crate = "gsk4-sys", wrappers = ["gsk4", "gtk4-sys"], reason = "only gt-ui may use GSK" },
+    { crate = "libadwaita", wrappers = ["gt-ui"], reason = "only gt-ui may use libadwaita" },
+    { crate = "libadwaita-sys", wrappers = ["libadwaita"], reason = "only gt-ui may use libadwaita" },
+    { crate = "sourceview5", wrappers = ["gt-ui"], reason = "only gt-ui may use GtkSourceView" },
+    { crate = "sourceview5-sys", wrappers = ["sourceview5"], reason = "only gt-ui may use GtkSourceView" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

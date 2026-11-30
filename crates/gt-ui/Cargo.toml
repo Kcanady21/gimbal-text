@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "gt-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gimbal-text"
+path = "src/main.rs"
+
+[dependencies]
+gtk.workspace = true
+adw.workspace = true
+# sourceview5 is pinned here from M1a on, so Cargo.lock carries the one
+# release that matches gtk4 0.11 and every later part builds against it.
+sourceview5.workspace = true
+gdk4-wayland.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+gt-core.workspace = true
+
+[lints]
+workspace = true

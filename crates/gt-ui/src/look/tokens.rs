@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copied from gimbal-files 7a56702 crates/fm-ui/src/look/tokens.rs
+//! The one design-token table and the one colour-role table.
+//!
+//! Only the tokens Gimbal Text uses are kept; the file-manager-only sizes
+//! (grid cells, drive bars, sidebar, preview, pinned rows) were removed in
+//! M1a. The names and values that remain are unchanged.
+#![allow(dead_code)]
+
+// Spacing and common control sizes.
+pub const GAP_S: f64 = 8.0;
+pub const GAP_M: f64 = 16.0;
+pub const GAP_L: f64 = 24.0;
+pub const GAP_XL: f64 = 32.0;
+pub const GAP_2XL: f64 = 40.0;
+pub const CONTROL_H: f64 = 50.0;
+pub const HEADER_H: f64 = 96.0;
+pub const HEADER_INSET: f64 = 24.0;
+
+// Lines and corners.
+pub const LINE_HAIR: f64 = 1.0;
+pub const LINE_THIN: f64 = 2.0;
+pub const LINE_MID: f64 = 3.0;
+pub const RADIUS: f64 = 12.0;
+pub const RADIUS_PILL: f64 = 999.0;
+pub const RADIUS_ICON: f64 = 4.0;
+
+// The header's controls.
+pub const PILL_W: f64 = 270.0;
+pub const DEFAULT_W: i32 = 2560;
+pub const DEFAULT_H: i32 = 1440;
+
+// Type.
+pub const TEXT_TITLE: f64 = 32.0;
+pub const TEXT_ITEM: f64 = 22.0;
+pub const TEXT_CONTROL: f64 = 24.0;
+pub const TEXT_ROW: f64 = 20.0;
+pub const TEXT_MONO_ISH: f64 = 16.0;
+pub const TEXT_SMALL: f64 = 14.0;
+pub const TEXT_TINY: f64 = 12.0;
+
+// Icons.
+pub const ICON_TAB_CLOSE: f64 = 28.0;
+pub const ICON_NAV: f64 = 32.0;
+pub const ICON_HEADER_SMALL: f64 = 24.0;
+
+// Colour roles. Every colour is a theme colour or a GTK colour function of
+// one; no literal colour appears anywhere in the generated stylesheet.
+pub const BG: &str = "@window_bg_color";
+pub const FG: &str = "@window_fg_color";
+pub const OUTLINE: &str = "@accent_color";
+pub const RAISED: &str = "@card_bg_color";
+pub const RAISED_FG: &str = "@card_fg_color";
+pub const RECESSED: &str = "shade(@window_bg_color, 0.8)";
+pub const SELECTED: &str = "mix(shade(@window_bg_color, 0.8), @accent_color, 0.5)";
+pub const SELECTED_ACTIVE: &str = "mix(@card_bg_color, @accent_color, 0.5)";
+pub const FOCUS_RING: &str = "@accent_color";
+pub const HOVER: &str = "alpha(@window_fg_color, 0.1)";
+pub const ACTIVE: &str = "alpha(@window_fg_color, 0.2)";
+pub const HOVER_STRONG: &str = "alpha(@window_fg_color, 0.15)";
+pub const SELECTION: &str = "alpha(@accent_color, 0.35)";
+pub const PLACEHOLDER: &str = "alpha(@window_fg_color, 0.5)";
+pub const RULE: &str = "alpha(@window_fg_color, 0.3)";
+
+/// One token at the current scale, rounded to whole pixels. A non-zero token
+/// never becomes zero, so a border never disappears.
+pub fn scaled(token: f64, scale: f64) -> i32 {
+    let value = (token * scale).round() as i32;
+    if token > 0.0 { value.max(1) } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_tokens_keep_a_visible_pixel() {
+        assert_eq!(scaled(GAP_L, 0.5), 12);
+        assert_eq!(scaled(LINE_HAIR, 0.5), 1);
+        assert_eq!(scaled(GAP_2XL, 1.0), 40);
+        assert_eq!(scaled(0.0, 1.0), 0);
+    }
+
+    #[test]
+    fn the_kept_tokens_have_their_gimbal_files_values() {
+        let shared = [
+            (GAP_S, 8.0),
+            (GAP_M, 16.0),
+            (GAP_L, 24.0),
+            (GAP_XL, 32.0),
+            (GAP_2XL, 40.0),
+            (CONTROL_H, 50.0),
+            (HEADER_H, 96.0),
+            (HEADER_INSET, 24.0),
+            (LINE_THIN, 2.0),
+            (LINE_MID, 3.0),
+            (RADIUS, 12.0),
+            (RADIUS_PILL, 999.0),
+            (TEXT_TITLE, 32.0),
+            (TEXT_CONTROL, 24.0),
+            (TEXT_ROW, 20.0),
+            (ICON_TAB_CLOSE, 28.0),
+            (PILL_W, 270.0),
+            (ICON_NAV, 32.0),
+            (ICON_HEADER_SMALL, 24.0),
+        ];
+        for (value, expected) in shared {
+            assert_eq!(value, expected);
+        }
+        assert_eq!((DEFAULT_W, DEFAULT_H), (2560, 1440));
+        assert!(scaled(ICON_HEADER_SMALL, 1.0) < scaled(ICON_NAV, 1.0));
+    }
+}
