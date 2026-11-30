@@ -18,13 +18,19 @@ use crate::look::tokens::*;
 
 /// One rule per line, so the stylesheet can be read and diffed live.
 pub fn css(scale: f64, font: Option<&str>, opacity: f64) -> String {
-    css_impl(scale, font, None, opacity, false)
+    css_impl(scale, font, None, opacity, 1.0, false)
 }
 
 /// The shared stylesheet with the desktop's monospace family. `None` falls
 /// back to the generic `monospace` family, never a hard-coded face.
-pub fn css_with_mono(scale: f64, font: Option<&str>, mono: Option<&str>, opacity: f64) -> String {
-    css_impl(scale, font, mono, opacity, true)
+pub fn css_with_mono(
+    scale: f64,
+    font: Option<&str>,
+    mono: Option<&str>,
+    opacity: f64,
+    editor_zoom: f64,
+) -> String {
+    css_impl(scale, font, mono, opacity, editor_zoom, true)
 }
 
 fn css_impl(
@@ -32,6 +38,7 @@ fn css_impl(
     font: Option<&str>,
     mono: Option<&str>,
     opacity: f64,
+    editor_zoom: f64,
     use_mono: bool,
 ) -> String {
     let p = |token: f64| scaled(token, scale);
@@ -60,6 +67,9 @@ fn css_impl(
         p(TEXT_SMALL),
     );
     let (itc, inav, ismall) = (p(ICON_TAB_CLOSE), p(ICON_NAV), p(ICON_HEADER_SMALL));
+    let editor_size = scaled(TEXT_EDITOR * editor_zoom, scale);
+    let dot = p(GAP_S);
+    let status_h = p(STATUS_H);
     let pill_h = (p(CONTROL_H) - 2 * mid).max(1);
     let pill_w = (p(PILL_W) - 2 * gm - 2 * mid).max(1);
     let close_inner = (itc - 2 * thin).max(1);
@@ -89,7 +99,7 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-icon-button.float image {{ -gtk-icon-size: {ismall}px; }}
 .gl-icon-button.maximize image {{ -gtk-icon-size: {ismall}px; }}
 .gl-icon-button.close image {{ -gtk-icon-size: {ismall}px; }}
-.gl-strip {{ margin-right: {gxl}px; }}
+.gl-strip {{ margin-right: 0; }}
 .gl-pill {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {rp}px; background-color: {pill_bg}; color: {FG}; transition: background-color {hover_ms}ms; }}
 .gl-pill.tab {{ min-width: {pill_w}px; margin-bottom: {gs}px; }}
 .gl-pill.active {{ background-color: {pill_active}; color: {RAISED_FG}; }}
@@ -116,10 +126,24 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-title {{ font-size: {tt}px; color: {FG}; }}
 .gl-rule {{ min-height: {hair}px; background-color: {RULE}; }}
 .gl-mono, .gl-text {{ {mono_family} }}
-.gl-text {{ font-size: {tmono}px; }}",
+.gl-text {{ font-size: {tmono}px; }}
+.gl-editor {{ {mono_prefix}font-size: {editor_size}px; }}
+window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
+.gl-newtab {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; margin-right: {gs}px; }}
+.gl-tab-dot {{ min-width: {dot}px; min-height: {dot}px; border-radius: {rp}px; background-color: {OUTLINE}; margin-right: {gs}px; }}
+.gl-pill.accordion:hover {{ background-color: {pill_selected}; }}
+.gl-status {{ min-height: {status_h}px; padding: 0 {gm}px; }}
+.gl-status label {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
+.gl-status-bar {{ color: {FG}; }}
+.gl-menu-scroll, .gl-menu-scroll > viewport {{ background-color: transparent; }}",
         float_palette = FLOAT_PALETTE,
         mono_family = if use_mono {
             format!("font-family: {mono};")
+        } else {
+            String::new()
+        },
+        mono_prefix = if use_mono {
+            format!("font-family: {mono}; ")
         } else {
             String::new()
         },
@@ -143,6 +167,12 @@ pub fn window_button_width(scale: f64) -> i32 {
 /// padding and the right margin `.gl-icon-button.nav` gives it.
 pub fn nav_button_width(scale: f64) -> i32 {
     scaled(ICON_NAV, scale) + 2 * scaled(GAP_S, scale) + scaled(GAP_L, scale)
+}
+
+/// The outer width of the new-tab button after the strip: the small glyph,
+/// its horizontal padding and its two `gap-s` margins.
+pub fn new_tab_width(scale: f64) -> i32 {
+    scaled(ICON_HEADER_SMALL, scale) + 4 * scaled(GAP_S, scale)
 }
 
 /// M1a's fit rule: the ☰ button, the strip and the window buttons against the
@@ -266,11 +296,31 @@ mod tests {
 
     #[test]
     fn the_monospace_family_comes_from_the_shared_look() {
-        let mono = css_with_mono(1.0, None, Some("Fira Code"), PLAIN);
+        let mono = css_with_mono(1.0, None, Some("Fira Code"), PLAIN, 1.0);
         assert!(mono.contains(".gl-mono, .gl-text { font-family: \"Fira Code\"; }"));
+        assert!(mono.contains(".gl-editor { font-family: \"Fira Code\"; font-size: 16px; }"));
         assert!(mono.contains(".gl-text { font-size: 16px; }"));
         assert!(!css(1.0, None, PLAIN).contains("font-family"));
-        assert!(css_with_mono(1.0, None, None, PLAIN).contains("font-family: monospace;"));
+        assert!(css_with_mono(1.0, None, None, PLAIN, 1.0).contains("font-family: monospace;"));
+    }
+
+    #[test]
+    fn the_editor_is_see_through_and_scales_with_the_text_zoom() {
+        let plain = css(1.0, None, PLAIN);
+        for rule in [
+            "window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport { background-color: transparent; }",
+            ".gl-editor { font-size: 16px; }",
+            ".gl-tab-dot { min-width: 8px; min-height: 8px; border-radius: 999px; background-color: @accent_color;",
+            ".gl-status { min-height: 40px; padding: 0 16px; }",
+            ".gl-newtab { padding: 0 8px; min-width: 24px; min-height: 50px;",
+            ".gl-pill.accordion:hover { background-color: alpha(mix(shade(@window_bg_color, 0.8), @accent_color, 0.5), 0.85); }",
+        ] {
+            assert!(plain.contains(rule), "missing {rule:?}");
+        }
+        let zoomed = css_with_mono(1.0, None, Some("Iosevka"), PLAIN, 1.5);
+        assert!(zoomed.contains(".gl-editor { font-family: \"Iosevka\"; font-size: 24px; }"));
+        let half = css_with_mono(0.5, None, Some("Iosevka"), PLAIN, 1.0);
+        assert!(half.contains(".gl-editor { font-family: \"Iosevka\"; font-size: 8px; }"));
     }
 
     #[test]
@@ -288,6 +338,8 @@ mod tests {
         assert_eq!(window_button_width(0.5), 32);
         assert_eq!(nav_button_width(1.0), 72);
         assert_eq!(nav_button_width(0.5), 36);
+        assert_eq!(new_tab_width(1.0), 56);
+        assert_eq!(new_tab_width(0.5), 28);
         let plain = css(1.0, None, PLAIN);
         for rule in [
             ".gl-icon-button.winbtn { padding: 0 8px; min-width: 24px; min-height: 24px;",

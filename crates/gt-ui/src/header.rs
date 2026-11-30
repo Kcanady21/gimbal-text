@@ -1,34 +1,57 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copied from gimbal-files 7a56702 crates/fm-ui/src/header.rs
-//! The window's custom header: ☰, the tab strip and the desktop's window
-//! buttons.
+//! The window's custom header: ☰, the tab strip, the new-tab button and the
+//! desktop's window buttons.
 //!
-//! M1a draws one static pill. M1b makes the strip real (new/close/switch,
-//! drag to reorder, overflow); the window buttons and their platform rules
-//! are complete here.
+//! The strip is a `GtkFixed` like Gimbal Files': each pill sits at a pitch,
+//! drag reorder uses the same layout arithmetic, and when the tabs no longer
+//! fit the strip collapses to one "N tabs" pill with a popover list.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use gtk::gdk;
+use gtk::glib;
+use gtk::pango;
 use gtk::prelude::*;
 
 use crate::log;
+use crate::look::css;
 use crate::look::icons::{self, MockupIcon};
-use crate::look::tokens::{GAP_S, scaled};
+use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, PILL_W, scaled};
 use crate::platform;
-use crate::window::EditorWindow;
-use gt_core::command::Invocation;
+use crate::window::{EditorWindow, TabView};
+use gt_core::command::{Caller, Invocation};
+use gt_core::config::FOLLOW_DESKTOP;
+
+#[derive(Clone, Copy)]
+struct DragState {
+    index: usize,
+    start_x: f64,
+    start_y: f64,
+    base: f64,
+    to: usize,
+}
 
 pub struct Header {
     handle: gtk::WindowHandle,
     menu_button: gtk::Button,
+    new_tab: gtk::Button,
     strip: gtk::Fixed,
+    scroller: gtk::ScrolledWindow,
     win_left: gtk::Box,
     win_right: gtk::Box,
     /// The Maximize buttons' images, so a maximize toggle swaps their glyph
     /// without rebuilding (and destroying the clicked button).
     win_maximize: RefCell<Vec<(gtk::Button, gtk::Image)>>,
+    /// How many window buttons are drawn, both sides together.
+    win_button_total: Cell<usize>,
+    /// The pill widgets in strip order (each is a `gl-pill-wrap`).
+    pills: RefCell<Vec<gtk::Widget>>,
+    drag: Cell<Option<DragState>>,
+    /// The scroller's page size: the visible width the strip has.
+    available: Cell<i32>,
+    scale: Cell<f64>,
     ui: RefCell<Weak<EditorWindow>>,
     wired: Cell<bool>,
 }
@@ -49,6 +72,13 @@ impl Header {
         strip.add_css_class("gl-strip");
         strip.set_valign(gtk::Align::Center);
         row.append(&strip);
+
+        let new_tab = icons::button(MockupIcon::NewTab);
+        new_tab.add_css_class("newtab");
+        new_tab.set_valign(gtk::Align::Center);
+        new_tab.set_tooltip_text(Some("New Tab"));
+        new_tab.update_property(&[gtk::accessible::Property::Label("New Tab")]);
+        row.append(&new_tab);
 
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.add_css_class("gl-header-spacer");
@@ -77,10 +107,17 @@ impl Header {
         Rc::new(Self {
             handle,
             menu_button,
+            new_tab,
             strip,
+            scroller,
             win_left,
             win_right,
             win_maximize: RefCell::new(Vec::new()),
+            win_button_total: Cell::new(0),
+            pills: RefCell::new(Vec::new()),
+            drag: Cell::new(None),
+            available: Cell::new(0),
+            scale: Cell::new(1.0),
             ui: RefCell::new(Weak::new()),
             wired: Cell::new(false),
         })
@@ -95,8 +132,8 @@ impl Header {
         self.ui.borrow().upgrade()
     }
 
-    /// Attach the window: the ☰ handler, the one pill and the window buttons.
-    /// Called once, after the window exists.
+    /// Attach the window: the ☰ and new-tab handlers, the window buttons and
+    /// the tab-strip signals. Called once, after the window exists.
     pub fn wire(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
         if self.wired.replace(true) {
             return;
@@ -107,42 +144,378 @@ impl Header {
         self.menu_button
             .connect_clicked(move |_| header.open_menu());
 
-        self.build_pill();
+        let header = self.clone();
+        self.new_tab.connect_clicked(move |_| {
+            if let Some(ui) = header.window_ui() {
+                ui.state().dispatch(Caller::Ui, Invocation::new("tab.new"));
+            }
+        });
+
+        // The visible width drives `header_fits`. Never rebuild mid-drag.
+        let weak = Rc::downgrade(self);
+        self.scroller.hadjustment().connect_notify_local(
+            Some("page-size"),
+            move |adjustment, _| {
+                let width = adjustment.page_size() as i32;
+                let Some(header) = weak.upgrade() else {
+                    return;
+                };
+                if width > 0 && width != header.available.get() {
+                    header.available.set(width);
+                    if header.drag.get().is_none()
+                        && let Some(ui) = header.window_ui()
+                    {
+                        header.refresh(&ui);
+                    }
+                }
+            },
+        );
+
         self.rebuild_window_buttons(ui);
         self.watch(ui);
+        self.refresh(ui);
     }
 
-    /// M1a's one tab. Its ✕ closes the window; M1b gives it tab behaviour.
-    fn build_pill(self: &Rc<Self>) {
+    /// Rebuild the strip from the window's tabs, collapsing to the overflow
+    /// pill when `header_fits` says the pills cannot fit.
+    pub fn refresh(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
+        self.scale.set(ui.state().scale());
+        let views = ui.tab_views();
+        let collapsed = self.update_layout(ui, views.len(), ui.tab_count());
+
+        // The old popover is unparented by its pill's destroy handler as the
+        // strip is cleared.
+        self.pills.borrow_mut().clear();
+        while let Some(child) = self.strip.first_child() {
+            self.strip.remove(&child);
+        }
+
+        if collapsed {
+            let widget = self.make_accordion(ui, &views);
+            self.strip.put(&widget, 0.0, 0.0);
+            self.pills.borrow_mut().push(widget);
+        } else {
+            let pitch = self.pitch();
+            for (index, view) in views.iter().enumerate() {
+                let widget = self.make_pill(ui, index, view);
+                self.strip.put(&widget, index as f64 * pitch, 0.0);
+                self.pills.borrow_mut().push(widget);
+            }
+        }
+        log::write_line(
+            "header",
+            format_args!(
+                "{} tab(s), {} pills, overflow {}",
+                views.len(),
+                self.pills.borrow().len(),
+                collapsed
+            ),
+            true,
+        );
+    }
+
+    fn pitch(&self) -> f64 {
+        (scaled(PILL_W, self.scale.get()) + scaled(GAP_L, self.scale.get())) as f64
+    }
+
+    fn update_layout(&self, ui: &Rc<EditorWindow>, pills: usize, tab_count: usize) -> bool {
+        let scale = ui.state().scale();
+        let available = self.available.get();
+        if available <= 0 || tab_count == 0 {
+            return false;
+        }
+        // `available` is the scroller's width: the header minus its insets
+        // and the pinned window buttons. `header_fits` budgets the whole
+        // header, so add those back; the new-tab button lives inside the
+        // scroller and is subtracted.
+        let whole = available
+            + 2 * scaled(HEADER_INSET, scale)
+            + self.win_button_total.get() as i32 * css::window_button_width(scale);
+        let fit = css::header_fits(
+            whole - css::new_tab_width(scale),
+            pills,
+            self.win_button_total.get(),
+            scale,
+        );
+        !fit.fits && tab_count > 1
+    }
+
+    fn make_pill(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        index: usize,
+        view: &TabView,
+    ) -> gtk::Widget {
         let pill = gtk::CenterBox::new();
         pill.add_css_class("gl-pill");
         pill.add_css_class("tab");
-        pill.add_css_class("active");
         pill.set_valign(gtk::Align::Center);
-        let name = gtk::Label::builder()
-            .label("Untitled")
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(48)
-            .build();
-        pill.set_center_widget(Some(&name));
+        if view.active {
+            pill.add_css_class("active");
+        }
+        pill.set_tooltip_text(Some(&view.title));
+        pill.update_property(&[gtk::accessible::Property::Label(view.title.as_str())]);
+        pill.set_center_widget(Some(&tab_content(view)));
 
         let close = gtk::Button::new();
         close.add_css_class("gl-pill-close");
         close.set_valign(gtk::Align::Center);
-        close.set_tooltip_text(Some("Close"));
-        close.update_property(&[gtk::accessible::Property::Label("Close")]);
+        close.set_tooltip_text(Some("Close Tab"));
+        close.update_property(&[gtk::accessible::Property::Label("Close Tab")]);
         close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
-        let header = self.clone();
+        let weak_ui = Rc::downgrade(ui);
         close.connect_clicked(move |_| {
-            if let Some(ui) = header.window_ui() {
-                ui.gtk_window().close();
-            }
+            let weak = weak_ui.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.close_tab(index);
+                }
+            });
         });
         pill.set_end_widget(Some(&close));
 
-        // The pill sits at the strip's left edge; the Fixed gives M1b the
-        // per-pill coordinates its slide animation will use.
-        self.strip.put(&pill, 0.0, 0.0);
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        let weak_ui = Rc::downgrade(ui);
+        click.connect_released(move |_, _, _, _| {
+            let weak = weak_ui.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.activate_tab(index);
+                }
+            });
+        });
+        pill.add_controller(click);
+
+        let drag = gtk::GestureDrag::new();
+        let header_begin = self.clone();
+        drag.connect_drag_begin(move |gesture, _, _| {
+            if let Some((x, y)) = pointer_pos(gesture) {
+                header_begin.drag_begin(index, x, y);
+            }
+        });
+        let header_update = self.clone();
+        drag.connect_drag_update(move |gesture, _, _| {
+            let Some((x, y)) = pointer_pos(gesture) else {
+                return;
+            };
+            let Some(state) = header_update.drag.get() else {
+                return;
+            };
+            let dx = x - state.start_x;
+            let dy = y - state.start_y;
+            // Claim once the surface distance from the press passes the drag
+            // threshold. Never on press: that would deny the click gesture.
+            if let Some(pill) = gesture.widget()
+                && pill.drag_check_threshold(0, 0, dx.round() as i32, dy.round() as i32)
+                && gesture.set_state(gtk::EventSequenceState::Claimed)
+            {
+                crate::log!("drag", "claimed the sequence at dx {dx:.1}");
+            }
+            header_update.drag_move(x);
+        });
+        let header_end = self.clone();
+        drag.connect_drag_end(move |gesture, _, _| {
+            if let Some((x, _)) = pointer_pos(gesture) {
+                header_end.drag_move(x);
+            }
+            header_end.drag_end();
+        });
+        let header_cancel = self.clone();
+        drag.connect_cancel(move |_, _| {
+            crate::log!("drag", "cancel");
+            header_cancel.drag_cancel();
+        });
+        pill.add_controller(drag);
+
+        let wrapper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wrapper.add_css_class("gl-pill-wrap");
+        wrapper.set_valign(gtk::Align::Center);
+        wrapper.append(&pill);
+        wrapper.upcast()
+    }
+
+    fn make_accordion(self: &Rc<Self>, ui: &Rc<EditorWindow>, views: &[TabView]) -> gtk::Widget {
+        let pill = gtk::CenterBox::new();
+        pill.add_css_class("gl-pill");
+        pill.add_css_class("accordion");
+        pill.set_valign(gtk::Align::Center);
+        let label = gtk::Label::new(Some(&format!("{} tabs", views.len())));
+        pill.set_center_widget(Some(&label));
+        pill.set_can_focus(true);
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(&pill);
+        popover.set_has_arrow(false);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+        for (index, view) in views.iter().enumerate() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let choose = gtk::Button::new();
+            choose.add_css_class("gl-menu-item");
+            choose.set_hexpand(true);
+            choose.set_child(Some(&tab_content(view)));
+            let weak_ui = Rc::downgrade(ui);
+            let weak_popover = popover.clone();
+            choose.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.activate_tab(index);
+                    }
+                });
+            });
+            row.append(&choose);
+
+            let close = gtk::Button::new();
+            close.add_css_class("gl-pill-close");
+            close.set_valign(gtk::Align::Center);
+            close.set_tooltip_text(Some("Close Tab"));
+            close.update_property(&[gtk::accessible::Property::Label("Close Tab")]);
+            close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
+            let weak_ui = Rc::downgrade(ui);
+            let weak_popover = popover.clone();
+            close.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.close_tab(index);
+                    }
+                });
+            });
+            row.append(&close);
+            menu.append(&row);
+        }
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-menu-scroll");
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_propagate_natural_width(true);
+        scroller.set_overlay_scrolling(false);
+        scroller.set_max_content_height(scaled(MENU_MAX_H, self.scale.get()));
+        scroller.set_child(Some(&menu));
+        popover.set_child(Some(&scroller));
+
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        let weak_popover = popover.clone();
+        click.connect_released(move |_, _, _, _| weak_popover.popup());
+        pill.add_controller(click);
+
+        let key = gtk::EventControllerKey::new();
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_popover = popover.clone();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            if matches!(
+                keyval,
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+            ) {
+                weak_popover.popup();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        pill.add_controller(key);
+
+        let weak_popover = popover.clone();
+        pill.connect_destroy(move |_| {
+            weak_popover.popdown();
+            weak_popover.unparent();
+        });
+
+        let wrapper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wrapper.add_css_class("gl-pill-wrap");
+        wrapper.set_valign(gtk::Align::Center);
+        wrapper.append(&pill);
+
+        wrapper.upcast()
+    }
+
+    fn drag_begin(self: &Rc<Self>, index: usize, pointer_x: f64, pointer_y: f64) {
+        let base = index as f64 * self.pitch();
+        self.drag.set(Some(DragState {
+            index,
+            start_x: pointer_x,
+            start_y: pointer_y,
+            base,
+            to: index,
+        }));
+        let pill = self.pills.borrow().get(index).cloned();
+        if let Some(pill) = pill {
+            // Raise with insert_after; never unparent during a drag.
+            pill.insert_after(&self.strip, self.strip.last_child().as_ref());
+            self.strip.move_(&pill, base, 0.0);
+        }
+    }
+
+    fn drag_move(self: &Rc<Self>, pointer_x: f64) {
+        let Some(drag) = self.drag.get() else {
+            return;
+        };
+        let count = self.pills.borrow().len();
+        let layout = css::drag_layout(drag.index, pointer_x - drag.start_x, self.pitch(), count);
+        let dragged = self.pills.borrow().get(drag.index).cloned();
+        if let Some(pill) = dragged {
+            self.strip.move_(&pill, drag.base + layout.offset, 0.0);
+        }
+        if layout.to != drag.to {
+            let pills: Vec<gtk::Widget> = self.pills.borrow().clone();
+            for (index, slide) in layout.slides.iter().enumerate() {
+                if index != drag.index
+                    && let Some(pill) = pills.get(index)
+                {
+                    set_slide(pill, *slide);
+                }
+            }
+        }
+        self.drag.set(Some(DragState {
+            to: layout.to,
+            ..drag
+        }));
+    }
+
+    fn drag_end(self: &Rc<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        // Rebuild after the gesture's handler returns: it removes the widget
+        // the gesture fired on.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(header) = weak.upgrade() else {
+                return;
+            };
+            let Some(ui) = header.window_ui() else {
+                return;
+            };
+            if drag.to != drag.index {
+                ui.state().dispatch(
+                    Caller::Ui,
+                    Invocation::new("tab.move")
+                        .arg("from", drag.index as i64)
+                        .arg("to", drag.to as i64),
+                );
+                crate::log!("tabs", "moved pill {} to {}", drag.index, drag.to);
+            } else {
+                header.refresh(&ui);
+            }
+        });
+    }
+
+    fn drag_cancel(self: &Rc<Self>) {
+        self.drag.set(None);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(header) = weak.upgrade()
+                && let Some(ui) = header.window_ui()
+            {
+                header.refresh(&ui);
+            }
+        });
     }
 
     fn open_menu(self: &Rc<Self>) {
@@ -154,14 +527,96 @@ impl Header {
         popover.set_has_arrow(false);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
+        let config = ui.state().config();
 
         menu.append(&heading("Gimbal Text"));
+        menu.append(&self.menu_item(&ui, "New Tab", "tab.new", &popover));
         menu.append(&self.menu_item(&ui, "New Window", "window.new", &popover));
+        menu.append(&self.menu_item(&ui, "Close Tab", "tab.close", &popover));
+
+        menu.append(&rule());
         menu.append(&heading("View"));
         menu.append(&self.menu_item(&ui, "Scale Up", "view.scale-up", &popover));
         menu.append(&self.menu_item(&ui, "Scale Down", "view.scale-down", &popover));
         menu.append(&self.menu_item(&ui, "Reset Scale", "view.scale-reset", &popover));
         menu.append(&note(&format!("Scale {:.0} %", ui.state().scale() * 100.0)));
+        menu.append(&self.menu_item(&ui, "Text Size Up", "view.text-zoom-in", &popover));
+        menu.append(&self.menu_item(&ui, "Text Size Down", "view.text-zoom-out", &popover));
+        menu.append(&self.menu_item(&ui, "Reset Text Size", "view.text-zoom-reset", &popover));
+        menu.append(&note(&format!(
+            "Editor text {:.0} %",
+            ui.state().look.editor_zoom() * 100.0
+        )));
+
+        menu.append(&rule());
+        menu.append(&heading("Editor"));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Line Numbers",
+            "view.line-numbers",
+            config.line_numbers,
+            &popover,
+        ));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Current Line",
+            "view.current-line",
+            config.highlight_current_line,
+            &popover,
+        ));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Bracket Matching",
+            "view.bracket-match",
+            config.highlight_matching_brackets,
+            &popover,
+        ));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Auto Indent",
+            "view.auto-indent",
+            config.auto_indent,
+            &popover,
+        ));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Show Whitespace",
+            "view.show-whitespace",
+            config.show_whitespace,
+            &popover,
+        ));
+        let wrap = match config.word_wrap {
+            None => "Auto",
+            Some(true) => "On",
+            Some(false) => "Off",
+        };
+        menu.append(&self.menu_toggle_hint(&ui, "Word Wrap", "view.word-wrap", wrap, &popover));
+        menu.append(&self.menu_item(&ui, "Go to Line…", "view.goto-line", &popover));
+        menu.append(&self.menu_toggle(&ui, "Vim Mode", "view.vim-mode", config.vim_mode, &popover));
+        drop(config);
+
+        menu.append(&rule());
+        menu.append(&heading("Syntax Colours"));
+        let current = ui.state().look.color_scheme();
+        menu.append(&self.menu_scheme(
+            &ui,
+            "Follow desktop",
+            FOLLOW_DESKTOP,
+            current == FOLLOW_DESKTOP,
+            &popover,
+        ));
+        let scheme_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for (id, name) in ui.state().look.scheme_ids() {
+            scheme_box.append(&self.menu_scheme(&ui, &name, &id, current.as_str() == id, &popover));
+        }
+        let scheme_scroller = gtk::ScrolledWindow::new();
+        scheme_scroller.add_css_class("gl-menu-scroll");
+        scheme_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scheme_scroller.set_propagate_natural_height(true);
+        scheme_scroller.set_max_content_height(scaled(MENU_MAX_H, ui.state().scale()));
+        scheme_scroller.set_child(Some(&scheme_box));
+        menu.append(&scheme_scroller);
+
         menu.append(&rule());
         menu.append(&self.menu_item(&ui, "Quit", "app.quit", &popover));
 
@@ -177,13 +632,74 @@ impl Header {
         command: &str,
         popover: &gtk::Popover,
     ) -> gtk::Button {
+        let hint = ui
+            .state()
+            .config()
+            .accelerator(command)
+            .map(|accelerator| accelerator_label(&accelerator));
+        self.menu_invocation(ui, label, Invocation::new(command), popover, hint)
+    }
+
+    fn menu_toggle(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        command: &str,
+        on: bool,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_toggle_hint(ui, label, command, if on { "On" } else { "Off" }, popover)
+    }
+
+    fn menu_toggle_hint(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        command: &str,
+        hint: &str,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_invocation(
+            ui,
+            label,
+            Invocation::new(command),
+            popover,
+            Some(hint.to_string()),
+        )
+    }
+
+    fn menu_scheme(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        id: &str,
+        current: bool,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_invocation(
+            ui,
+            label,
+            Invocation::new("view.color-scheme").arg("scheme", id),
+            popover,
+            current.then(|| "•".to_string()),
+        )
+    }
+
+    fn menu_invocation(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        invocation: Invocation,
+        popover: &gtk::Popover,
+        hint: Option<String>,
+    ) -> gtk::Button {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         row.append(&gtk::Label::new(Some(label)));
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         row.append(&spacer);
-        if let Some(accelerator) = ui.state().config.shortcut(command) {
-            let hint = gtk::Label::new(Some(&accelerator_label(accelerator)));
+        if let Some(hint) = hint {
+            let hint = gtk::Label::new(Some(&hint));
             hint.add_css_class("gl-menu-accelerator");
             row.append(&hint);
         }
@@ -191,12 +707,11 @@ impl Header {
         button.add_css_class("gl-menu-item");
         button.set_child(Some(&row));
         button.set_hexpand(true);
-        let invocation = Invocation::new(command);
         let state = ui.state().clone();
         let popover = popover.clone();
         button.connect_clicked(move |_| {
             popover.popdown();
-            state.dispatch(gt_core::command::Caller::Ui, invocation.clone());
+            state.dispatch(Caller::Ui, invocation.clone());
         });
         button
     }
@@ -224,6 +739,7 @@ impl Header {
         );
         self.clear_window_buttons();
         let maximized = window.is_maximized();
+        let total = left.len() + right.len();
         for (group, buttons, left) in [
             (&self.win_left, left, true),
             (&self.win_right, right, false),
@@ -236,6 +752,7 @@ impl Header {
                 group.append(&widget);
             }
         }
+        self.win_button_total.set(total);
         log::write_line(
             "header",
             format_args!(
@@ -245,6 +762,7 @@ impl Header {
             ),
             true,
         );
+        self.refresh(ui);
     }
 
     fn clear_window_buttons(&self) {
@@ -385,6 +903,38 @@ impl Header {
     }
 }
 
+fn tab_content(view: &TabView) -> gtk::Box {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    content.set_valign(gtk::Align::Center);
+    if view.modified {
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("gl-tab-dot");
+        dot.set_valign(gtk::Align::Center);
+        content.append(&dot);
+    }
+    let label = gtk::Label::builder()
+        .label(&view.title)
+        .ellipsize(pango::EllipsizeMode::End)
+        .max_width_chars(48)
+        .build();
+    content.append(&label);
+    content
+}
+
+fn set_slide(widget: &gtk::Widget, offset: f64) {
+    widget.remove_css_class("slide-left");
+    widget.remove_css_class("slide-right");
+    if offset < 0.0 {
+        widget.add_css_class("slide-left");
+    } else if offset > 0.0 {
+        widget.add_css_class("slide-right");
+    }
+}
+
+fn pointer_pos(gesture: &gtk::GestureDrag) -> Option<(f64, f64)> {
+    gesture.last_event(None)?.position()
+}
+
 fn maximize_face(maximized: bool) -> (MockupIcon, &'static str, &'static str) {
     if maximized {
         (MockupIcon::Float, "float", "Restore")
@@ -440,6 +990,11 @@ pub fn accelerator_label(accelerator: &str) -> String {
         .map(|part| match part {
             "plus" => "+".to_string(),
             "minus" => "−".to_string(),
+            "equal" => "=".to_string(),
+            "KP_Add" => "+".to_string(),
+            "KP_Subtract" => "−".to_string(),
+            "Page_Up" => "PgUp".to_string(),
+            "Page_Down" => "PgDn".to_string(),
             _ => match part.chars().next() {
                 None => String::new(),
                 Some(first) => first.to_uppercase().collect::<String>() + &part[first.len_utf8()..],
@@ -459,6 +1014,10 @@ mod tests {
         assert_eq!(accelerator_label("<Control>q"), "Ctrl+Q");
         assert_eq!(accelerator_label("<Control>plus"), "Ctrl++");
         assert_eq!(accelerator_label("<Control>minus"), "Ctrl+−");
+        assert_eq!(accelerator_label("<Control>equal"), "Ctrl+=");
+        assert_eq!(accelerator_label("<Control>KP_Add"), "Ctrl++");
+        assert_eq!(accelerator_label("<Control>Page_Up"), "Ctrl+PgUp");
+        assert_eq!(accelerator_label("<Control>Page_Down"), "Ctrl+PgDn");
         assert_eq!(accelerator_label("<Control><Shift>s"), "Ctrl+Shift+S");
         assert_eq!(accelerator_label("<Alt>F4"), "Alt+F4");
     }

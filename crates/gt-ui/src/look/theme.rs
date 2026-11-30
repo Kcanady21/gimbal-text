@@ -23,16 +23,25 @@ pub struct Watcher {
     /// A dropped `FileMonitor` cancels itself, so the watcher owns them.
     _monitors: Vec<gio::FileMonitor>,
     _pending: Rc<Cell<Option<glib::SourceId>>>,
+    /// Called after every theme reload, so the syntax scheme can follow.
+    _on_reload: Rc<dyn Fn()>,
+}
+
+/// Noctalia's live GTK colours.
+pub fn noctalia_path() -> PathBuf {
+    glib::home_dir().join(".config/gtk-4.0/noctalia.css")
 }
 
 impl Watcher {
     /// Register the theme provider and start watching Noctalia's file. On a
     /// missing file or a display without a theme file, the app still runs
-    /// with the desktop's defaults.
-    pub fn new() -> Self {
+    /// with the desktop's defaults. `on_reload` runs after the provider's
+    /// debounced reload.
+    pub fn new<F: Fn() + 'static>(on_reload: F) -> Self {
         let provider = gtk::CssProvider::new();
         let pending: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
         let mut monitors = Vec::new();
+        let on_reload: Rc<dyn Fn()> = Rc::new(on_reload);
 
         let Some(display) = gtk::gdk::Display::default() else {
             crate::log!("theme", "no default display, not watching");
@@ -40,10 +49,11 @@ impl Watcher {
                 _provider: provider,
                 _monitors: monitors,
                 _pending: pending,
+                _on_reload: on_reload,
             };
         };
 
-        let path = glib::home_dir().join(".config/gtk-4.0/noctalia.css");
+        let path = noctalia_path();
         provider.connect_parsing_error(|_, section, error| {
             crate::log!("theme", "parse error at {}: {error}", section.to_string());
         });
@@ -53,6 +63,7 @@ impl Watcher {
             gtk::STYLE_PROVIDER_PRIORITY_USER,
         );
         reload(&provider, &path);
+        on_reload();
 
         for watch_path in watched(&path) {
             let watch = gio::File::for_path(&watch_path);
@@ -70,6 +81,7 @@ impl Watcher {
             let target = path.clone();
             let watched_uri = watch.uri();
             let pending = pending.clone();
+            let on_reload = on_reload.clone();
             monitor.connect_changed(move |_, _, _, event| {
                 crate::log!("theme", "change {:?} on {}", event, watched_uri);
                 if let Some(id) = pending.take() {
@@ -79,11 +91,13 @@ impl Watcher {
                 let target = target.clone();
                 let pending = pending.clone();
                 let inner = pending.clone();
+                let on_reload = on_reload.clone();
                 pending.set(Some(glib::timeout_add_local_once(
                     Duration::from_millis(200),
                     move || {
                         inner.set(None);
                         reload(&provider, &target);
+                        on_reload();
                     },
                 )));
             });
@@ -95,6 +109,7 @@ impl Watcher {
             _provider: provider,
             _monitors: monitors,
             _pending: pending,
+            _on_reload: on_reload,
         }
     }
 }

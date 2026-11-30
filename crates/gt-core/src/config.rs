@@ -17,15 +17,42 @@ pub const MIN_OPACITY: f64 = 0.50;
 pub const MAX_OPACITY: f64 = 1.00;
 pub const DEFAULT_OPACITY: f64 = 0.85;
 
+pub const MIN_EDITOR_ZOOM: f64 = 0.50;
+pub const MAX_EDITOR_ZOOM: f64 = 4.00;
+pub const DEFAULT_EDITOR_ZOOM: f64 = 1.00;
+
+pub const DEFAULT_TAB_WIDTH: u32 = 4;
+pub const MAX_TAB_WIDTH: u32 = 16;
+
+/// The `color_scheme` value that means "generate the scheme from the theme".
+pub const FOLLOW_DESKTOP: &str = "follow";
+
 /// Every action's shortcut until the keybinding editor (M2) writes an entry
 /// into `[shortcuts]`. GNOME-style, as Kyle chose on Nov 30.
 ///
-/// The three `view.scale-*` commands have no default: their old
-/// `<Control>plus`/`minus`/`0` bindings belong to M1b's text zoom, and
-/// `<Control>plus` needs Shift on a US layout anyway. They stay commands and
-/// ☰ menu entries, and a user can still bind them in `[shortcuts]`.
-pub const DEFAULT_SHORTCUTS: &[(&str, &str)] =
-    &[("app.quit", "<Control>q"), ("window.new", "<Control>n")];
+/// A command may take several accelerators: text zoom accepts the main-row
+/// `=`/`-` keys, the shifted `+`, and the keypad. `window.new` has no
+/// default: Ctrl+N is "new tab", as in GNOME Text Editor.
+///
+/// The three `view.text-zoom-*` commands own Ctrl+= / Ctrl+− / Ctrl+0. The UI
+/// scale commands have no default; `<Control>plus` needs Shift on a US layout.
+pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
+    ("app.quit", &["<Control>q"]),
+    ("tab.new", &["<Control>t", "<Control>n"]),
+    ("tab.close", &["<Control>w"]),
+    ("tab.next", &["<Control>Page_Down"]),
+    ("tab.previous", &["<Control>Page_Up"]),
+    ("view.goto-line", &["<Control>i"]),
+    (
+        "view.text-zoom-in",
+        &["<Control>equal", "<Control>plus", "<Control>KP_Add"],
+    ),
+    (
+        "view.text-zoom-out",
+        &["<Control>minus", "<Control>KP_Subtract"],
+    ),
+    ("view.text-zoom-reset", &["<Control>0"]),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -37,8 +64,22 @@ pub struct Config {
     pub font: Option<String>,
     /// An editor font override; `None` follows the desktop's monospace font.
     pub editor_font: Option<String>,
-    /// Command name → GTK accelerator string. Empty means the defaults.
-    pub shortcuts: BTreeMap<String, String>,
+    /// The editor text size multiplier, 0.50–4.00.
+    pub editor_zoom: f64,
+    pub line_numbers: bool,
+    pub highlight_current_line: bool,
+    pub highlight_matching_brackets: bool,
+    pub auto_indent: bool,
+    pub show_whitespace: bool,
+    /// `None` means automatic: wrap prose, not code.
+    pub word_wrap: Option<bool>,
+    pub tab_width: u32,
+    pub insert_spaces: bool,
+    /// `FOLLOW_DESKTOP`, or the id of an installed GtkSourceView scheme.
+    pub color_scheme: String,
+    pub vim_mode: bool,
+    /// Command name → GTK accelerator strings. Empty means the defaults.
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -48,26 +89,57 @@ impl Default for Config {
             opacity: DEFAULT_OPACITY,
             font: None,
             editor_font: None,
+            editor_zoom: DEFAULT_EDITOR_ZOOM,
+            line_numbers: true,
+            highlight_current_line: true,
+            highlight_matching_brackets: true,
+            auto_indent: true,
+            show_whitespace: false,
+            word_wrap: None,
+            tab_width: DEFAULT_TAB_WIDTH,
+            insert_spaces: true,
+            color_scheme: FOLLOW_DESKTOP.to_string(),
+            vim_mode: false,
             shortcuts: BTreeMap::new(),
         }
     }
 }
 
 impl Config {
-    /// The shortcut for `command`: the config's entry, else the default.
-    pub fn shortcut(&self, command: &str) -> Option<&str> {
-        self.shortcuts
-            .get(command)
-            .map(String::as_str)
-            .or_else(|| default_shortcut(command))
+    /// Every accelerator for `command`: the config's list, else the defaults.
+    /// An empty list in the config still means "no shortcut": an explicit
+    /// empty array is refused with a warning at parse time, so it cannot
+    /// arrive here.
+    pub fn accelerators(&self, command: &str) -> Vec<String> {
+        self.shortcuts.get(command).cloned().unwrap_or_else(|| {
+            default_shortcuts(command)
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
+    }
+
+    /// The accelerator to show in a menu: the first one.
+    pub fn accelerator(&self, command: &str) -> Option<String> {
+        self.accelerators(command).into_iter().next()
+    }
+
+    /// The shortcut for `command`, kept for callers that only want one.
+    pub fn shortcut(&self, command: &str) -> Option<String> {
+        self.accelerator(command)
     }
 }
 
-pub fn default_shortcut(command: &str) -> Option<&'static str> {
+pub fn default_shortcuts(command: &str) -> &'static [&'static str] {
     DEFAULT_SHORTCUTS
         .iter()
         .find(|(name, _)| *name == command)
-        .map(|(_, shortcut)| *shortcut)
+        .map(|(_, shortcuts)| *shortcuts)
+        .unwrap_or(&[])
+}
+
+pub fn default_shortcut(command: &str) -> Option<&'static str> {
+    default_shortcuts(command).first().copied()
 }
 
 /// A config load: the values plus every warning worth logging.
@@ -142,6 +214,56 @@ pub fn parse(text: &str) -> Loaded {
             }
             "font" => loaded.config.font = font(key, item, &mut loaded.warnings),
             "editor_font" => loaded.config.editor_font = font(key, item, &mut loaded.warnings),
+            "editor_zoom" => {
+                loaded.config.editor_zoom = number(
+                    key,
+                    item,
+                    MIN_EDITOR_ZOOM,
+                    MAX_EDITOR_ZOOM,
+                    DEFAULT_EDITOR_ZOOM,
+                    &mut loaded.warnings,
+                );
+            }
+            "line_numbers" => {
+                loaded.config.line_numbers = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "highlight_current_line" => {
+                loaded.config.highlight_current_line =
+                    boolean(key, item, true, &mut loaded.warnings);
+            }
+            "highlight_matching_brackets" => {
+                loaded.config.highlight_matching_brackets =
+                    boolean(key, item, true, &mut loaded.warnings);
+            }
+            "auto_indent" => {
+                loaded.config.auto_indent = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "show_whitespace" => {
+                loaded.config.show_whitespace = boolean(key, item, false, &mut loaded.warnings);
+            }
+            "word_wrap" => {
+                loaded.config.word_wrap = word_wrap(key, item, &mut loaded.warnings);
+            }
+            "tab_width" => {
+                loaded.config.tab_width = count(
+                    key,
+                    item,
+                    1,
+                    MAX_TAB_WIDTH,
+                    DEFAULT_TAB_WIDTH,
+                    &mut loaded.warnings,
+                );
+            }
+            "insert_spaces" => {
+                loaded.config.insert_spaces = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "color_scheme" => {
+                loaded.config.color_scheme =
+                    choice(key, item, FOLLOW_DESKTOP, &mut loaded.warnings);
+            }
+            "vim_mode" => {
+                loaded.config.vim_mode = boolean(key, item, false, &mut loaded.warnings);
+            }
             "shortcuts" => shortcuts(item, &mut loaded.config.shortcuts, &mut loaded.warnings),
             other => loaded
                 .warnings
@@ -175,6 +297,43 @@ fn number(
     value
 }
 
+fn count(
+    key: &str,
+    item: &Item,
+    min: u32,
+    max: u32,
+    default: u32,
+    warnings: &mut Vec<String>,
+) -> u32 {
+    let Some(value) = item.as_integer() else {
+        warnings.push(format!("{key}: expected a whole number, using {default}"));
+        return default;
+    };
+    let Ok(value) = u32::try_from(value) else {
+        warnings.push(format!(
+            "{key}: {value} is outside {min}–{max}, using {default}"
+        ));
+        return default;
+    };
+    if !(min..=max).contains(&value) {
+        warnings.push(format!(
+            "{key}: {value} is outside {min}–{max}, using {default}"
+        ));
+        return default;
+    }
+    value
+}
+
+fn boolean(key: &str, item: &Item, default: bool, warnings: &mut Vec<String>) -> bool {
+    match item.as_bool() {
+        Some(value) => value,
+        None => {
+            warnings.push(format!("{key}: expected true or false, using {default}"));
+            default
+        }
+    }
+}
+
 fn font(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<String> {
     match item.as_str() {
         Some(text) => {
@@ -192,7 +351,42 @@ fn font(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<String> {
     }
 }
 
-fn shortcuts(item: &Item, out: &mut BTreeMap<String, String>, warnings: &mut Vec<String>) {
+fn choice(key: &str, item: &Item, default: &str, warnings: &mut Vec<String>) -> String {
+    match item.as_str() {
+        Some(text) if !text.trim().is_empty() => text.trim().to_string(),
+        Some(_) => {
+            warnings.push(format!("{key}: empty, using {default}"));
+            default.to_string()
+        }
+        None => {
+            warnings.push(format!("{key}: expected a string, using {default}"));
+            default.to_string()
+        }
+    }
+}
+
+/// `auto`, `on` or `off`; `true`/`false` also work for a hand-written file.
+/// `None` is automatic.
+fn word_wrap(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<bool> {
+    if let Some(value) = item.as_bool() {
+        return Some(value);
+    }
+    if let Some(text) = item.as_str() {
+        return match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => None,
+            "on" | "true" => Some(true),
+            "off" | "false" => Some(false),
+            _ => {
+                warnings.push(format!("{key}: expected auto, on or off, using auto"));
+                None
+            }
+        };
+    }
+    warnings.push(format!("{key}: expected auto, on or off, using auto"));
+    None
+}
+
+fn shortcuts(item: &Item, out: &mut BTreeMap<String, Vec<String>>, warnings: &mut Vec<String>) {
     let Some(table) = item.as_table_like() else {
         warnings.push("shortcuts: expected a table, ignored".to_string());
         return;
@@ -203,10 +397,13 @@ fn shortcuts(item: &Item, out: &mut BTreeMap<String, String>, warnings: &mut Vec
 /// A command name contains dots, which TOML reads as nested tables:
 /// `app.quit = "..."` arrives as `app` → `quit`. Join the nesting back with
 /// dots so both the quoted (`"app.quit"`) and the natural dotted forms work.
+///
+/// A value may be one string or an array of strings (M1b's text zoom needs
+/// three accelerators).
 fn collect_shortcuts(
     prefix: &str,
     table: &dyn toml_edit::TableLike,
-    out: &mut BTreeMap<String, String>,
+    out: &mut BTreeMap<String, Vec<String>>,
     warnings: &mut Vec<String>,
 ) {
     for (key, item) in table.iter() {
@@ -219,11 +416,35 @@ fn collect_shortcuts(
             collect_shortcuts(&command, nested, out, warnings);
             continue;
         }
-        let Some(accelerator) = item.as_str() else {
+        let mut values: Vec<String> = Vec::new();
+        let mut valid = true;
+        if let Some(value) = item.as_str() {
+            values.push(value.to_string());
+        } else if let Some(array) = item.as_array() {
+            for value in array {
+                match value.as_str() {
+                    Some(value) => values.push(value.to_string()),
+                    None => {
+                        valid = false;
+                        warnings.push(format!("shortcuts.{command}: expected a string, ignored"));
+                    }
+                }
+            }
+        } else {
             warnings.push(format!("shortcuts.{command}: expected a string, ignored"));
             continue;
-        };
-        if accelerator.trim().is_empty() {
+        }
+        if !valid {
+            // A partly bad list is a hand-editing mistake; keeping half of it
+            // would silently change the command's keys.
+            continue;
+        }
+        let values: Vec<String> = values
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if values.is_empty() {
             warnings.push(format!("shortcuts.{command}: empty shortcut, ignored"));
             continue;
         }
@@ -231,22 +452,18 @@ fn collect_shortcuts(
             warnings.push(format!("shortcuts.{command}: unknown command, ignored"));
             continue;
         }
-        out.insert(command, accelerator.trim().to_string());
+        out.insert(command, values);
     }
 }
 
-/// Write one key back, keeping everything else in the file (including the
+/// Write one value back, keeping everything else in the file (including the
 /// user's comments). The temporary file and rename keep a torn write from
 /// ever being read as config.
 ///
 /// A missing file is started empty. A file that cannot be read, or is not
 /// valid TOML, is left untouched and the error returned: overwriting it would
 /// lose every other key, and a hand-editing typo must not wipe the config.
-pub fn write_scale(path: &Path, scale: f64) -> std::io::Result<()> {
-    write_key(path, "scale", toml_edit::value(scale))
-}
-
-fn write_key(path: &Path, key: &str, value: toml_edit::Item) -> std::io::Result<()> {
+pub fn write_key(path: &Path, key: &str, value: toml_edit::Item) -> std::io::Result<()> {
     let mut document = match std::fs::read_to_string(path) {
         Ok(text) => text
             .parse::<DocumentMut>()
@@ -265,6 +482,32 @@ fn write_key(path: &Path, key: &str, value: toml_edit::Item) -> std::io::Result<
     std::fs::rename(&temporary, path)
 }
 
+pub fn write_scale(path: &Path, scale: f64) -> std::io::Result<()> {
+    write_key(path, "scale", toml_edit::value(scale))
+}
+
+pub fn write_editor_zoom(path: &Path, zoom: f64) -> std::io::Result<()> {
+    write_key(path, "editor_zoom", toml_edit::value(zoom))
+}
+
+pub fn write_bool(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
+    write_key(path, key, toml_edit::value(value))
+}
+
+pub fn write_string(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    write_key(path, key, toml_edit::value(value))
+}
+
+/// Write `auto`, `on` or `off`, the same three values the parser accepts.
+pub fn write_word_wrap(path: &Path, value: Option<bool>) -> std::io::Result<()> {
+    let text = match value {
+        None => "auto",
+        Some(true) => "on",
+        Some(false) => "off",
+    };
+    write_string(path, "word_wrap", text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,12 +519,26 @@ mod tests {
         assert_eq!(config.opacity, 0.85);
         assert!(config.font.is_none());
         assert!(config.editor_font.is_none());
+        assert_eq!(config.editor_zoom, 1.00);
+        assert!(config.line_numbers);
+        assert!(config.highlight_current_line);
+        assert!(config.highlight_matching_brackets);
+        assert!(config.auto_indent);
+        assert!(!config.show_whitespace);
+        assert_eq!(config.word_wrap, None);
+        assert_eq!(config.tab_width, 4);
+        assert!(config.insert_spaces);
+        assert_eq!(config.color_scheme, FOLLOW_DESKTOP);
+        assert!(!config.vim_mode);
         assert!(config.shortcuts.is_empty());
-        assert_eq!(config.shortcut("app.quit"), Some("<Control>q"));
+        assert_eq!(
+            config.accelerator("app.quit").as_deref(),
+            Some("<Control>q")
+        );
     }
 
-    // The editor's text zoom in M1b owns Ctrl+= / Ctrl+− / Ctrl+0, so no
-    // default shortcut may take those keys (the UI scale has none).
+    // The editor's text zoom in M1b owns Ctrl+= / Ctrl+− / Ctrl+0. Those
+    // accelerators may belong only to the three view.text-zoom-* commands.
     #[test]
     fn no_default_shortcut_takes_the_text_zoom_keys() {
         const M1B_KEYS: [&str; 4] = [
@@ -290,12 +547,43 @@ mod tests {
             "<Control>minus",
             "<Control>0",
         ];
-        for (command, shortcut) in DEFAULT_SHORTCUTS {
+        const ZOOM: [&str; 3] = [
+            "view.text-zoom-in",
+            "view.text-zoom-out",
+            "view.text-zoom-reset",
+        ];
+        for (command, shortcuts) in DEFAULT_SHORTCUTS {
+            for shortcut in *shortcuts {
+                if M1B_KEYS.contains(shortcut) {
+                    assert!(
+                        ZOOM.contains(command),
+                        "{command} takes {shortcut}, which only text zoom may use"
+                    );
+                }
+            }
+        }
+        for command in ZOOM {
             assert!(
-                !M1B_KEYS.contains(shortcut),
-                "{command} takes {shortcut}, which M1b's text zoom needs"
+                default_shortcuts(command)
+                    .iter()
+                    .any(|shortcut| M1B_KEYS.contains(shortcut)),
+                "{command} has no text-zoom accelerator"
             );
         }
+    }
+
+    #[test]
+    fn text_zoom_takes_every_documented_accelerator() {
+        assert_eq!(
+            default_shortcuts("view.text-zoom-in"),
+            ["<Control>equal", "<Control>plus", "<Control>KP_Add"]
+        );
+        assert_eq!(
+            default_shortcuts("view.text-zoom-out"),
+            ["<Control>minus", "<Control>KP_Subtract"]
+        );
+        assert_eq!(default_shortcuts("view.text-zoom-reset"), ["<Control>0"]);
+        assert!(default_shortcuts("window.new").is_empty());
     }
 
     #[test]
@@ -321,8 +609,20 @@ mod tests {
             opacity = 0.6
             font = "Fira Sans"
             editor_font = "Iosevka"
+            editor_zoom = 1.5
+            line_numbers = false
+            highlight_current_line = false
+            highlight_matching_brackets = false
+            auto_indent = false
+            show_whitespace = true
+            word_wrap = "on"
+            tab_width = 8
+            insert_spaces = false
+            color_scheme = "Adwaita-dark"
+            vim_mode = true
             [shortcuts]
             app.quit = "<Control><Shift>q"
+            tab.new = ["<Control>t", "<Control>j"]
             "#,
         );
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -330,11 +630,29 @@ mod tests {
         assert_eq!(loaded.config.opacity, 0.6);
         assert_eq!(loaded.config.font.as_deref(), Some("Fira Sans"));
         assert_eq!(loaded.config.editor_font.as_deref(), Some("Iosevka"));
+        assert_eq!(loaded.config.editor_zoom, 1.5);
+        assert!(!loaded.config.line_numbers);
+        assert!(!loaded.config.highlight_current_line);
+        assert!(!loaded.config.highlight_matching_brackets);
+        assert!(!loaded.config.auto_indent);
+        assert!(loaded.config.show_whitespace);
+        assert_eq!(loaded.config.word_wrap, Some(true));
+        assert_eq!(loaded.config.tab_width, 8);
+        assert!(!loaded.config.insert_spaces);
+        assert_eq!(loaded.config.color_scheme, "Adwaita-dark");
+        assert!(loaded.config.vim_mode);
         assert_eq!(
-            loaded.config.shortcut("app.quit"),
+            loaded.config.accelerator("app.quit").as_deref(),
             Some("<Control><Shift>q")
         );
-        assert_eq!(loaded.config.shortcut("window.new"), Some("<Control>n"));
+        assert_eq!(
+            loaded.config.accelerators("tab.new"),
+            ["<Control>t", "<Control>j"]
+        );
+        assert_eq!(
+            loaded.config.accelerator("tab.close").as_deref(),
+            Some("<Control>w")
+        );
     }
 
     #[test]
@@ -355,12 +673,19 @@ mod tests {
             ("scale = 0.2", "scale"),
             ("opacity = 2", "opacity"),
             ("opacity = 0.1", "opacity"),
+            ("editor_zoom = 0.1", "editor_zoom"),
+            ("editor_zoom = 9", "editor_zoom"),
+            ("tab_width = 0", "tab_width"),
+            ("tab_width = 99", "tab_width"),
         ] {
             let loaded = parse(text);
             assert_eq!(loaded.warnings.len(), 1, "{text}: {:?}", loaded.warnings);
             assert!(loaded.warnings[0].contains(key), "{:?}", loaded.warnings);
-            assert_eq!(loaded.config.scale, DEFAULT_SCALE);
-            assert_eq!(loaded.config.opacity, DEFAULT_OPACITY);
+            let defaults = Config::default();
+            assert_eq!(loaded.config.scale, defaults.scale);
+            assert_eq!(loaded.config.opacity, defaults.opacity);
+            assert_eq!(loaded.config.editor_zoom, defaults.editor_zoom);
+            assert_eq!(loaded.config.tab_width, defaults.tab_width);
         }
     }
 
@@ -380,6 +705,24 @@ mod tests {
     }
 
     #[test]
+    fn word_wrap_accepts_every_form() {
+        for (text, expected) in [
+            ("word_wrap = \"auto\"", None),
+            ("word_wrap = \"on\"", Some(true)),
+            ("word_wrap = \"off\"", Some(false)),
+            ("word_wrap = true", Some(true)),
+            ("word_wrap = false", Some(false)),
+        ] {
+            let loaded = parse(text);
+            assert!(loaded.warnings.is_empty(), "{text}: {:?}", loaded.warnings);
+            assert_eq!(loaded.config.word_wrap, expected, "{text}");
+        }
+        let loaded = parse("word_wrap = 7");
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert_eq!(loaded.config.word_wrap, None);
+    }
+
+    #[test]
     fn bad_shortcuts_are_dropped_and_warned() {
         let loaded = parse(
             r#"
@@ -387,18 +730,20 @@ mod tests {
             app.quit = ""
             window.new = 7
             app.unknown = "<Control>u"
+            tab.new = ["<Control>t", 3]
             view.scale-reset = "<Control>0"
             "#,
         );
-        assert_eq!(loaded.warnings.len(), 3, "{:?}", loaded.warnings);
+        assert_eq!(loaded.warnings.len(), 4, "{:?}", loaded.warnings);
         assert_eq!(loaded.config.shortcuts.len(), 1);
         assert_eq!(
-            loaded
-                .config
-                .shortcuts
-                .get("view.scale-reset")
-                .map(String::as_str),
-            Some("<Control>0")
+            loaded.config.shortcuts.get("view.scale-reset"),
+            Some(&vec!["<Control>0".to_string()])
+        );
+        // The bad array member is dropped but the good one is kept.
+        assert_eq!(
+            loaded.config.accelerators("tab.new"),
+            ["<Control>t", "<Control>n"]
         );
     }
 
@@ -440,6 +785,10 @@ mod tests {
         )
         .unwrap();
         write_scale(&path, 0.8).unwrap();
+        write_editor_zoom(&path, 1.2).unwrap();
+        write_bool(&path, "vim_mode", true).unwrap();
+        write_string(&path, "color_scheme", "Adwaita").unwrap();
+        write_word_wrap(&path, Some(false)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Kyle's notes"), "{text}");
         assert!(text.contains("opacity = 0.7"), "{text}");
@@ -449,6 +798,10 @@ mod tests {
         );
         let loaded = load(Some(&path));
         assert_eq!(loaded.config.scale, 0.8);
+        assert_eq!(loaded.config.editor_zoom, 1.2);
+        assert!(loaded.config.vim_mode);
+        assert_eq!(loaded.config.color_scheme, "Adwaita");
+        assert_eq!(loaded.config.word_wrap, Some(false));
         assert_eq!(loaded.config.opacity, 0.7);
         assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -466,11 +819,39 @@ mod tests {
         ));
         let path = dir.join("gimbal-text/config.toml");
         write_scale(&path, 0.6).unwrap();
+        write_word_wrap(&path, None).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.trim(), "scale = 0.6", "{text}");
+        assert_eq!(text.trim(), "scale = 0.6\nword_wrap = \"auto\"", "{text}");
         let loaded = load(Some(&path));
         assert_eq!(loaded.config.scale, 0.6);
         assert_eq!(loaded.config.opacity, DEFAULT_OPACITY);
+        assert_eq!(loaded.config.word_wrap, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_a_top_level_key_does_not_join_the_shortcuts_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-top-level-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[shortcuts]\napp.quit = \"<Control>q\"\n").unwrap();
+        write_bool(&path, "vim_mode", true).unwrap();
+        write_word_wrap(&path, Some(false)).unwrap();
+        let loaded = load(Some(&path));
+        assert!(loaded.config.vim_mode);
+        assert_eq!(loaded.config.word_wrap, Some(false));
+        assert_eq!(
+            loaded.config.accelerator("app.quit").as_deref(),
+            Some("<Control>q")
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

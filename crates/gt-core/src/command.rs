@@ -3,8 +3,8 @@
 //!
 //! Nothing here performs an action. Menus, buttons and shortcuts build an
 //! [`Invocation`] and validate it here; the UI's dispatcher does the work.
-//! M1a's catalogue is deliberately small; M2's keybinding editor reads the
-//! same list, and every later feature adds its command here first.
+//! M2's keybinding editor reads the same list, and every later feature adds
+//! its command here first.
 
 use std::fmt;
 
@@ -59,7 +59,9 @@ pub struct CommandSpec {
     pub args: &'static [ArgSpec],
 }
 
-/// Every command M1a knows. The UI may only call these.
+const TAB_INDEX: ArgKind = ArgKind::Number { min: 0, max: 999 };
+
+/// Every command M1b knows. The UI may only call these.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "app.quit",
@@ -70,6 +72,42 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "window.new",
         summary: "Open a new window.",
         args: &[],
+    },
+    CommandSpec {
+        name: "tab.new",
+        summary: "Open a new tab.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.close",
+        summary: "Close the current tab.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.next",
+        summary: "Switch to the next tab.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.previous",
+        summary: "Switch to the previous tab.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.move",
+        summary: "Move a tab to another position.",
+        args: &[
+            ArgSpec {
+                name: "from",
+                kind: TAB_INDEX,
+                required: true,
+            },
+            ArgSpec {
+                name: "to",
+                kind: TAB_INDEX,
+                required: true,
+            },
+        ],
     },
     CommandSpec {
         name: "view.scale-up",
@@ -84,6 +122,70 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "view.scale-reset",
         summary: "Reset the interface scale to 1.00.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.text-zoom-in",
+        summary: "Increase the editor's text size.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.text-zoom-out",
+        summary: "Decrease the editor's text size.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.text-zoom-reset",
+        summary: "Reset the editor's text size.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.line-numbers",
+        summary: "Toggle line numbers.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.current-line",
+        summary: "Toggle the current-line highlight.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.bracket-match",
+        summary: "Toggle bracket matching.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.auto-indent",
+        summary: "Toggle auto-indent.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.show-whitespace",
+        summary: "Toggle visible whitespace.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.word-wrap",
+        summary: "Cycle word wrap: automatic, on, off.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.goto-line",
+        summary: "Jump to a line number.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.color-scheme",
+        summary: "Choose the syntax colour scheme.",
+        args: &[ArgSpec {
+            name: "scheme",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.vim-mode",
+        summary: "Toggle Vim mode.",
         args: &[],
     },
 ];
@@ -304,9 +406,23 @@ mod tests {
 
     #[test]
     fn every_default_shortcut_names_a_command() {
-        for (name, accelerator) in crate::config::DEFAULT_SHORTCUTS {
+        for (name, accelerators) in crate::config::DEFAULT_SHORTCUTS {
             assert!(spec(name).is_some(), "{name} has no command");
-            assert!(!accelerator.is_empty(), "{name} has an empty shortcut");
+            assert!(!accelerators.is_empty(), "{name} has no accelerator");
+            for accelerator in *accelerators {
+                assert!(!accelerator.is_empty(), "{name} has an empty shortcut");
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_zoom_commands_exist() {
+        for name in [
+            "view.text-zoom-in",
+            "view.text-zoom-out",
+            "view.text-zoom-reset",
+        ] {
+            assert!(spec(name).is_some(), "{name}");
         }
     }
 
@@ -332,6 +448,41 @@ mod tests {
         let error = validate(&Invocation::new("app.quit").arg("x", 1i64).arg("x", 2i64))
             .expect_err("duplicate");
         assert_eq!(error.kind, CommandErrorKind::DuplicateArgument);
+    }
+
+    #[test]
+    fn tab_move_needs_two_indices_in_range() {
+        let command = validate(
+            &Invocation::new("tab.move")
+                .arg("from", 1i64)
+                .arg("to", 3i64),
+        )
+        .expect("tab.move");
+        assert_eq!(command.name, "tab.move");
+
+        let error =
+            validate(&Invocation::new("tab.move").arg("from", 1i64)).expect_err("missing to");
+        assert_eq!(error.kind, CommandErrorKind::MissingArgument);
+
+        let error = validate(
+            &Invocation::new("tab.move")
+                .arg("from", 1i64)
+                .arg("to", -1i64),
+        )
+        .expect_err("negative to");
+        assert_eq!(error.kind, CommandErrorKind::WrongType);
+    }
+
+    #[test]
+    fn a_colour_scheme_name_is_required() {
+        let error = validate(&Invocation::new("view.color-scheme")).expect_err("missing scheme");
+        assert_eq!(error.kind, CommandErrorKind::MissingArgument);
+        let error = validate(&Invocation::new("view.color-scheme").arg("scheme", " "))
+            .expect_err("blank scheme");
+        assert_eq!(error.kind, CommandErrorKind::WrongType);
+        let command = validate(&Invocation::new("view.color-scheme").arg("scheme", "Adwaita"))
+            .expect("a scheme");
+        assert_eq!(command.name, "view.color-scheme");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! dispatcher every menu and shortcut goes through.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -11,16 +11,18 @@ use gtk::gio;
 
 use crate::look::Look;
 use crate::window::EditorWindow;
-use gt_core::command::{self, Caller, Invocation};
-use gt_core::config::{self, Config, MAX_SCALE, MIN_SCALE};
+use gt_core::command::{self, ArgValue, Caller, Invocation};
+use gt_core::config::{self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MIN_EDITOR_ZOOM, MIN_SCALE};
 
 /// One step of `view.scale-up`/`down`, in the same hundredths the config
 /// stores.
 pub const SCALE_STEP: f64 = 0.05;
+/// One step of `view.text-zoom-*`.
+pub const EDITOR_ZOOM_STEP: f64 = 0.10;
 
 pub struct State {
     application: adw::Application,
-    pub config: Config,
+    config: RefCell<Config>,
     config_path: Option<PathBuf>,
     pub look: Rc<Look>,
     scale: Cell<f64>,
@@ -38,50 +40,72 @@ impl State {
         if config_path.is_none() {
             crate::log!("config", "no config path; using defaults");
         }
-        let look = Look::new(config.scale, config.opacity, config.font.clone());
+        let look = Look::new(
+            config.scale,
+            config.opacity,
+            config.font.clone(),
+            config.editor_font.clone(),
+            config.editor_zoom,
+            config.color_scheme.clone(),
+        );
         let state = Rc::new(Self {
             application: application.clone(),
             scale: Cell::new(config.scale),
-            config,
+            config: RefCell::new(config),
             config_path,
             look,
             windows: RefCell::new(Vec::new()),
         });
         state.install_actions();
+        let weak = Rc::downgrade(&state);
+        state.look.set_on_scheme_change(move || {
+            if let Some(state) = weak.upgrade() {
+                state.apply_style_scheme();
+            }
+        });
+        let config = state.config.borrow();
         crate::log!(
             "config",
-            "scale {:.2}, opacity {:.2}, font {:?}, editor font {:?}, {} shortcut(s)",
-            state.config.scale,
-            state.config.opacity,
-            state.config.font,
-            state.config.editor_font,
-            state.config.shortcuts.len()
+            "scale {:.2}, opacity {:.2}, editor zoom {:.2}, font {:?}, editor font {:?}, scheme {:?}, {} shortcut(s)",
+            config.scale,
+            config.opacity,
+            config.editor_zoom,
+            config.font,
+            config.editor_font,
+            config.color_scheme,
+            config.shortcuts.len()
         );
+        drop(config);
         state
+    }
+
+    pub fn config(&self) -> std::cell::Ref<'_, Config> {
+        self.config.borrow()
     }
 
     /// Every action is a named command; these app actions only build the
     /// invocation, and the config's accelerator strings are installed here.
+    /// Commands with arguments (the scheme chooser and drag reorder) have no
+    /// action: their menus and gestures build the invocation directly.
     fn install_actions(self: &Rc<Self>) {
-        let actions = [
-            ("quit", "app.quit"),
-            ("new-window", "window.new"),
-            ("scale-up", "view.scale-up"),
-            ("scale-down", "view.scale-down"),
-            ("scale-reset", "view.scale-reset"),
-        ];
-        for (action_name, command_name) in actions {
-            let action = gio::SimpleAction::new(action_name, None);
+        for command in command::COMMANDS
+            .iter()
+            .filter(|command| command.args.is_empty())
+        {
+            let action_name = action_name(command.name);
+            let action = gio::SimpleAction::new(&action_name, None);
             let state = self.clone();
-            let invoked = command_name.to_string();
+            let invoked = command.name.to_string();
             action.connect_activate(move |_, _| {
                 state.dispatch(Caller::Hotkey, Invocation::new(&invoked));
             });
             self.application.add_action(&action);
-            if let Some(accelerator) = self.config.shortcut(command_name) {
+            let accelerators = self.config.borrow().accelerators(command.name);
+            if !accelerators.is_empty() {
+                let refs: Vec<&str> = accelerators.iter().map(String::as_str).collect();
                 self.application
-                    .set_accels_for_action(&format!("app.{action_name}"), &[accelerator]);
-                crate::log!("shortcut", "{command_name} is {accelerator}");
+                    .set_accels_for_action(&format!("app.{action_name}"), &refs);
+                crate::log!("shortcut", "{} is {}", command.name, refs.join(", "));
             }
         }
     }
@@ -96,20 +120,112 @@ impl State {
             return;
         }
         self.scale.set(scale);
+        self.config.borrow_mut().scale = scale;
         self.look.set_scale(scale);
-        for window in self.windows.borrow().iter().filter_map(Weak::upgrade) {
+        for window in self.window_list() {
             window.set_scale(scale);
         }
         crate::log!("scale", "{scale:.2}");
+        self.with_path(|path| config::write_scale(path, scale));
+    }
+
+    pub fn set_editor_zoom(&self, zoom: f64) {
+        let zoom = (zoom.clamp(MIN_EDITOR_ZOOM, MAX_EDITOR_ZOOM) * 100.0).round() / 100.0;
+        if (zoom - self.look.editor_zoom()).abs() < f64::EPSILON {
+            return;
+        }
+        self.config.borrow_mut().editor_zoom = zoom;
+        self.look.set_editor_zoom(zoom);
+        crate::log!("zoom", "editor text {zoom:.2}");
+        self.with_path(|path| config::write_editor_zoom(path, zoom));
+    }
+
+    pub fn register_window(&self, window: &Rc<EditorWindow>) {
+        self.windows.borrow_mut().push(Rc::downgrade(window));
+    }
+
+    pub fn apply_editor_options(&self) {
+        for window in self.window_list() {
+            window.apply_editor_options();
+        }
+    }
+
+    pub fn apply_style_scheme(&self) {
+        for window in self.window_list() {
+            window.apply_style_scheme();
+        }
+    }
+
+    fn window_list(&self) -> Vec<Rc<EditorWindow>> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    fn active_window(&self) -> Option<Rc<EditorWindow>> {
+        let windows = self.window_list();
+        windows
+            .iter()
+            .find(|window| window.gtk_window().is_active())
+            .cloned()
+            .or_else(|| windows.last().cloned())
+    }
+
+    fn with_path(&self, write: impl FnOnce(&Path) -> std::io::Result<()>) {
         if let Some(path) = &self.config_path
-            && let Err(error) = config::write_scale(path, scale)
+            && let Err(error) = write(path)
         {
             crate::log!("config", "cannot write {}: {error}", path.display());
         }
     }
 
-    pub fn register_window(&self, window: &Rc<EditorWindow>) {
-        self.windows.borrow_mut().push(Rc::downgrade(window));
+    fn set_color_scheme(&self, id: &str) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.color_scheme = id.to_string();
+        }
+        self.with_path(|path| config::write_string(path, "color_scheme", id));
+        self.look.set_color_scheme(id);
+    }
+
+    fn toggle_bool(&self, key: &'static str, field: fn(&mut Config) -> &mut bool) {
+        let value = {
+            let mut config = self.config.borrow_mut();
+            let slot = field(&mut config);
+            *slot = !*slot;
+            *slot
+        };
+        self.with_path(|path| config::write_bool(path, key, value));
+        self.apply_editor_options();
+    }
+
+    fn cycle_word_wrap(&self) {
+        let value = {
+            let mut config = self.config.borrow_mut();
+            config.word_wrap = match config.word_wrap {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => None,
+            };
+            config.word_wrap
+        };
+        self.with_path(|path| config::write_word_wrap(path, value));
+        self.apply_editor_options();
+    }
+
+    fn toggle_vim_mode(&self) {
+        let on = {
+            let mut config = self.config.borrow_mut();
+            config.vim_mode = !config.vim_mode;
+            config.vim_mode
+        };
+        self.with_path(|path| config::write_bool(path, "vim_mode", on));
+        for window in self.window_list() {
+            window.set_vim_mode(on);
+        }
+        crate::log!("vim", "mode {}", if on { "on" } else { "off" });
     }
 
     /// Run one validated command. `caller` is logged so a bad shortcut
@@ -137,7 +253,67 @@ impl State {
             "view.scale-up" => self.set_scale(self.scale.get() + SCALE_STEP),
             "view.scale-down" => self.set_scale(self.scale.get() - SCALE_STEP),
             "view.scale-reset" => self.set_scale(1.0),
+            "view.text-zoom-in" => self.set_editor_zoom(self.look.editor_zoom() + EDITOR_ZOOM_STEP),
+            "view.text-zoom-out" => {
+                self.set_editor_zoom(self.look.editor_zoom() - EDITOR_ZOOM_STEP)
+            }
+            "view.text-zoom-reset" => self.set_editor_zoom(1.0),
+            "view.line-numbers" => {
+                self.toggle_bool("line_numbers", |config| &mut config.line_numbers)
+            }
+            "view.current-line" => self.toggle_bool("highlight_current_line", |config| {
+                &mut config.highlight_current_line
+            }),
+            "view.bracket-match" => self.toggle_bool("highlight_matching_brackets", |config| {
+                &mut config.highlight_matching_brackets
+            }),
+            "view.auto-indent" => self.toggle_bool("auto_indent", |config| &mut config.auto_indent),
+            "view.show-whitespace" => {
+                self.toggle_bool("show_whitespace", |config| &mut config.show_whitespace)
+            }
+            "view.word-wrap" => self.cycle_word_wrap(),
+            "view.vim-mode" => self.toggle_vim_mode(),
+            "view.color-scheme" => {
+                let Some(ArgValue::Text(scheme)) = invocation.get("scheme") else {
+                    crate::log!("command", "{caller}: view.color-scheme has no scheme");
+                    return;
+                };
+                self.set_color_scheme(scheme);
+            }
+            "tab.new" | "tab.close" | "tab.next" | "tab.previous" | "tab.move"
+            | "view.goto-line" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "tab.new" => window.new_tab(),
+                    "tab.close" => window.close_tab(window.active_index()),
+                    "tab.next" => window.next_tab(true),
+                    "tab.previous" => window.next_tab(false),
+                    "tab.move" => {
+                        let from = number_argument(&invocation, "from");
+                        let to = number_argument(&invocation, "to");
+                        if let (Some(from), Some(to)) = (from, to) {
+                            window.move_tab(from, to);
+                        }
+                    }
+                    "view.goto-line" => window.open_goto_line(),
+                    _ => {}
+                }
+            }
             other => crate::log!("command", "{caller}: {other} has no handler"),
         }
     }
+}
+
+fn number_argument(invocation: &Invocation, name: &str) -> Option<usize> {
+    match invocation.get(name) {
+        Some(ArgValue::Number(value)) if *value >= 0 => Some(*value as usize),
+        _ => None,
+    }
+}
+
+fn action_name(command: &str) -> String {
+    command.replace('.', "-")
 }

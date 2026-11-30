@@ -36,8 +36,16 @@ pub const TEXT_ITEM: f64 = 22.0;
 pub const TEXT_CONTROL: f64 = 24.0;
 pub const TEXT_ROW: f64 = 20.0;
 pub const TEXT_MONO_ISH: f64 = 16.0;
+/// The editor's base text size at zoom 1.00; `view.text-zoom-*` multiplies
+/// it, and the config's `editor_zoom` persists the result.
+pub const TEXT_EDITOR: f64 = 16.0;
 pub const TEXT_SMALL: f64 = 14.0;
 pub const TEXT_TINY: f64 = 12.0;
+
+// The bottom status area (Vim's command bar and preview).
+pub const STATUS_H: f64 = 40.0;
+/// The tallest a scrolling menu list grows before it scrolls.
+pub const MENU_MAX_H: f64 = 320.0;
 
 // Icons.
 pub const ICON_TAB_CLOSE: f64 = 28.0;

@@ -20,8 +20,6 @@ sourceview5 = { version = "=0.11.3", features = ["v5_18"] }
 gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
-glib = "=0.22.10"
-gio = "=0.22.10"
 toml_edit = "=0.25.17"
 gt-core = { path = "crates/gt-core" }
 gt-ui = { path = "crates/gt-ui" }
