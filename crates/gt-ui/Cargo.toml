@@ -18,6 +18,7 @@ adw.workspace = true
 # sourceview5 is pinned here from M1a on, so Cargo.lock carries the one
 # release that matches gtk4 0.11 and every later part builds against it.
 sourceview5.workspace = true
+libspelling.workspace = true
 gdk4-wayland.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

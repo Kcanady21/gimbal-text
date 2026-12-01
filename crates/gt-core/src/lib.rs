@@ -13,3 +13,6 @@ pub const SAVE_ROOT_BINARY: &str = "gimbal-text-save-root";
 pub mod command;
 pub mod config;
 pub mod document;
+pub mod editorconfig;
+pub mod format;
+pub mod recovery;

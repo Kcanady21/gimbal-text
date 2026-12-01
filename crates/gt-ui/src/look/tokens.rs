@@ -69,6 +69,7 @@ pub const HOVER_STRONG: &str = "alpha(@window_fg_color, 0.15)";
 pub const SELECTION: &str = "alpha(@accent_color, 0.35)";
 pub const PLACEHOLDER: &str = "alpha(@window_fg_color, 0.5)";
 pub const RULE: &str = "alpha(@window_fg_color, 0.3)";
+pub const ERROR: &str = "@error_bg_color";
 
 /// One token at the current scale, rounded to whole pixels. A non-zero token
 /// never becomes zero, so a border never disappears.

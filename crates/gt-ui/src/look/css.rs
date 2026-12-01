@@ -128,10 +128,27 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-mono, .gl-text {{ {mono_family} }}
 .gl-text {{ font-size: {tmono}px; }}
 .gl-editor {{ {mono_prefix}font-size: {editor_size}px; }}
-window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
+window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > border.left, window.gimbal-look .gl-editor > border.right, window.gimbal-look .gl-editor > border.left > gutter, window.gimbal-look .gl-editor > border.right > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
 .gl-newtab {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; margin-right: {gs}px; }}
 .gl-tab-dot {{ min-width: {dot}px; min-height: {dot}px; border-radius: {rp}px; background-color: {OUTLINE}; margin-right: {gs}px; }}
 .gl-pill.accordion:hover {{ background-color: {pill_selected}; }}
+.gl-field {{ min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
+.gl-field:focus-within {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-field .gl-icon-button {{ padding: 0; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; }}
+.gl-field label {{ font-size: {tc}px; }}
+.gl-field entry {{ all: unset; padding: 0; background-color: transparent; color: {FG}; caret-color: {FG}; font-size: {tc}px; }}
+.gl-field entry > text > selection {{ background-color: {SELECTION}; color: {BG}; }}
+.gl-field entry > text > placeholder {{ color: {PLACEHOLDER}; }}
+.gl-search {{ padding: {gs}px {gm}px; }}
+.gl-search-error {{ color: {ERROR}; }}
+.gl-field-toggle {{ all: unset; min-width: {pill_h}px; min-height: {pill_h}px; border-radius: {ri}px; color: {FG}; font-size: {tc}px; }}
+.gl-field-toggle:hover {{ background-color: {HOVER}; }}
+.gl-field-toggle:checked {{ background-color: {SELECTED}; }}
+.gl-banner {{ padding: {gs}px {gm}px; background-color: alpha(@accent_color, 0.18); border-bottom: {hair}px solid {RULE}; }}
+.gl-banner label {{ color: {FG}; font-size: {trow}px; }}
+.gl-banner-button {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-banner-button:hover {{ background-color: {HOVER}; }}
+.gl-banner-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-status {{ min-height: {status_h}px; padding: 0 {gm}px; }}
 .gl-status label {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
 .gl-status-bar {{ color: {FG}; }}
@@ -308,15 +325,22 @@ mod tests {
     fn the_editor_is_see_through_and_scales_with_the_text_zoom() {
         let plain = css(1.0, None, PLAIN);
         for rule in [
-            "window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport { background-color: transparent; }",
+            "window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > border.left, window.gimbal-look .gl-editor > border.right, window.gimbal-look .gl-editor > border.left > gutter, window.gimbal-look .gl-editor > border.right > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport { background-color: transparent; }",
             ".gl-editor { font-size: 16px; }",
             ".gl-tab-dot { min-width: 8px; min-height: 8px; border-radius: 999px; background-color: @accent_color;",
             ".gl-status { min-height: 40px; padding: 0 16px; }",
             ".gl-newtab { padding: 0 8px; min-width: 24px; min-height: 50px;",
             ".gl-pill.accordion:hover { background-color: alpha(mix(shade(@window_bg_color, 0.8), @accent_color, 0.5), 0.85); }",
+            ".gl-field { min-height: 44px; padding: 0 16px; border: 3px solid @accent_color; border-radius: 12px; color: @window_fg_color; }",
+            ".gl-field entry { all: unset; padding: 0; background-color: transparent; color: @window_fg_color; caret-color: @window_fg_color; font-size: 24px; }",
+            ".gl-banner { padding: 8px 16px; background-color: alpha(@accent_color, 0.18);",
         ] {
             assert!(plain.contains(rule), "missing {rule:?}");
         }
+        let half = css(0.5, None, PLAIN);
+        assert!(half.contains(
+            ".gl-field { min-height: 21px; padding: 0 8px; border: 2px solid @accent_color;"
+        ));
         let zoomed = css_with_mono(1.0, None, Some("Iosevka"), PLAIN, 1.5);
         assert!(zoomed.contains(".gl-editor { font-family: \"Iosevka\"; font-size: 24px; }"));
         let half = css_with_mono(0.5, None, Some("Iosevka"), PLAIN, 1.0);

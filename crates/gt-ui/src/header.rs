@@ -8,6 +8,7 @@
 //! fit the strip collapses to one "N tabs" pill with a popover list.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 use gtk::gdk;
@@ -20,9 +21,11 @@ use crate::look::css;
 use crate::look::icons::{self, MockupIcon};
 use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, PILL_W, scaled};
 use crate::platform;
+use crate::spell;
 use crate::window::{EditorWindow, TabView};
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::FOLLOW_DESKTOP;
+use gt_core::format::LineEnding;
 
 #[derive(Clone, Copy)]
 struct DragState {
@@ -528,10 +531,38 @@ impl Header {
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
         let config = ui.state().config();
+        let language_id = ui.current_language_id();
+        let spelling_on = config.spelling_enabled_for(language_id.as_deref());
+        let spelling_language = config.spelling_language_for(language_id.as_deref());
 
         menu.append(&heading("Gimbal Text"));
         menu.append(&self.menu_item(&ui, "New Tab", "tab.new", &popover));
         menu.append(&self.menu_item(&ui, "New Window", "window.new", &popover));
+
+        menu.append(&rule());
+        menu.append(&heading("File"));
+        menu.append(&self.menu_item(&ui, "Open…", "file.open", &popover));
+        menu.append(&self.menu_item(&ui, "Save", "file.save", &popover));
+        menu.append(&self.menu_item(&ui, "Save As…", "file.save-as", &popover));
+        let recent = ui.recent_files();
+        if !recent.is_empty() {
+            menu.append(&note("Open Recent"));
+            for (name, path) in recent {
+                menu.append(
+                    &self.menu_invocation(
+                        &ui,
+                        &name,
+                        Invocation::new("file.open-path")
+                            .arg("path", path.to_string_lossy().into_owned()),
+                        &popover,
+                        None,
+                    ),
+                );
+            }
+        }
+        if ui.current_path().is_some() {
+            menu.append(&self.menu_item(&ui, "Reload from Disk", "file.reload", &popover));
+        }
         menu.append(&self.menu_item(&ui, "Close Tab", "tab.close", &popover));
 
         menu.append(&rule());
@@ -594,6 +625,87 @@ impl Header {
         menu.append(&self.menu_item(&ui, "Go to Line…", "view.goto-line", &popover));
         menu.append(&self.menu_toggle(&ui, "Vim Mode", "view.vim-mode", config.vim_mode, &popover));
         drop(config);
+
+        menu.append(&rule());
+        menu.append(&heading("Search"));
+        menu.append(&self.menu_item(&ui, "Find…", "edit.find", &popover));
+        menu.append(&self.menu_item(&ui, "Replace…", "edit.replace", &popover));
+        menu.append(&self.menu_item(&ui, "Find Next", "edit.find-next", &popover));
+        menu.append(&self.menu_item(&ui, "Find Previous", "edit.find-previous", &popover));
+
+        menu.append(&rule());
+        menu.append(&heading("Line Endings"));
+        let current_newline = ui.current_newline();
+        for ending in LineEnding::ALL {
+            menu.append(&self.menu_line_ending(
+                &ui,
+                ending,
+                current_newline == Some(ending),
+                &popover,
+            ));
+        }
+
+        menu.append(&rule());
+        menu.append(&heading("Encoding"));
+        let current_encoding = ui.current_encoding();
+        let encoding_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let mut seen = BTreeSet::new();
+        for encoding in sourceview5::Encoding::all() {
+            let charset = encoding.charset().to_string();
+            if !seen.insert(charset.clone()) {
+                continue;
+            }
+            let name = encoding.name().to_string();
+            let label = if name == charset {
+                name
+            } else {
+                format!("{name} ({charset})")
+            };
+            let current = current_encoding.as_deref() == Some(charset.as_str());
+            encoding_box
+                .append(&self.menu_reopen_encoding(&ui, &label, &charset, current, &popover));
+        }
+        let encoding_scroller = menu_scroller(ui.state().scale());
+        encoding_scroller.set_child(Some(&encoding_box));
+        menu.append(&encoding_scroller);
+
+        menu.append(&rule());
+        menu.append(&heading("Spelling"));
+        menu.append(&self.menu_invocation(
+            &ui,
+            "Spell Check",
+            Invocation::new("spell.toggle"),
+            &popover,
+            Some(if spelling_on { "On" } else { "Off" }.to_string()),
+        ));
+        let languages = spell::languages();
+        if languages.is_empty() {
+            menu.append(&note("No dictionaries found."));
+        } else {
+            let language_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let default = spell::default_language();
+            if let Some(default) = &default {
+                let current = spelling_language.as_deref() == Some(default.as_str());
+                language_box.append(&self.menu_spell_language(
+                    &ui,
+                    &format!("Default ({default})"),
+                    default,
+                    current,
+                    &popover,
+                ));
+            }
+            for (code, name) in languages {
+                if default.as_deref() == Some(code.as_str()) {
+                    continue;
+                }
+                let current = spelling_language.as_deref() == Some(code.as_str());
+                language_box
+                    .append(&self.menu_spell_language(&ui, &name, &code, current, &popover));
+            }
+            let language_scroller = menu_scroller(ui.state().scale());
+            language_scroller.set_child(Some(&language_box));
+            menu.append(&language_scroller);
+        }
 
         menu.append(&rule());
         menu.append(&heading("Syntax Colours"));
@@ -680,6 +792,56 @@ impl Header {
             ui,
             label,
             Invocation::new("view.color-scheme").arg("scheme", id),
+            popover,
+            current.then(|| "•".to_string()),
+        )
+    }
+
+    fn menu_line_ending(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        ending: LineEnding,
+        current: bool,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_invocation(
+            ui,
+            ending.label(),
+            Invocation::new("file.line-ending").arg("ending", ending.as_config()),
+            popover,
+            current.then(|| "•".to_string()),
+        )
+    }
+
+    fn menu_reopen_encoding(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        charset: &str,
+        current: bool,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_invocation(
+            ui,
+            label,
+            Invocation::new("file.reopen-encoding").arg("encoding", charset),
+            popover,
+            current.then(|| "•".to_string()),
+        )
+    }
+
+    fn menu_spell_language(
+        self: &Rc<Self>,
+        ui: &Rc<EditorWindow>,
+        label: &str,
+        language: &str,
+        current: bool,
+        popover: &gtk::Popover,
+    ) -> gtk::Button {
+        self.menu_invocation(
+            ui,
+            label,
+            Invocation::new("spell.language").arg("language", language),
             popover,
             current.then(|| "•".to_string()),
         )
@@ -973,6 +1135,15 @@ fn rule() -> gtk::Box {
     line.set_margin_top(scaled(GAP_S, 1.0));
     line.set_margin_bottom(scaled(GAP_S, 1.0));
     line
+}
+
+fn menu_scroller(scale: f64) -> gtk::ScrolledWindow {
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.add_css_class("gl-menu-scroll");
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(true);
+    scroller.set_max_content_height(scaled(MENU_MAX_H, scale));
+    scroller
 }
 
 /// `app.quit` → `Ctrl+Q` for the menu's right-hand column.

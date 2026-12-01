@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copied from gimbal-files 7a56702 crates/fm-ui/src/look/theme.rs
+// Copied from gimbal-files 7a56702 crates/fm-ui/src/look/theme.rs (modified: reload callback, noctalia_path)
 //! The Noctalia theme watcher, ported from P1f.
 //!
 //! GTK loads `~/.config/gtk-4.0/gtk.css` once at startup and never reloads it

@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 toml_edit.workspace = true
+ec4rs.workspace = true
 
 [lints]
 workspace = true

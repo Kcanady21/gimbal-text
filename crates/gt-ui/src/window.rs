@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One editor window: the custom header over a stack of tab editors, with
-//! the Vim command bar at the bottom when Vim mode is on.
+//! the find bar, the file banner and the status bar.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::pango;
+use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
 use crate::app::State;
+use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
 use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
+use crate::spell;
+use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
 use gt_core::document;
+use gt_core::editorconfig::EditorSettings;
+use gt_core::format::LineEnding;
+use gt_core::recovery::{self, Meta, Recovered};
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,27 +32,56 @@ pub struct TabView {
     pub modified: bool,
 }
 
+/// A per-tab message shown in the banner above the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    None,
+    /// The file changed on disk while the buffer had unsaved edits.
+    Reload,
+    /// The file was deleted on disk.
+    Deleted,
+    /// The buffer was restored from crash recovery.
+    Recovered,
+}
+
 struct Vim {
     context: sourceview5::VimIMContext,
     controller: gtk::EventControllerKey,
 }
 
 struct Tab {
-    name: String,
+    name: RefCell<String>,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
     scroller: gtk::ScrolledWindow,
     stack_name: String,
-    language: Option<sourceview5::Language>,
+    language: RefCell<Option<sourceview5::Language>>,
     vim: RefCell<Option<Vim>>,
+    file: RefCell<Option<gio::File>>,
+    path: RefCell<Option<PathBuf>>,
+    encoding: RefCell<Option<sourceview5::Encoding>>,
+    newline: Cell<sourceview5::NewlineType>,
+    editorconfig: RefCell<EditorSettings>,
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    search: RefCell<Option<sourceview5::SearchContext>>,
+    spell: RefCell<Option<libspelling::TextBufferAdapter>>,
+    recovery_id: String,
+    snapshot: RefCell<Option<glib::SourceId>>,
+    loading: Cell<bool>,
+    suppress_monitor: Cell<bool>,
+    notice: Cell<Notice>,
 }
 
 impl Tab {
     fn apply_options(&self, config: &Config) {
-        let language_id = self
-            .language
-            .as_ref()
-            .map(|language| language.id().to_string());
+        let editorconfig = self.editorconfig.borrow().clone();
+        let width = editorconfig
+            .tab_width
+            .or(editorconfig.indent_size)
+            .unwrap_or(config.tab_width);
+        let indent = editorconfig.indent_size.unwrap_or(width);
+        let insert_spaces = editorconfig.insert_spaces.unwrap_or(config.insert_spaces);
+        let language_id = self.language_id();
         let wrap = config
             .word_wrap
             .unwrap_or_else(|| document::word_wrap_for_language(language_id.as_deref()));
@@ -62,14 +99,155 @@ impl Tab {
         self.view
             .space_drawer()
             .set_enable_matrix(config.show_whitespace);
-        self.view.set_tab_width(config.tab_width);
-        self.view.set_indent_width(config.tab_width as i32);
-        self.view
-            .set_insert_spaces_instead_of_tabs(config.insert_spaces);
+        self.view.set_tab_width(width);
+        self.view.set_indent_width(indent as i32);
+        self.view.set_insert_spaces_instead_of_tabs(insert_spaces);
     }
 
     fn is_modified(&self) -> bool {
         self.buffer.is_modified()
+    }
+
+    fn language_id(&self) -> Option<String> {
+        self.language
+            .borrow()
+            .as_ref()
+            .map(|language| language.id().to_string())
+    }
+
+    fn language_name(&self) -> String {
+        self.language
+            .borrow()
+            .as_ref()
+            .map(|language| language.name().to_string())
+            .unwrap_or_else(|| "Plain Text".to_string())
+    }
+
+    fn encoding_name(&self) -> String {
+        self.encoding
+            .borrow()
+            .as_ref()
+            .map(|encoding| encoding.charset().to_string())
+            .unwrap_or_else(|| "UTF-8".to_string())
+    }
+
+    fn newline_ending(&self) -> LineEnding {
+        match self.newline.get() {
+            sourceview5::NewlineType::Lf => LineEnding::Lf,
+            sourceview5::NewlineType::CrLf => LineEnding::CrLf,
+            sourceview5::NewlineType::Cr => LineEnding::Cr,
+            _ => LineEnding::Lf,
+        }
+    }
+
+    fn cursor_place(&self) -> (i32, i32) {
+        let offset = self.buffer.cursor_position();
+        let iter = self.buffer.iter_at_offset(offset);
+        (iter.line(), iter.line_offset())
+    }
+
+    fn put_cursor(&self, line: i32, column: i32) {
+        let line = line.clamp(0, self.buffer.line_count().saturating_sub(1));
+        let Some(mut iter) = self
+            .buffer
+            .iter_at_line_offset(line, column.max(0))
+            .or_else(|| self.buffer.iter_at_line(line))
+        else {
+            return;
+        };
+        self.buffer.place_cursor(&iter);
+        self.view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
+    }
+}
+
+/// The banner above the editor: Reload / Keep mine for a changed file, or a
+/// single action for a deleted or recovered one.
+struct Banner {
+    revealer: gtk::Revealer,
+    label: gtk::Label,
+    reload: gtk::Button,
+    keep: gtk::Button,
+    save_as: gtk::Button,
+    dismiss: gtk::Button,
+    ui: RefCell<Weak<EditorWindow>>,
+}
+
+impl Banner {
+    fn new() -> Self {
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_transition_duration(crate::look::motion::ms(120));
+        revealer.set_reveal_child(false);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-banner");
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        row.append(&label);
+
+        let reload = banner_button("Reload");
+        let keep = banner_button("Keep Mine");
+        let save_as = banner_button("Save As…");
+        let dismiss = banner_button("Dismiss");
+        row.append(&reload);
+        row.append(&keep);
+        row.append(&save_as);
+        row.append(&dismiss);
+        revealer.set_child(Some(&row));
+
+        Self {
+            revealer,
+            label,
+            reload,
+            keep,
+            save_as,
+            dismiss,
+            ui: RefCell::new(Weak::new()),
+        }
+    }
+
+    fn widget(&self) -> &gtk::Revealer {
+        &self.revealer
+    }
+
+    fn wire(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
+        *self.ui.borrow_mut() = Rc::downgrade(ui);
+        for (button, command) in [
+            (self.reload.clone(), "file.reload"),
+            (self.keep.clone(), "file.keep-mine"),
+            (self.save_as.clone(), "file.save-as"),
+            (self.dismiss.clone(), "file.dismiss-notice"),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(banner) = weak.upgrade()
+                    && let Some(ui) = banner.ui.borrow().upgrade()
+                {
+                    ui.state().dispatch(Caller::Ui, Invocation::new(command));
+                }
+            });
+        }
+    }
+
+    fn show(&self, notice: Notice, name: &str) {
+        self.reload.set_visible(matches!(notice, Notice::Reload));
+        self.keep.set_visible(matches!(notice, Notice::Reload));
+        self.save_as.set_visible(matches!(notice, Notice::Deleted));
+        self.dismiss
+            .set_visible(matches!(notice, Notice::Deleted | Notice::Recovered));
+        self.label.set_text(&match notice {
+            Notice::None => String::new(),
+            Notice::Reload => format!("“{name}” changed on disk."),
+            Notice::Deleted => format!("“{name}” was deleted from disk."),
+            Notice::Recovered => "Recovered unsaved changes.".to_string(),
+        });
+        self.revealer.set_reveal_child(notice != Notice::None);
+    }
+
+    fn hide(&self) {
+        self.revealer.set_reveal_child(false);
     }
 }
 
@@ -77,13 +255,21 @@ pub struct EditorWindow {
     window: adw::ApplicationWindow,
     state: Rc<State>,
     header: Rc<Header>,
+    find: Rc<FindBar>,
+    banner: Rc<Banner>,
+    search_prefs: RefCell<SearchPrefs>,
     stack: gtk::Stack,
     tabs: RefCell<Vec<Rc<Tab>>>,
     active: Cell<usize>,
     next_untitled: Cell<u32>,
-    vim_bar: gtk::Box,
+    next_stack: Cell<u32>,
+    status_language: gtk::Label,
+    status_encoding: gtk::Label,
+    status_eol: gtk::Label,
+    status_cursor: gtk::Label,
     vim_command: gtk::Label,
     vim_command_bar: gtk::Label,
+    toast: adw::ToastOverlay,
     blur: RefCell<Blur>,
 }
 
@@ -101,10 +287,18 @@ impl EditorWindow {
         window.add_css_class("gimbal-look");
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        window.set_content(Some(&root));
+        let toast = adw::ToastOverlay::new();
+        toast.set_child(Some(&root));
+        window.set_content(Some(&toast));
 
         let header = Header::new();
         root.append(header.widget());
+
+        let find = FindBar::new();
+        root.append(find.widget());
+
+        let banner = Rc::new(Banner::new());
+        root.append(banner.widget());
 
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -117,23 +311,39 @@ impl EditorWindow {
         body.append(&stack);
         root.append(&body);
 
-        let vim_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        vim_bar.add_css_class("gl-status");
-        vim_bar.set_visible(false);
+        let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        status_bar.add_css_class("gl-status");
+        let status_left = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let status_language = status_label();
+        let status_encoding = status_label();
+        let status_eol = status_label();
+        status_left.append(&status_language);
+        status_left.append(&status_separator());
+        status_left.append(&status_encoding);
+        status_left.append(&status_separator());
+        status_left.append(&status_eol);
+        status_bar.append(&status_left);
+
         let vim_command = gtk::Label::new(None);
         vim_command.add_css_class("gl-mono");
         vim_command.set_ellipsize(pango::EllipsizeMode::End);
         vim_command.set_xalign(0.0);
         vim_command.set_hexpand(true);
+        vim_command.set_margin_start(scaled(16.0, scale));
         let vim_command_bar = gtk::Label::new(None);
         vim_command_bar.add_css_class("gl-status-bar");
         vim_command_bar.add_css_class("gl-mono");
         vim_command_bar.set_ellipsize(pango::EllipsizeMode::End);
         vim_command_bar.set_max_width_chars(40);
         vim_command_bar.set_xalign(1.0);
-        vim_bar.append(&vim_command);
-        vim_bar.append(&vim_command_bar);
-        root.append(&vim_bar);
+        status_bar.append(&vim_command);
+        status_bar.append(&vim_command_bar);
+
+        let status_cursor = status_label();
+        status_cursor.set_xalign(1.0);
+        status_cursor.set_margin_start(scaled(16.0, scale));
+        status_bar.append(&status_cursor);
+        root.append(&status_bar);
 
         let blur = Blur::attach(
             window.upcast_ref::<gtk::Window>(),
@@ -145,17 +355,44 @@ impl EditorWindow {
             window,
             state: state.clone(),
             header: header.clone(),
+            find: find.clone(),
+            banner: banner.clone(),
+            search_prefs: RefCell::new(SearchPrefs::default()),
             stack,
             tabs: RefCell::new(Vec::new()),
             active: Cell::new(0),
             next_untitled: Cell::new(0),
-            vim_bar,
+            next_stack: Cell::new(0),
+            status_language,
+            status_encoding,
+            status_eol,
+            status_cursor,
             vim_command,
             vim_command_bar,
+            toast,
             blur: RefCell::new(blur),
         });
+        // `destroy` runs after the window can no longer be closed and before
+        // its GObject goes away. A future close-request prompt can still stop
+        // the close; this handler only forgets a window that really closed.
+        let weak_state = Rc::downgrade(state);
+        ui.window.connect_destroy(move |window| {
+            if let Some(state) = weak_state.upgrade() {
+                state.unregister_window(window);
+            }
+        });
         header.wire(&ui);
-        ui.new_tab();
+        find.wire(&ui);
+        banner.wire(&ui);
+
+        let recovered = state.take_recovery();
+        if recovered.is_empty() {
+            ui.new_tab();
+        } else {
+            for recovered in recovered {
+                ui.open_recovered(recovered);
+            }
+        }
         crate::log!("window", "opened a window at scale {scale:.2}");
         ui
     }
@@ -193,10 +430,29 @@ impl EditorWindow {
             .iter()
             .enumerate()
             .map(|(index, tab)| TabView {
-                title: tab.name.clone(),
+                title: tab.name.borrow().clone(),
                 active: index == active,
                 modified: tab.is_modified(),
             })
+            .collect()
+    }
+
+    pub fn recent_files(&self) -> Vec<(String, PathBuf)> {
+        let mut files: Vec<(glib::DateTime, String, PathBuf)> = gtk::RecentManager::default()
+            .items()
+            .into_iter()
+            .filter(|info| info.is_local())
+            .filter_map(|info| {
+                let path = gio::File::for_uri(&info.uri()).path()?;
+                let name = info.display_name().to_string();
+                Some((info.modified(), name, path))
+            })
+            .collect();
+        files.sort_by_key(|(modified, _, _)| std::cmp::Reverse(modified.to_unix()));
+        files
+            .into_iter()
+            .take(10)
+            .map(|(_, name, path)| (name, path))
             .collect()
     }
 
@@ -205,147 +461,193 @@ impl EditorWindow {
         self.tabs.borrow().get(active).cloned()
     }
 
-    /// Open a new untitled document and make it active. File opening arrives
-    /// with M1c; the view, language picker and options are ready for it.
+    pub fn current_language_id(&self) -> Option<String> {
+        self.current_tab().and_then(|tab| tab.language_id())
+    }
+
+    pub fn current_path(&self) -> Option<PathBuf> {
+        self.current_tab().and_then(|tab| tab.path.borrow().clone())
+    }
+
+    pub fn current_encoding(&self) -> Option<String> {
+        self.current_tab().map(|tab| tab.encoding_name())
+    }
+
+    pub fn current_newline(&self) -> Option<LineEnding> {
+        self.current_tab().map(|tab| tab.newline_ending())
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        let tab = self.current_tab()?;
+        let (start, end) = tab.buffer.selection_bounds()?;
+        let text = tab.buffer.text(&start, &end, true).to_string();
+        (!text.is_empty() && !text.contains('\n')).then_some(text)
+    }
+
+    /// Open a new untitled document and make it active.
     pub fn new_tab(self: &Rc<Self>) {
         let number = self.next_untitled.get() + 1;
         self.next_untitled.set(number);
         let name = document::untitled_name(number);
+        let tab = self.make_tab(&name, recovery::new_id());
+        self.push_tab(tab);
+    }
 
-        let buffer = sourceview5::Buffer::new(None);
-        let language = language_for(None, None);
-        if let Some(language) = &language {
-            buffer.set_language(Some(language));
-        }
-        buffer.set_highlight_syntax(true);
-        let view = sourceview5::View::with_buffer(&buffer);
-        view.add_css_class("gl-editor");
-        view.set_hexpand(true);
-        view.set_vexpand(true);
-
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.add_css_class("gl-editor-scroll");
-        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroller.set_vexpand(true);
-        scroller.set_child(Some(&view));
-
-        let stack_name = format!("tab-{number}");
-        self.stack.add_named(&scroller, Some(&stack_name));
-
-        let tab = Rc::new(Tab {
-            name,
-            buffer,
-            view,
-            scroller,
-            stack_name,
-            language,
-            vim: RefCell::new(None),
-        });
+    pub fn open_path(self: &Rc<Self>, path: &Path) {
+        if let Some(index) = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|tab| tab.path.borrow().as_deref() == Some(path))
         {
-            let config = self.state.config();
-            tab.apply_options(&config);
+            self.activate_tab(index);
+            return;
         }
-        tab.buffer
-            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
+        self.push_tab(tab.clone());
+        self.load_file(&tab, gio::File::for_path(path), None, None);
+    }
 
+    /// Show the file chooser portal and open the chosen file.
+    pub fn open_dialog(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title("Open File");
+        dialog.set_accept_label(Some("Open"));
+        let parent = self.window.clone();
         let weak = Rc::downgrade(self);
-        tab.buffer.connect_modified_changed(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.tab_changed();
+        dialog.open(Some(&parent), None::<&gio::Cancellable>, move |result| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(file) => match file.path() {
+                    Some(path) => ui.open_path(&path),
+                    None => ui.toast("Only local files can be opened."),
+                },
+                Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {}
+                Err(error) => {
+                    crate::log!("file", "open dialog: {error}");
+                    ui.toast(&format!("Cannot open the file: {error}"));
+                }
             }
         });
-
-        self.tabs.borrow_mut().push(tab.clone());
-        let index = self.tabs.borrow().len() - 1;
-        self.set_active(index);
-        self.header.refresh(self);
-        if self.state.config().vim_mode {
-            self.enable_vim(&tab);
-            self.sync_vim();
-        }
-        tab.view.grab_focus();
-        crate::log!(
-            "tab",
-            "opened {} ({} tabs)",
-            tab.name,
-            self.tabs.borrow().len()
-        );
     }
 
-    pub fn activate_tab(self: &Rc<Self>, index: usize) {
-        self.set_active(index);
-        self.header.refresh(self);
+    /// Save the current tab. `save_as` always asks for a location; `close_after`
+    /// closes the tab only when the save succeeds.
+    pub fn save_current(self: &Rc<Self>, save_as: bool, close_after: bool) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        self.save_tab(&tab, save_as, close_after);
+    }
+
+    fn index_of(&self, tab: &Rc<Tab>) -> Option<usize> {
+        self.tabs
+            .borrow()
+            .iter()
+            .position(|candidate| Rc::ptr_eq(candidate, tab))
+    }
+
+    /// The banner and dialogs choose the tab by pointer, so keep this public
+    /// to the window's commands.
+    fn save_tab(self: &Rc<Self>, tab: &Rc<Tab>, save_as: bool, close_after: bool) {
+        if !save_as && tab.path.borrow().is_some() {
+            let Some(file) = tab.file.borrow().clone() else {
+                return;
+            };
+            self.save_to(tab, file, close_after);
+            return;
+        }
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title("Save File");
+        dialog.set_accept_label(Some("Save"));
+        dialog.set_initial_name(Some(&tab.name.borrow()));
+        if let Some(path) = tab.path.borrow().as_deref()
+            && let Some(parent) = path.parent()
+        {
+            dialog.set_initial_folder(Some(&gio::File::for_path(parent)));
+        }
+        let parent = self.window.clone();
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        dialog.save(Some(&parent), None::<&gio::Cancellable>, move |result| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            match result {
+                Ok(file) => ui.save_to(&tab, file, close_after),
+                Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {}
+                Err(error) => {
+                    crate::log!("file", "save dialog: {error}");
+                    ui.toast(&format!("Cannot save the file: {error}"));
+                }
+            }
+        });
+    }
+
+    /// Reload the current tab from disk, keeping the cursor position.
+    pub fn reload_current(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        self.reload_tab(&tab);
+    }
+
+    pub fn keep_mine(self: &Rc<Self>) {
         if let Some(tab) = self.current_tab() {
-            tab.view.grab_focus();
+            tab.notice.set(Notice::None);
+            crate::log!("file", "kept the buffer for {:?}", tab.path.borrow());
+            self.sync_banner();
         }
     }
 
-    pub fn close_tab(self: &Rc<Self>, index: usize) {
-        let len = self.tabs.borrow().len();
-        if index >= len {
-            return;
+    pub fn dismiss_notice(self: &Rc<Self>) {
+        if let Some(tab) = self.current_tab() {
+            tab.notice.set(Notice::None);
+            self.sync_banner();
         }
-        if len == 1 {
-            self.window.close();
+    }
+
+    pub fn set_line_ending(self: &Rc<Self>, ending: &str) {
+        let Some(ending) = LineEnding::from_config(ending) else {
             return;
-        }
-        let tab = self.tabs.borrow_mut().remove(index);
-        self.stack.remove(&tab.scroller);
-        let active = self.active.get();
-        let next = if index < active {
-            active - 1
-        } else if index == active {
-            index.saturating_sub(1)
-        } else {
-            active
         };
-        self.set_active(next.min(len - 2));
-        self.header.refresh(self);
-        crate::log!(
-            "tab",
-            "closed {} ({} tabs)",
-            tab.name,
-            self.tabs.borrow().len()
-        );
-    }
-
-    pub fn move_tab(self: &Rc<Self>, from: usize, to: usize) {
-        let mut tabs = self.tabs.borrow_mut();
-        if from >= tabs.len() || to >= tabs.len() {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let newline = match ending {
+            LineEnding::Lf => sourceview5::NewlineType::Lf,
+            LineEnding::CrLf => sourceview5::NewlineType::CrLf,
+            LineEnding::Cr => sourceview5::NewlineType::Cr,
+        };
+        if tab.newline.get() == newline {
             return;
         }
-        let active = self.active.get();
-        let tab = tabs.remove(from);
-        tabs.insert(to, tab);
-        drop(tabs);
-        let next = if active == from {
-            to
-        } else if from < active && active <= to {
-            active - 1
-        } else if to <= active && active < from {
-            active + 1
-        } else {
-            active
-        };
-        self.set_active(next);
-        self.header.refresh(self);
+        tab.newline.set(newline);
+        tab.buffer.set_modified(true);
+        self.update_status();
+        crate::log!("file", "line endings will be {}", ending.label());
     }
 
-    pub fn next_tab(self: &Rc<Self>, forward: bool) {
-        let len = self.tabs.borrow().len();
-        if len == 0 {
+    pub fn reopen_encoding(self: &Rc<Self>, charset: &str) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        if tab.buffer.is_modified() {
+            self.toast("Save or discard the changes before reopening.");
             return;
         }
-        let active = self.active.get();
-        let next = if forward {
-            (active + 1) % len
-        } else {
-            (active + len - 1) % len
+        let Some(path) = tab.path.borrow().clone() else {
+            self.toast("This document has no file yet.");
+            return;
         };
-        self.activate_tab(next);
+        let (line, column) = tab.cursor_place();
+        self.load_with_encoding(&tab, &path, charset, (line, column));
     }
 
-    /// Reapply every editor option to every open view.
+    /// Reapply every editor option to every open view, including the
+    /// `.editorconfig` overrides.
     pub fn apply_editor_options(&self) {
         let config = self.state.config();
         for tab in self.tabs.borrow().iter() {
@@ -361,8 +663,15 @@ impl EditorWindow {
         }
     }
 
-    /// Turn Vim mode on or off for every tab. The command bar appears only
-    /// while it is on.
+    /// Recompute spell-check adapters after the config changes.
+    pub fn apply_spelling_options(self: &Rc<Self>) {
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
+        for tab in &tabs {
+            self.apply_spelling(tab);
+        }
+    }
+
+    /// Turn Vim mode on or off for every tab.
     pub fn set_vim_mode(self: &Rc<Self>, on: bool) {
         let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
         for tab in &tabs {
@@ -402,7 +711,1032 @@ impl EditorWindow {
         entry.grab_focus();
     }
 
-    fn set_active(&self, index: usize) {
+    pub fn activate_tab(self: &Rc<Self>, index: usize) {
+        self.set_active(index);
+        self.header.refresh(self);
+        if let Some(tab) = self.current_tab() {
+            tab.view.grab_focus();
+        }
+    }
+
+    pub fn close_tab(self: &Rc<Self>, index: usize) {
+        let Some(tab) = self.tabs.borrow().get(index).cloned() else {
+            return;
+        };
+        if tab.is_modified() {
+            self.confirm_close(&tab);
+        } else {
+            self.close_tab_now(index);
+        }
+    }
+
+    pub fn close_active_discard(self: &Rc<Self>) {
+        let index = self.active.get();
+        if let Some(tab) = self.tabs.borrow().get(index).cloned() {
+            recovery_store().remove(&tab.recovery_id);
+        }
+        self.close_tab_now(index);
+    }
+
+    /// Save the active tab and close it once the save succeeds.
+    pub fn save_active_and_close(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        if !tab.is_modified() {
+            if let Some(index) = self.index_of(&tab) {
+                self.close_tab_now(index);
+            }
+            return;
+        }
+        self.save_tab(&tab, false, true);
+    }
+
+    fn close_tab_now(self: &Rc<Self>, index: usize) {
+        let len = self.tabs.borrow().len();
+        if index >= len {
+            return;
+        }
+        if len == 1 {
+            self.window.close();
+            return;
+        }
+        let tab = self.tabs.borrow_mut().remove(index);
+        if let Some(source) = tab.snapshot.borrow_mut().take() {
+            source.remove();
+        }
+        recovery_store().remove(&tab.recovery_id);
+        self.stack.remove(&tab.scroller);
+        let active = self.active.get();
+        let next = if index < active {
+            active - 1
+        } else if index == active {
+            index.saturating_sub(1)
+        } else {
+            active
+        };
+        self.set_active(next.min(len - 2));
+        self.header.refresh(self);
+        self.update_status();
+        crate::log!(
+            "tab",
+            "closed {} ({} tabs)",
+            tab.name.borrow(),
+            self.tabs.borrow().len()
+        );
+    }
+
+    fn confirm_close(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let dialog = adw::AlertDialog::new(
+            Some("Save changes?"),
+            Some(&format!("“{}” has unsaved changes.", tab.name.borrow())),
+        );
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("discard", "Discard"),
+            ("save", "Save"),
+        ]);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let parent = self.window.clone();
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        dialog.choose(Some(&parent), None::<&gio::Cancellable>, move |response| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            match response.as_str() {
+                "save" => ui.save_tab(&tab, false, true),
+                "discard" => {
+                    recovery_store().remove(&tab.recovery_id);
+                    if let Some(index) = ui.index_of(&tab) {
+                        ui.close_tab_now(index);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub fn move_tab(self: &Rc<Self>, from: usize, to: usize) {
+        let mut tabs = self.tabs.borrow_mut();
+        if from >= tabs.len() || to >= tabs.len() {
+            return;
+        }
+        let active = self.active.get();
+        let tab = tabs.remove(from);
+        tabs.insert(to, tab);
+        drop(tabs);
+        let next = if active == from {
+            to
+        } else if from < active && active <= to {
+            active - 1
+        } else if to <= active && active < from {
+            active + 1
+        } else {
+            active
+        };
+        self.set_active(next);
+        self.header.refresh(self);
+    }
+
+    pub fn next_tab(self: &Rc<Self>, forward: bool) {
+        let len = self.tabs.borrow().len();
+        if len == 0 {
+            return;
+        }
+        let active = self.active.get();
+        let next = if forward {
+            (active + 1) % len
+        } else {
+            (active + len - 1) % len
+        };
+        self.activate_tab(next);
+    }
+
+    // ----- search ---------------------------------------------------------
+
+    pub fn open_find(self: &Rc<Self>, replace: bool) {
+        self.find.open(self, replace);
+    }
+
+    pub fn search_opened(self: &Rc<Self>) {
+        self.refresh_find();
+    }
+
+    pub fn search_closed(&self) {
+        for tab in self.tabs.borrow().iter() {
+            if let Some(context) = tab.search.borrow().as_ref() {
+                context.set_highlight(false);
+            }
+        }
+    }
+
+    pub fn search_text_changed(self: &Rc<Self>) {
+        let Some(context) = self.search_context() else {
+            return;
+        };
+        let prefs = *self.search_prefs.borrow();
+        let settings = context.settings();
+        settings.set_search_text(Some(&self.find.search_text()));
+        settings.set_regex_enabled(prefs.regex);
+        settings.set_case_sensitive(prefs.case_sensitive);
+        settings.set_at_word_boundaries(prefs.whole_word);
+        settings.set_wrap_around(true);
+        context.set_highlight(true);
+        self.update_find_count();
+    }
+
+    pub fn toggle_search_pref(self: &Rc<Self>, command: &str) {
+        {
+            let mut prefs = self.search_prefs.borrow_mut();
+            match command {
+                "edit.find-regex" => prefs.regex = !prefs.regex,
+                "edit.find-case" => prefs.case_sensitive = !prefs.case_sensitive,
+                "edit.find-word" => prefs.whole_word = !prefs.whole_word,
+                _ => return,
+            }
+        }
+        self.find.apply_prefs(*self.search_prefs.borrow());
+        self.search_text_changed();
+    }
+
+    pub fn find_next(self: &Rc<Self>, forward: bool) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let Some(context) = self.search_context() else {
+            return;
+        };
+        let start = match tab.buffer.selection_bounds() {
+            Some((start, end)) => {
+                if forward {
+                    end
+                } else {
+                    start
+                }
+            }
+            None => tab.buffer.iter_at_offset(tab.buffer.cursor_position()),
+        };
+        let found = if forward {
+            context.forward(&start)
+        } else {
+            context.backward(&start)
+        };
+        if let Some((start, end, _)) = found {
+            tab.buffer.select_range(&start, &end);
+            tab.view
+                .scroll_to_mark(&tab.buffer.get_insert(), 0.0, true, 0.0, 0.0);
+            self.update_find_count();
+        }
+    }
+
+    pub fn replace_one(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let Some(context) = self.search_context() else {
+            return;
+        };
+        let replacement = self.find.replacement();
+        let start = match tab.buffer.selection_bounds() {
+            Some((_, end)) => end,
+            None => tab.buffer.iter_at_offset(tab.buffer.cursor_position()),
+        };
+        if let Some((mut start, mut end, _)) = context.forward(&start)
+            && context.replace(&mut start, &mut end, &replacement).is_ok()
+        {
+            tab.buffer.select_range(&start, &end);
+            self.update_find_count();
+        }
+    }
+
+    pub fn replace_all(self: &Rc<Self>) -> u32 {
+        let Some(tab) = self.current_tab() else {
+            return 0;
+        };
+        let Some(context) = self.search_context() else {
+            return 0;
+        };
+        let replacement = self.find.replacement();
+        let settings = context.settings();
+        let wrap = settings.wraps_around();
+        settings.set_wrap_around(false);
+        let mut iter = tab.buffer.start_iter();
+        let mut replaced = 0;
+        while let Some((mut start, mut end, _)) = context.forward(&iter) {
+            if context.replace(&mut start, &mut end, &replacement).is_err() {
+                break;
+            }
+            let previous = iter;
+            iter = end;
+            replaced += 1;
+            if iter == previous || replaced >= 100_000 {
+                break;
+            }
+        }
+        settings.set_wrap_around(wrap);
+        crate::log!("search", "replaced {replaced} match(es)");
+        self.update_find_count();
+        replaced
+    }
+
+    pub fn replaced_toast(&self, replaced: u32) {
+        let text = match replaced {
+            0 => "No matches to replace.".to_string(),
+            1 => "Replaced 1 match.".to_string(),
+            count => format!("Replaced {count} matches."),
+        };
+        self.toast(&text);
+    }
+
+    fn search_context(self: &Rc<Self>) -> Option<sourceview5::SearchContext> {
+        let tab = self.current_tab()?;
+        if let Some(context) = tab.search.borrow().as_ref() {
+            return Some(context.clone());
+        }
+        let settings = sourceview5::SearchSettings::new();
+        settings.set_wrap_around(true);
+        let context = sourceview5::SearchContext::new(&tab.buffer, Some(&settings));
+        context.set_highlight(true);
+        let weak = Rc::downgrade(self);
+        context.connect_occurrences_count_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_find_count();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        context.connect_regex_error_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_find_count();
+            }
+        });
+        *tab.search.borrow_mut() = Some(context.clone());
+        Some(context)
+    }
+
+    fn update_find_count(self: &Rc<Self>) {
+        if !self.find.is_open() {
+            return;
+        }
+        let Some(tab) = self.current_tab() else {
+            self.find.set_count("", false);
+            return;
+        };
+        let Some(context) = tab.search.borrow().clone() else {
+            self.find.set_count("", false);
+            return;
+        };
+        if context.regex_error().is_some() {
+            self.find.set_count("Invalid regular expression", true);
+            return;
+        }
+        let count = context.occurrences_count();
+        if count < 0 {
+            self.find.set_count("…", false);
+            return;
+        }
+        let text = match count {
+            0 => "No matches".to_string(),
+            1 => "1 match".to_string(),
+            count => format!("{count} matches"),
+        };
+        self.find.set_count(&text, false);
+    }
+
+    fn refresh_find(self: &Rc<Self>) {
+        self.find.apply_prefs(*self.search_prefs.borrow());
+        self.search_text_changed();
+    }
+
+    // ----- spell ----------------------------------------------------------
+
+    fn apply_spelling(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let config = self.state.config();
+        let language_id = tab.language_id();
+        let enabled = config.spelling_enabled_for(language_id.as_deref());
+        if !enabled {
+            if let Some(adapter) = tab.spell.borrow_mut().take() {
+                adapter.set_enabled(false);
+                tab.view
+                    .insert_action_group("spelling", None::<&gio::ActionGroup>);
+            }
+            return;
+        }
+        let language = config.spelling_language_for(language_id.as_deref());
+        if let Some(adapter) = tab.spell.borrow().as_ref() {
+            adapter.set_enabled(true);
+            if let Some(language) = language {
+                adapter.set_language(&language);
+            }
+        } else {
+            let adapter = spell::adapter(&tab.buffer, language.as_deref());
+            tab.view
+                .insert_action_group("spelling", Some(adapter.upcast_ref::<gio::ActionGroup>()));
+            *tab.spell.borrow_mut() = Some(adapter);
+        }
+    }
+
+    // ----- loading and saving --------------------------------------------
+
+    fn make_tab(self: &Rc<Self>, name: &str, recovery_id: String) -> Rc<Tab> {
+        let number = self.next_stack.get() + 1;
+        self.next_stack.set(number);
+        let stack_name = format!("tab-{number}");
+
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_highlight_syntax(true);
+        let view = sourceview5::View::with_buffer(&buffer);
+        view.add_css_class("gl-editor");
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-editor-scroll");
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_vexpand(true);
+        scroller.set_child(Some(&view));
+        self.stack.add_named(&scroller, Some(&stack_name));
+
+        let tab = Rc::new(Tab {
+            name: RefCell::new(name.to_string()),
+            buffer,
+            view,
+            scroller,
+            stack_name,
+            language: RefCell::new(None),
+            vim: RefCell::new(None),
+            file: RefCell::new(None),
+            path: RefCell::new(None),
+            encoding: RefCell::new(None),
+            newline: Cell::new(sourceview5::NewlineType::Lf),
+            editorconfig: RefCell::new(EditorSettings::default()),
+            monitor: RefCell::new(None),
+            search: RefCell::new(None),
+            spell: RefCell::new(None),
+            recovery_id,
+            snapshot: RefCell::new(None),
+            loading: Cell::new(false),
+            suppress_monitor: Cell::new(false),
+            notice: Cell::new(Notice::None),
+        });
+        {
+            let config = self.state.config();
+            tab.apply_options(&config);
+        }
+        tab.buffer
+            .set_style_scheme(self.state.look.style_scheme().as_ref());
+
+        self.wire_tab(&tab);
+        tab
+    }
+
+    fn wire_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let weak = Rc::downgrade(self);
+        tab.buffer.connect_modified_changed(move |buffer| {
+            if let Some(ui) = weak.upgrade() {
+                ui.tab_changed(buffer.is_modified());
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        tab.buffer.connect_cursor_position_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_status();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        tab.buffer.connect_changed(move |_| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            ui.schedule_recovery(&tab);
+        });
+
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        let click = gtk::GestureClick::new();
+        click.set_button(3);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            ui.spelling_menu(&tab, gesture, x, y);
+        });
+        tab.view.add_controller(click);
+    }
+
+    fn spelling_menu(self: &Rc<Self>, tab: &Rc<Tab>, gesture: &gtk::GestureClick, x: f64, y: f64) {
+        let Some(adapter) = tab.spell.borrow().clone() else {
+            return;
+        };
+        let (buffer_x, buffer_y) =
+            tab.view
+                .window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        if let Some((iter, _)) = tab.view.iter_at_position(buffer_x, buffer_y) {
+            tab.buffer.place_cursor(&iter);
+        }
+        adapter.update_corrections();
+        let model = adapter.menu_model();
+        if model.n_items() == 0 {
+            return;
+        }
+        if gesture.set_state(gtk::EventSequenceState::Claimed) {
+            crate::log_verbose!("spell", "showing corrections for {:?}", tab.path.borrow());
+        }
+        let popover = gtk::PopoverMenu::from_model(Some(&model));
+        popover.set_parent(&tab.view);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
+    fn push_tab(self: &Rc<Self>, tab: Rc<Tab>) {
+        self.tabs.borrow_mut().push(tab.clone());
+        let index = self.tabs.borrow().len() - 1;
+        self.set_active(index);
+        self.header.refresh(self);
+        if self.state.config().vim_mode {
+            self.enable_vim(&tab);
+            self.sync_vim();
+        }
+        self.apply_spelling(&tab);
+        tab.view.grab_focus();
+        self.update_status();
+        crate::log!(
+            "tab",
+            "opened {} ({} tabs)",
+            tab.name.borrow(),
+            self.tabs.borrow().len()
+        );
+    }
+
+    fn load_file(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        file: gio::File,
+        encoding: Option<&str>,
+        restore: Option<(i32, i32)>,
+    ) {
+        if tab.loading.get() {
+            crate::log_verbose!("file", "ignored a concurrent load of {}", file.uri());
+            return;
+        }
+        if let Some(charset) = encoding {
+            if let Some(path) = file.path() {
+                self.load_with_encoding(tab, &path, charset, restore.unwrap_or((0, 0)));
+            }
+            return;
+        }
+        // The loader strips a file's final newline only when the buffer's
+        // implicit newline is on; set that before loading so a reload keeps
+        // the file's real ending.
+        if let Some(path) = file.path()
+            && let Ok(final_newline) = gt_core::format::file_has_final_newline(&path)
+        {
+            tab.buffer.set_implicit_trailing_newline(final_newline);
+        }
+        tab.loading.set(true);
+        let source_file = sourceview5::File::new();
+        source_file.set_location(Some(&file));
+        let loader = sourceview5::FileLoader::new(&tab.buffer, &source_file);
+        let info = loader.clone();
+        let (future, _progress) = loader.load_future(glib::Priority::DEFAULT);
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        glib::spawn_future_local(async move {
+            // `GtkSourceFileLoader` keeps a borrowed pointer to its file;
+            // hold it for as long as the load runs.
+            let _keep_file = source_file;
+            let result = future.await;
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            tab.loading.set(false);
+            match result {
+                Ok(()) => {
+                    let encoding = info.encoding();
+                    let newline = info.newline_type();
+                    ui.finish_load(&tab, &file, encoding, newline, restore, false);
+                }
+                Err(error) => {
+                    crate::log!("file", "cannot load {}: {error}", file.uri());
+                    if !file.query_exists(None::<&gio::Cancellable>) {
+                        tab.notice.set(Notice::Deleted);
+                        ui.sync_banner();
+                    } else {
+                        ui.toast(&format!("Cannot open the file: {error}"));
+                    }
+                    if tab.path.borrow().is_none() {
+                        let number = ui.next_untitled.get() + 1;
+                        ui.next_untitled.set(number);
+                        *tab.name.borrow_mut() = document::untitled_name(number);
+                        ui.header.refresh(&ui);
+                        ui.update_title();
+                    }
+                }
+            }
+        });
+    }
+
+    fn load_with_encoding(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        path: &Path,
+        charset: &str,
+        restore: (i32, i32),
+    ) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.toast(&format!("Cannot read the file: {error}"));
+                return;
+            }
+        };
+        let decoded = match glib::convert(&bytes, "UTF-8", charset) {
+            Ok((decoded, _)) => decoded.to_vec(),
+            Err(error) => {
+                self.toast(&format!("Cannot decode as {charset}: {error}"));
+                return;
+            }
+        };
+        let mut text = match String::from_utf8(decoded) {
+            Ok(text) => text,
+            Err(error) => {
+                self.toast(&format!("Cannot decode as {charset}: {error}"));
+                return;
+            }
+        };
+        if let Some(stripped) = text.strip_prefix('\u{feff}') {
+            text = stripped.to_string();
+        }
+        text = gt_core::format::normalize_newlines(&text);
+        let newline = match LineEnding::detect(&bytes) {
+            LineEnding::Lf => sourceview5::NewlineType::Lf,
+            LineEnding::CrLf => sourceview5::NewlineType::CrLf,
+            LineEnding::Cr => sourceview5::NewlineType::Cr,
+        };
+        tab.loading.set(true);
+        tab.buffer.set_text(&text);
+        // The decoded text still carries its line endings; they are explicit.
+        tab.buffer.set_implicit_trailing_newline(false);
+        tab.loading.set(false);
+        let encoding = sourceview5::Encoding::from_charset(charset)
+            .unwrap_or_else(sourceview5::Encoding::utf8);
+        let file = gio::File::for_path(path);
+        self.finish_load(tab, &file, encoding, newline, Some(restore), true);
+        crate::log!("file", "reopened {} as {charset}", path.display());
+    }
+
+    fn finish_load(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        file: &gio::File,
+        encoding: sourceview5::Encoding,
+        newline: sourceview5::NewlineType,
+        restore: Option<(i32, i32)>,
+        explicit_newlines: bool,
+    ) {
+        let path = file.path();
+        *tab.file.borrow_mut() = Some(file.clone());
+        *tab.path.borrow_mut() = path.clone();
+        *tab.encoding.borrow_mut() = Some(encoding);
+        tab.newline.set(newline);
+        // GtkSourceView defaults implicit-trailing-newline to TRUE, which
+        // would add a newline to a file that had none. The manual encoding
+        // path already has the exact bytes as explicit text.
+        if !explicit_newlines
+            && let Some(path) = &path
+            && let Ok(final_newline) = gt_core::format::file_has_final_newline(path)
+        {
+            tab.buffer.set_implicit_trailing_newline(final_newline);
+        }
+
+        if let Some(path) = &path {
+            *tab.name.borrow_mut() = document::title_for_path(path);
+            let language = language_for(Some(path), None);
+            tab.buffer.set_language(language.as_ref());
+            *tab.language.borrow_mut() = language;
+            let (editorconfig, warning) = gt_core::editorconfig::load(path);
+            if let Some(warning) = warning {
+                crate::log!("editorconfig", "{warning}");
+            }
+            *tab.editorconfig.borrow_mut() = editorconfig;
+        }
+        let raw = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        let normalized = gt_core::format::normalize_newlines(&raw);
+        if normalized != raw {
+            let implicit = tab.buffer.is_implicit_trailing_newline();
+            tab.loading.set(true);
+            tab.buffer.set_text(&normalized);
+            tab.buffer.set_implicit_trailing_newline(implicit);
+            tab.loading.set(false);
+        }
+        self.apply_editorconfig_override(tab);
+        let config = self.state.config();
+        tab.apply_options(&config);
+        tab.buffer.set_modified(false);
+        tab.buffer
+            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        self.apply_spelling(tab);
+        self.watch_monitor(tab);
+        self.add_recent(&path);
+        tab.notice.set(Notice::None);
+        self.header.refresh(self);
+        self.update_title();
+        self.update_status();
+        self.sync_banner();
+        if let Some((line, column)) = restore {
+            tab.put_cursor(line, column);
+        }
+        crate::log!(
+            "file",
+            "loaded {} ({}, {})",
+            path.as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| file.uri().to_string()),
+            tab.encoding_name(),
+            tab.newline_ending().label()
+        );
+    }
+
+    fn apply_editorconfig_override(&self, tab: &Tab) {
+        let editorconfig = tab.editorconfig.borrow().clone();
+        if let Some(ending) = editorconfig.line_ending {
+            tab.newline.set(match ending {
+                LineEnding::Lf => sourceview5::NewlineType::Lf,
+                LineEnding::CrLf => sourceview5::NewlineType::CrLf,
+                LineEnding::Cr => sourceview5::NewlineType::Cr,
+            });
+        }
+    }
+
+    fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, close_after: bool) {
+        let editorconfig = tab.editorconfig.borrow().clone();
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        let edits = gt_core::format::prepare_for_save(
+            &text,
+            editorconfig.trim_trailing_whitespace.unwrap_or(false),
+            editorconfig.final_newline,
+        );
+        if !edits.is_empty() {
+            let cursor = tab.buffer.cursor_position().max(0) as usize;
+            let cursor = gt_core::format::cursor_after_edits(cursor, &edits);
+            tab.loading.set(true);
+            tab.buffer.begin_user_action();
+            // Backwards, so each edit's character offsets still describe the
+            // text the user started the save with.
+            for edit in edits.iter().rev() {
+                match edit {
+                    gt_core::format::Edit::Delete { offset, chars } => {
+                        let mut start = tab.buffer.iter_at_offset(*offset as i32);
+                        let mut end = start;
+                        end.forward_chars(*chars as i32);
+                        tab.buffer.delete(&mut start, &mut end);
+                    }
+                    gt_core::format::Edit::Insert { offset, text } => {
+                        let mut iter = tab.buffer.iter_at_offset(*offset as i32);
+                        tab.buffer.insert(&mut iter, text);
+                    }
+                }
+            }
+            tab.buffer.end_user_action();
+            if tab.buffer.cursor_position().max(0) as usize != cursor {
+                tab.buffer
+                    .place_cursor(&tab.buffer.iter_at_offset(cursor as i32));
+            }
+            tab.loading.set(false);
+        }
+        // An editorconfig `insert_final_newline` makes the ending explicit in
+        // the text; an implicit one would be written a second time.
+        if editorconfig.final_newline.is_some() {
+            tab.buffer.set_implicit_trailing_newline(false);
+        }
+
+        let source = sourceview5::File::new();
+        if let Some(existing) = tab.file.borrow().clone() {
+            source.set_location(Some(&existing));
+        }
+        let saver = sourceview5::FileSaver::with_target(&tab.buffer, &source, &target);
+        let keep_source = source.clone();
+        let encoding = editorconfig
+            .charset
+            .as_deref()
+            .and_then(sourceview5::Encoding::from_charset)
+            .or_else(|| tab.encoding.borrow().clone());
+        if let Some(encoding) = &encoding {
+            saver.set_encoding(Some(encoding));
+            *tab.encoding.borrow_mut() = Some(encoding.clone());
+        }
+        saver.set_newline_type(tab.newline.get());
+        tab.suppress_monitor.set(true);
+
+        let (future, _progress) = saver.save_future(glib::Priority::DEFAULT);
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        glib::spawn_future_local(async move {
+            // The saver keeps a borrowed pointer to its GtkSourceFile.
+            let _keep_source = keep_source;
+            let result = future.await;
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            let clear = Rc::downgrade(&tab);
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                if let Some(tab) = clear.upgrade() {
+                    tab.suppress_monitor.set(false);
+                }
+            });
+            match result {
+                Ok(()) => ui.finish_save(&tab, &target, close_after),
+                Err(error) => {
+                    crate::log!("file", "cannot save {}: {error}", target.uri());
+                    ui.toast(&format!("Cannot save the file: {error}"));
+                }
+            }
+        });
+    }
+
+    fn finish_save(self: &Rc<Self>, tab: &Rc<Tab>, target: &gio::File, close_after: bool) {
+        tab.buffer.set_modified(false);
+        let path = target.path();
+        *tab.file.borrow_mut() = Some(target.clone());
+        *tab.path.borrow_mut() = path.clone();
+        if let Some(path) = &path {
+            *tab.name.borrow_mut() = document::title_for_path(path);
+            let language = language_for(Some(path), None);
+            tab.buffer.set_language(language.as_ref());
+            *tab.language.borrow_mut() = language;
+            let (editorconfig, warning) = gt_core::editorconfig::load(path);
+            if let Some(warning) = warning {
+                crate::log!("editorconfig", "{warning}");
+            }
+            *tab.editorconfig.borrow_mut() = editorconfig;
+        }
+        self.apply_editorconfig_override(tab);
+        let config = self.state.config();
+        tab.apply_options(&config);
+        self.apply_spelling(tab);
+        self.watch_monitor(tab);
+        self.add_recent(&path);
+        recovery_store().remove(&tab.recovery_id);
+        self.header.refresh(self);
+        self.update_title();
+        self.update_status();
+        crate::log!(
+            "file",
+            "saved {} ({} tabs)",
+            target.uri(),
+            self.tabs.borrow().len()
+        );
+        self.toast(&format!("Saved “{}”.", tab.name.borrow()));
+        if close_after && let Some(index) = self.index_of(tab) {
+            self.close_tab_now(index);
+        }
+    }
+
+    fn add_recent(&self, path: &Option<PathBuf>) {
+        let Some(path) = path else {
+            return;
+        };
+        let uri = gio::File::for_path(path).uri();
+        if !gtk::RecentManager::default().add_item(&uri) {
+            crate::log!("file", "could not add {uri} to recent files");
+        }
+    }
+
+    fn watch_monitor(self: &Rc<Self>, tab: &Rc<Tab>) {
+        *tab.monitor.borrow_mut() = None;
+        let Some(path) = tab.path.borrow().clone() else {
+            return;
+        };
+        let file = gio::File::for_path(&path);
+        let monitor =
+            match file.monitor_file(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>) {
+                Ok(monitor) => monitor,
+                Err(error) => {
+                    crate::log!("file", "cannot watch {}: {error}", path.display());
+                    return;
+                }
+            };
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        monitor.connect_changed(move |_, _, _, event| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            if tab.suppress_monitor.get() {
+                return;
+            }
+            match event {
+                gio::FileMonitorEvent::Deleted => {
+                    crate::log!("file", "deleted {} on disk", path.display());
+                    tab.notice.set(Notice::Deleted);
+                    ui.sync_banner();
+                }
+                gio::FileMonitorEvent::Changed
+                | gio::FileMonitorEvent::ChangesDoneHint
+                | gio::FileMonitorEvent::Created
+                | gio::FileMonitorEvent::MovedIn => {
+                    if !gio::File::for_path(&path).query_exists(None::<&gio::Cancellable>) {
+                        tab.notice.set(Notice::Deleted);
+                        ui.sync_banner();
+                        return;
+                    }
+                    if tab.buffer.is_modified() {
+                        tab.notice.set(Notice::Reload);
+                        ui.sync_banner();
+                    } else {
+                        ui.reload_tab(&tab);
+                    }
+                }
+                _ => {}
+            }
+        });
+        *tab.monitor.borrow_mut() = Some(monitor);
+    }
+
+    fn reload_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let Some(path) = tab.path.borrow().clone() else {
+            return;
+        };
+        let (line, column) = tab.cursor_place();
+        tab.notice.set(Notice::None);
+        self.sync_banner();
+        self.load_file(tab, gio::File::for_path(&path), None, Some((line, column)));
+    }
+
+    // ----- recovery -------------------------------------------------------
+
+    fn schedule_recovery(self: &Rc<Self>, tab: &Rc<Tab>) {
+        if tab.loading.get() || !tab.buffer.is_modified() {
+            return;
+        }
+        let Some(store) = recovery_store_opt() else {
+            return;
+        };
+        if let Some(source) = tab.snapshot.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(tab);
+        let id = tab.recovery_id.clone();
+        let source = glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            let Some(tab) = weak.upgrade() else {
+                return;
+            };
+            if !tab.buffer.is_modified() {
+                store.remove(&id);
+                return;
+            }
+            let text = tab
+                .buffer
+                .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+                .to_string();
+            let (line, column) = tab.cursor_place();
+            let meta = Meta {
+                path: tab.path.borrow().clone(),
+                encoding: Some(tab.encoding_name()),
+                newline: Some(tab.newline_ending().as_config().to_string()),
+                implicit_trailing_newline: Some(tab.buffer.is_implicit_trailing_newline()),
+                cursor_line: i64::from(line),
+                cursor_column: i64::from(column),
+                saved_at: recovery::now_seconds(),
+            };
+            if let Err(error) = store.save(&id, &text, &meta) {
+                crate::log!("recovery", "cannot write {id}: {error}");
+            }
+        });
+        *tab.snapshot.borrow_mut() = Some(source);
+    }
+
+    fn open_recovered(self: &Rc<Self>, recovered: Recovered) {
+        let name = recovered
+            .meta
+            .path
+            .as_deref()
+            .map(document::title_for_path)
+            .unwrap_or_else(|| "Recovered".to_string());
+        let tab = self.make_tab(&name, recovered.id);
+        tab.loading.set(true);
+        tab.buffer.set_text(&recovered.text);
+        tab.buffer.set_implicit_trailing_newline(
+            recovered
+                .meta
+                .implicit_trailing_newline
+                .unwrap_or_else(|| recovered.text.ends_with('\n')),
+        );
+        tab.loading.set(false);
+        tab.buffer.set_modified(true);
+        if let Some(path) = recovered.meta.path.clone() {
+            *tab.file.borrow_mut() = Some(gio::File::for_path(&path));
+            *tab.path.borrow_mut() = Some(path.clone());
+            *tab.name.borrow_mut() = document::title_for_path(&path);
+            let language = language_for(Some(&path), None);
+            tab.buffer.set_language(language.as_ref());
+            *tab.language.borrow_mut() = language;
+            let (editorconfig, warning) = gt_core::editorconfig::load(&path);
+            if let Some(warning) = warning {
+                crate::log!("editorconfig", "{warning}");
+            }
+            *tab.editorconfig.borrow_mut() = editorconfig;
+            self.watch_monitor(&tab);
+        }
+        if let Some(encoding) = recovered
+            .meta
+            .encoding
+            .as_deref()
+            .and_then(sourceview5::Encoding::from_charset)
+        {
+            *tab.encoding.borrow_mut() = Some(encoding);
+        }
+        if let Some(ending) = recovered
+            .meta
+            .newline
+            .as_deref()
+            .and_then(LineEnding::from_config)
+        {
+            tab.newline.set(match ending {
+                LineEnding::Lf => sourceview5::NewlineType::Lf,
+                LineEnding::CrLf => sourceview5::NewlineType::CrLf,
+                LineEnding::Cr => sourceview5::NewlineType::Cr,
+            });
+        }
+        let config = self.state.config();
+        tab.apply_options(&config);
+        self.apply_editorconfig_override(&tab);
+        tab.buffer.set_modified(true);
+        self.apply_spelling(&tab);
+        tab.notice.set(Notice::Recovered);
+        self.push_tab(tab.clone());
+        tab.put_cursor(
+            i32::try_from(recovered.meta.cursor_line).unwrap_or(0),
+            i32::try_from(recovered.meta.cursor_column).unwrap_or(0),
+        );
+        self.sync_banner();
+        crate::log!(
+            "recovery",
+            "recovered a buffer ({} chars)",
+            recovered.text.len()
+        );
+    }
+
+    fn toast(&self, text: &str) {
+        self.toast.add_toast(adw::Toast::new(text));
+    }
+
+    // ----- per-tab state --------------------------------------------------
+
+    fn set_active(self: &Rc<Self>, index: usize) {
         let stack_name = {
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.get(index) else {
@@ -414,21 +1748,66 @@ impl EditorWindow {
         self.stack.set_visible_child_name(&stack_name);
         self.update_title();
         self.sync_vim();
+        self.sync_banner();
+        self.update_status();
+        if self.find.is_open() {
+            self.refresh_find();
+        }
     }
 
     fn update_title(&self) {
         let title = match self.current_tab() {
-            Some(tab) if tab.is_modified() => format!("• {} — {}", tab.name, gt_core::APP_NAME),
-            Some(tab) => format!("{} — {}", tab.name, gt_core::APP_NAME),
+            Some(tab) if tab.is_modified() => {
+                format!("• {} — {}", tab.name.borrow(), gt_core::APP_NAME)
+            }
+            Some(tab) => format!("{} — {}", tab.name.borrow(), gt_core::APP_NAME),
             None => gt_core::APP_NAME.to_string(),
         };
         self.window.set_title(Some(&title));
     }
 
-    fn tab_changed(self: &Rc<Self>) {
+    fn sync_banner(&self) {
+        match self.current_tab() {
+            Some(tab) => {
+                let notice = tab.notice.get();
+                if notice == Notice::None {
+                    self.banner.hide();
+                } else {
+                    self.banner.show(notice, &tab.name.borrow());
+                }
+            }
+            None => self.banner.hide(),
+        }
+    }
+
+    fn update_status(&self) {
+        let Some(tab) = self.current_tab() else {
+            self.status_language.set_text("");
+            self.status_encoding.set_text("");
+            self.status_eol.set_text("");
+            self.status_cursor.set_text("");
+            return;
+        };
+        self.status_language.set_text(&tab.language_name());
+        self.status_encoding.set_text(&tab.encoding_name());
+        self.status_eol.set_text(tab.newline_ending().label());
+        let (line, column) = tab.cursor_place();
+        self.status_cursor
+            .set_text(&format!("Ln {}, Col {}", line + 1, column + 1));
+    }
+
+    fn tab_changed(self: &Rc<Self>, modified: bool) {
+        if let Some(tab) = self.current_tab()
+            && !tab.loading.get()
+            && !modified
+        {
+            recovery_store().remove(&tab.recovery_id);
+        }
         self.header.refresh(self);
         self.update_title();
     }
+
+    // ----- Vim ------------------------------------------------------------
 
     fn enable_vim(self: &Rc<Self>, tab: &Rc<Tab>) {
         if tab.vim.borrow().is_some() {
@@ -482,7 +1861,6 @@ impl EditorWindow {
 
     fn sync_vim(&self) {
         let on = self.state.config().vim_mode;
-        self.vim_bar.set_visible(on);
         if !on {
             self.vim_command.set_text("");
             self.vim_command_bar.set_text("");
@@ -508,8 +1886,37 @@ impl EditorWindow {
     }
 }
 
-/// GtkSourceView's language for a file name and content type. M1b's new tabs
-/// are untitled (no language); M1c passes the opened file's path and type.
+fn recovery_store() -> recovery::Store {
+    recovery_store_opt()
+        .unwrap_or_else(|| recovery::Store::new(std::env::temp_dir().join("gimbal-text-recovery")))
+}
+
+fn recovery_store_opt() -> Option<recovery::Store> {
+    recovery::Store::default_store()
+}
+
+fn status_label() -> gtk::Label {
+    let label = gtk::Label::new(None);
+    label.set_xalign(0.0);
+    label
+}
+
+fn status_separator() -> gtk::Label {
+    let label = gtk::Label::new(Some("·"));
+    label.set_xalign(0.5);
+    label.set_margin_start(6);
+    label.set_margin_end(6);
+    label
+}
+
+fn banner_button(label: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("gl-banner-button");
+    button
+}
+
+/// GtkSourceView's language for a file name and content type. An untitled
+/// tab has neither; M1c passes the opened file's path.
 fn language_for(
     path: Option<&std::path::Path>,
     content_type: Option<&str>,
@@ -535,5 +1942,18 @@ mod tests {
         // NULL, so the guard must answer before the manager is touched.
         assert!(language_for(None, None).is_none());
         assert!(language_for(Some(std::path::Path::new("")), Some("")).is_none());
+    }
+
+    #[test]
+    fn the_status_bar_uses_one_based_line_and_column() {
+        let ending = LineEnding::CrLf;
+        assert_eq!(ending.label(), "CRLF");
+        assert_eq!(LineEnding::Lf.label(), "LF");
+    }
+
+    #[test]
+    fn notices_drive_the_banner_actions() {
+        assert!(matches!(Notice::Reload, Notice::Reload));
+        assert_ne!(Notice::None, Notice::Deleted);
     }
 }

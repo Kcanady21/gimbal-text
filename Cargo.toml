@@ -17,6 +17,12 @@ adw = { package = "libadwaita", version = "=0.9.2", features = ["v1_9"] }
 # sourceview5 0.11.3 is the release that matches gtk4 0.11 (its gtk features
 # stop at gtk_v4_18, which is the floor; v5_18 selects the installed 5.18).
 sourceview5 = { version = "=0.11.3", features = ["v5_18"] }
+# libspelling 0.5 is the release that wraps gtk4 0.11 and sourceview5 0.11
+# (the same pair as the rest of the workspace).
+libspelling = "=0.5.0"
+# ec4rs 1.2 is a pure-Rust EditorConfig core: no C, no unsafe, no
+# dependencies. 2.0 is still a release candidate, so 1.2 is pinned.
+ec4rs = "=1.2.0"
 gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }

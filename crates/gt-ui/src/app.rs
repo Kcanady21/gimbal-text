@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::gio;
@@ -26,7 +26,9 @@ pub struct State {
     config_path: Option<PathBuf>,
     pub look: Rc<Look>,
     scale: Cell<f64>,
-    windows: RefCell<Vec<Weak<EditorWindow>>>,
+    windows: RefCell<Vec<Rc<EditorWindow>>>,
+    /// Unsaved buffers found at start. The first window takes them.
+    recovered: RefCell<Vec<gt_core::recovery::Recovered>>,
 }
 
 impl State {
@@ -48,6 +50,16 @@ impl State {
             config.editor_zoom,
             config.color_scheme.clone(),
         );
+        let recovered = gt_core::recovery::Store::default_store()
+            .map(|store| store.scan())
+            .unwrap_or_default();
+        if !recovered.is_empty() {
+            crate::log!(
+                "recovery",
+                "found {} unsaved buffer(s) to restore",
+                recovered.len()
+            );
+        }
         let state = Rc::new(Self {
             application: application.clone(),
             scale: Cell::new(config.scale),
@@ -55,6 +67,7 @@ impl State {
             config_path,
             look,
             windows: RefCell::new(Vec::new()),
+            recovered: RefCell::new(recovered),
         });
         state.install_actions();
         let weak = Rc::downgrade(&state);
@@ -81,6 +94,12 @@ impl State {
 
     pub fn config(&self) -> std::cell::Ref<'_, Config> {
         self.config.borrow()
+    }
+
+    /// Take the recovered buffers for the first window; later windows start
+    /// with an untitled tab.
+    pub fn take_recovery(&self) -> Vec<gt_core::recovery::Recovered> {
+        std::mem::take(&mut *self.recovered.borrow_mut())
     }
 
     /// Every action is a named command; these app actions only build the
@@ -141,7 +160,19 @@ impl State {
     }
 
     pub fn register_window(&self, window: &Rc<EditorWindow>) {
-        self.windows.borrow_mut().push(Rc::downgrade(window));
+        self.windows.borrow_mut().push(window.clone());
+    }
+
+    /// The window's `destroy` handler calls this once the close is certain.
+    pub fn unregister_window(&self, window: &adw::ApplicationWindow) {
+        let removed = {
+            let mut windows = self.windows.borrow_mut();
+            forget_where(&mut windows, |open| open.gtk_window() == window)
+        };
+        if removed {
+            let open = self.windows.borrow().len();
+            crate::log!("window", "closed ({open} open)");
+        }
     }
 
     pub fn apply_editor_options(&self) {
@@ -157,11 +188,9 @@ impl State {
     }
 
     fn window_list(&self) -> Vec<Rc<EditorWindow>> {
-        self.windows
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+        // Closed windows unregister from their `destroy` handler, so every
+        // entry here is still open.
+        self.windows.borrow().clone()
     }
 
     fn active_window(&self) -> Option<Rc<EditorWindow>> {
@@ -228,6 +257,59 @@ impl State {
         crate::log!("vim", "mode {}", if on { "on" } else { "off" });
     }
 
+    /// Turn spell check on or off for the active tab's file type. On writes a
+    /// language code; off writes `[spelling_files] <type> = "off"`.
+    fn toggle_spelling(self: &Rc<Self>, window: &Rc<EditorWindow>) {
+        let language_id = window.current_language_id();
+        let key = language_id.clone().unwrap_or_else(|| "text".to_string());
+        let enabled = self
+            .config
+            .borrow()
+            .spelling_enabled_for(language_id.as_deref());
+        let value = if enabled {
+            config::SPELLING_OFF.to_string()
+        } else {
+            self.config
+                .borrow()
+                .spelling_language_for(language_id.as_deref())
+                .or_else(crate::spell::default_language)
+                .unwrap_or_else(|| "en_US".to_string())
+        };
+        self.config
+            .borrow_mut()
+            .spelling_files
+            .insert(key.clone(), value.clone());
+        self.with_path(|path| config::write_spelling_file(path, &key, &value));
+        for window in self.window_list() {
+            window.apply_spelling_options();
+        }
+        crate::log!(
+            "spell",
+            "{} for {} ({value})",
+            if enabled { "off" } else { "on" },
+            if key.is_empty() { "untitled" } else { &key }
+        );
+    }
+
+    fn set_spelling_language(self: &Rc<Self>, window: &Rc<EditorWindow>, language: &str) {
+        let key = window
+            .current_language_id()
+            .unwrap_or_else(|| "text".to_string());
+        self.config
+            .borrow_mut()
+            .spelling_files
+            .insert(key.clone(), language.to_string());
+        self.with_path(|path| config::write_spelling_file(path, &key, language));
+        for window in self.window_list() {
+            window.apply_spelling_options();
+        }
+        crate::log!(
+            "spell",
+            "{} uses {language}",
+            if key.is_empty() { "untitled" } else { &key }
+        );
+    }
+
     /// Run one validated command. `caller` is logged so a bad shortcut
     /// binding is easy to tell from a menu click.
     pub fn dispatch(self: &Rc<Self>, caller: Caller, invocation: Invocation) {
@@ -280,6 +362,77 @@ impl State {
                 };
                 self.set_color_scheme(scheme);
             }
+            "file.open"
+            | "file.save"
+            | "file.save-as"
+            | "file.reload"
+            | "file.keep-mine"
+            | "file.dismiss-notice"
+            | "file.line-ending"
+            | "file.reopen-encoding"
+            | "file.open-path"
+            | "tab.close-discard"
+            | "tab.save-and-close"
+            | "edit.find"
+            | "edit.replace"
+            | "edit.find-next"
+            | "edit.find-previous"
+            | "edit.replace-one"
+            | "edit.replace-all"
+            | "edit.find-regex"
+            | "edit.find-case"
+            | "edit.find-word"
+            | "spell.toggle"
+            | "spell.language" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "file.open" => window.open_dialog(),
+                    "file.open-path" => {
+                        if let Some(ArgValue::Text(path)) = invocation.get("path") {
+                            window.open_path(Path::new(path));
+                        }
+                    }
+                    "file.save" => window.save_current(false, false),
+                    "file.save-as" => window.save_current(true, false),
+                    "file.reload" => window.reload_current(),
+                    "file.keep-mine" => window.keep_mine(),
+                    "file.dismiss-notice" => window.dismiss_notice(),
+                    "file.line-ending" => {
+                        if let Some(ArgValue::Text(ending)) = invocation.get("ending") {
+                            window.set_line_ending(ending);
+                        }
+                    }
+                    "file.reopen-encoding" => {
+                        if let Some(ArgValue::Text(encoding)) = invocation.get("encoding") {
+                            window.reopen_encoding(encoding);
+                        }
+                    }
+                    "tab.close-discard" => window.close_active_discard(),
+                    "tab.save-and-close" => window.save_active_and_close(),
+                    "edit.find" => window.open_find(false),
+                    "edit.replace" => window.open_find(true),
+                    "edit.find-next" => window.find_next(true),
+                    "edit.find-previous" => window.find_next(false),
+                    "edit.replace-one" => window.replace_one(),
+                    "edit.replace-all" => {
+                        let replaced = window.replace_all();
+                        window.replaced_toast(replaced);
+                    }
+                    "edit.find-regex" | "edit.find-case" | "edit.find-word" => {
+                        window.toggle_search_pref(invocation.name())
+                    }
+                    "spell.toggle" => self.toggle_spelling(&window),
+                    "spell.language" => {
+                        if let Some(ArgValue::Text(language)) = invocation.get("language") {
+                            self.set_spelling_language(&window, language);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             "tab.new" | "tab.close" | "tab.next" | "tab.previous" | "tab.move"
             | "view.goto-line" => {
                 let Some(window) = self.active_window() else {
@@ -316,4 +469,43 @@ fn number_argument(invocation: &Invocation, name: &str) -> Option<usize> {
 
 fn action_name(command: &str) -> String {
     command.replace('.', "-")
+}
+
+/// Remove the first entry that matches. Returns whether one was removed; a
+/// second close of the same window is a no-op.
+fn forget_where<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
+    match items.iter().position(matches) {
+        Some(index) => {
+            items.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forget_where;
+
+    #[test]
+    fn forgetting_a_window_removes_only_that_one() {
+        let mut windows = vec![1_u32, 2, 3];
+        assert!(forget_where(&mut windows, |open| *open == 2));
+        assert_eq!(windows, [1, 3]);
+    }
+
+    #[test]
+    fn forgetting_a_window_twice_is_a_no_op() {
+        let mut windows = vec![1_u32, 2];
+        assert!(forget_where(&mut windows, |open| *open == 1));
+        assert!(!forget_where(&mut windows, |open| *open == 1));
+        assert_eq!(windows, [2]);
+    }
+
+    #[test]
+    fn forgetting_the_last_window_leaves_an_empty_list() {
+        let mut windows = vec![7_u32];
+        assert!(forget_where(&mut windows, |open| *open == 7));
+        assert!(windows.is_empty());
+    }
 }

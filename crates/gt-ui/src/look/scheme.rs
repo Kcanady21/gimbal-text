@@ -27,10 +27,13 @@ pub const REQUIRED_STYLES: &[&str] = &[
     "text",
     "keyword",
     "def:keyword",
+    "def:preprocessor",
+    "def:statement",
     "type",
     "def:type",
     "function",
     "def:function",
+    "def:builtin",
     "string",
     "def:string",
     "constant",
@@ -39,6 +42,18 @@ pub const REQUIRED_STYLES: &[&str] = &[
     "def:number",
     "comment",
     "def:comment",
+    "def:identifier",
+    "def:special-char",
+    "def:special-constant",
+    "def:operator",
+    "def:emphasis",
+    "def:strong-emphasis",
+    "def:link-text",
+    "def:link-destination",
+    "def:inline-code",
+    "def:monospace",
+    "def:list-marker",
+    "def:blockquote-marker",
     "error",
     "def:error",
     "def:heading",
@@ -46,6 +61,7 @@ pub const REQUIRED_STYLES: &[&str] = &[
     "current-line",
     "current-line-number",
     "selection",
+    "search-match",
     "bracket-match",
     "draw-spaces",
 ];
@@ -367,6 +383,7 @@ pub fn render(theme: &Theme, dark: bool) -> String {
     let line_numbers = theme.fg.mix(theme.bg, 0.40);
     let current_line = theme.accent.to_hex_alpha(0.10);
     let selection = theme.accent_bg.to_hex_alpha(0.45);
+    let search_match = theme.accent_bg.to_hex_alpha(0.30);
     let fg = theme.fg.to_hex();
     let error = theme.error_bg.to_hex();
     let variant = if dark { "dark" } else { "light" };
@@ -390,6 +407,9 @@ pub fn render(theme: &Theme, dark: bool) -> String {
     xml.push_str(&format!(
         "  <color name=\"selection\" value=\"{selection}\"/>\n"
     ));
+    xml.push_str(&format!(
+        "  <color name=\"search_match\" value=\"{search_match}\"/>\n"
+    ));
 
     // Global styles. `text` deliberately has no background: the window's
     // translucency must show through the editor.
@@ -404,6 +424,7 @@ pub fn render(theme: &Theme, dark: bool) -> String {
         line_numbers.to_hex()
     ));
     xml.push_str("  <style name=\"selection\" background=\"selection\"/>\n");
+    xml.push_str("  <style name=\"search-match\" background=\"search_match\"/>\n");
     xml.push_str(&format!(
         "  <style name=\"draw-spaces\" foreground=\"{}\"/>\n",
         line_numbers.to_hex()
@@ -416,7 +437,12 @@ pub fn render(theme: &Theme, dark: bool) -> String {
         "  <style name=\"bracket-mismatch\" foreground=\"{error}\" bold=\"true\" underline=\"single\"/>\n"
     ));
 
-    for name in ["keyword", "def:keyword"] {
+    for name in [
+        "keyword",
+        "def:keyword",
+        "def:preprocessor",
+        "def:statement",
+    ] {
         xml.push_str(&format!(
             "  <style name=\"{name}\" foreground=\"{}\" bold=\"true\"/>\n",
             keyword.to_hex()
@@ -428,13 +454,20 @@ pub fn render(theme: &Theme, dark: bool) -> String {
             type_.to_hex()
         ));
     }
-    for name in ["function", "def:function"] {
+    for name in ["function", "def:function", "def:builtin"] {
         xml.push_str(&format!(
             "  <style name=\"{name}\" foreground=\"{}\"/>\n",
             function.to_hex()
         ));
     }
-    for name in ["string", "def:string"] {
+    for name in [
+        "string",
+        "def:string",
+        "def:special-char",
+        "def:link-destination",
+        "def:inline-code",
+        "def:monospace",
+    ] {
         xml.push_str(&format!(
             "  <style name=\"{name}\" foreground=\"{}\"/>\n",
             string.to_hex()
@@ -443,6 +476,7 @@ pub fn render(theme: &Theme, dark: bool) -> String {
     for name in [
         "constant",
         "def:constant",
+        "def:special-constant",
         "number",
         "def:number",
         "def:decimal",
@@ -455,12 +489,29 @@ pub fn render(theme: &Theme, dark: bool) -> String {
             constant.to_hex()
         ));
     }
-    for name in ["comment", "def:comment"] {
+    for name in ["comment", "def:comment", "def:blockquote-marker"] {
         xml.push_str(&format!(
             "  <style name=\"{name}\" foreground=\"{}\" italic=\"true\"/>\n",
             comment.to_hex()
         ));
     }
+    for name in ["def:identifier", "def:operator"] {
+        xml.push_str(&format!("  <style name=\"{name}\" foreground=\"{fg}\"/>\n"));
+    }
+    xml.push_str(&format!(
+        "  <style name=\"def:emphasis\" foreground=\"{fg}\" italic=\"true\"/>\n"
+    ));
+    xml.push_str(&format!(
+        "  <style name=\"def:strong-emphasis\" foreground=\"{fg}\" bold=\"true\"/>\n"
+    ));
+    xml.push_str(&format!(
+        "  <style name=\"def:link-text\" foreground=\"{}\"/>\n",
+        keyword.to_hex()
+    ));
+    xml.push_str(&format!(
+        "  <style name=\"def:list-marker\" foreground=\"{}\" bold=\"true\"/>\n",
+        keyword.to_hex()
+    ));
     for name in ["error", "def:error"] {
         xml.push_str(&format!(
             "  <style name=\"{name}\" foreground=\"{error}\"/>\n"

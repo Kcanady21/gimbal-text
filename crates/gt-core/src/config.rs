@@ -27,6 +27,9 @@ pub const MAX_TAB_WIDTH: u32 = 16;
 /// The `color_scheme` value that means "generate the scheme from the theme".
 pub const FOLLOW_DESKTOP: &str = "follow";
 
+/// A `[spelling_files]` entry that turns spell check off for one file type.
+pub const SPELLING_OFF: &str = "off";
+
 /// Every action's shortcut until the keybinding editor (M2) writes an entry
 /// into `[shortcuts]`. GNOME-style, as Kyle chose on Nov 30.
 ///
@@ -38,10 +41,17 @@ pub const FOLLOW_DESKTOP: &str = "follow";
 /// scale commands have no default; `<Control>plus` needs Shift on a US layout.
 pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("app.quit", &["<Control>q"]),
+    ("file.open", &["<Control>o"]),
+    ("file.save", &["<Control>s"]),
+    ("file.save-as", &["<Control><Shift>s"]),
     ("tab.new", &["<Control>t", "<Control>n"]),
     ("tab.close", &["<Control>w"]),
     ("tab.next", &["<Control>Page_Down"]),
     ("tab.previous", &["<Control>Page_Up"]),
+    ("edit.find", &["<Control>f"]),
+    ("edit.replace", &["<Control>h"]),
+    ("edit.find-next", &["<Control>g"]),
+    ("edit.find-previous", &["<Control><Shift>g"]),
     ("view.goto-line", &["<Control>i"]),
     (
         "view.text-zoom-in",
@@ -78,6 +88,16 @@ pub struct Config {
     /// `FOLLOW_DESKTOP`, or the id of an installed GtkSourceView scheme.
     pub color_scheme: String,
     pub vim_mode: bool,
+    /// The master spell-check switch. Per-file-type entries below can still
+    /// turn it off (or on) for one language.
+    pub spelling: bool,
+    /// The default libspelling language code; empty means the provider's
+    /// default.
+    pub spelling_language: String,
+    /// GtkSourceView language id → `SPELLING_OFF` or a libspelling language
+    /// code. An absent entry keeps the default: on for plain text and
+    /// Markdown, off for code.
+    pub spelling_files: BTreeMap<String, String>,
     /// Command name → GTK accelerator strings. Empty means the defaults.
     pub shortcuts: BTreeMap<String, Vec<String>>,
 }
@@ -100,6 +120,9 @@ impl Default for Config {
             insert_spaces: true,
             color_scheme: FOLLOW_DESKTOP.to_string(),
             vim_mode: false,
+            spelling: true,
+            spelling_language: String::new(),
+            spelling_files: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -127,6 +150,35 @@ impl Config {
     /// The shortcut for `command`, kept for callers that only want one.
     pub fn shortcut(&self, command: &str) -> Option<String> {
         self.accelerator(command)
+    }
+
+    /// Whether spell check runs for a file type. Plain text and Markdown are
+    /// on by default; code is off until the user turns it on, because the
+    /// checker only sees comments and strings there.
+    pub fn spelling_enabled_for(&self, language_id: Option<&str>) -> bool {
+        if !self.spelling {
+            return false;
+        }
+        // An untitled buffer is plain text; share the `text` entry so the
+        // menu toggle applies to saved `.txt` files too.
+        let key = language_id.unwrap_or("text");
+        match self.spelling_files.get(key) {
+            Some(value) => !value.eq_ignore_ascii_case(SPELLING_OFF),
+            None => matches!(language_id, None | Some("text") | Some("markdown")),
+        }
+    }
+
+    /// The language libspelling should use for a file type: its configured
+    /// entry, else the default, else the provider's own default.
+    pub fn spelling_language_for(&self, language_id: Option<&str>) -> Option<String> {
+        let key = language_id.unwrap_or("text");
+        if let Some(value) = self.spelling_files.get(key)
+            && !value.eq_ignore_ascii_case(SPELLING_OFF)
+            && !value.is_empty()
+        {
+            return Some(value.clone());
+        }
+        (!self.spelling_language.is_empty()).then(|| self.spelling_language.clone())
     }
 }
 
@@ -264,6 +316,19 @@ pub fn parse(text: &str) -> Loaded {
             "vim_mode" => {
                 loaded.config.vim_mode = boolean(key, item, false, &mut loaded.warnings);
             }
+            "spelling" => {
+                loaded.config.spelling = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "spelling_language" => {
+                loaded.config.spelling_language = plain_string(key, item, &mut loaded.warnings);
+            }
+            "spelling_files" => {
+                spelling_files(
+                    item,
+                    &mut loaded.config.spelling_files,
+                    &mut loaded.warnings,
+                );
+            }
             "shortcuts" => shortcuts(item, &mut loaded.config.shortcuts, &mut loaded.warnings),
             other => loaded
                 .warnings
@@ -361,6 +426,41 @@ fn choice(key: &str, item: &Item, default: &str, warnings: &mut Vec<String>) -> 
         None => {
             warnings.push(format!("{key}: expected a string, using {default}"));
             default.to_string()
+        }
+    }
+}
+
+/// A string key whose empty value is meaningful (`spelling_language`).
+fn plain_string(key: &str, item: &Item, warnings: &mut Vec<String>) -> String {
+    match item.as_str() {
+        Some(text) => text.trim().to_string(),
+        None => {
+            warnings.push(format!("{key}: expected a string, ignored"));
+            String::new()
+        }
+    }
+}
+
+/// `[spelling_files]`: a GtkSourceView language id → `off` or a libspelling
+/// language code.
+fn spelling_files(item: &Item, out: &mut BTreeMap<String, String>, warnings: &mut Vec<String>) {
+    let Some(table) = item.as_table_like() else {
+        warnings.push("spelling_files: expected a table, ignored".to_string());
+        return;
+    };
+    for (language, item) in table.iter() {
+        match item.as_str() {
+            Some(value) if !value.trim().is_empty() => {
+                out.insert(language.to_string(), value.trim().to_string());
+            }
+            Some(_) => {
+                warnings.push(format!("spelling_files.{language}: empty, ignored"));
+            }
+            None => {
+                warnings.push(format!(
+                    "spelling_files.{language}: expected a language code or \"off\", ignored"
+                ));
+            }
         }
     }
 }
@@ -464,14 +564,40 @@ fn collect_shortcuts(
 /// valid TOML, is left untouched and the error returned: overwriting it would
 /// lose every other key, and a hand-editing typo must not wipe the config.
 pub fn write_key(path: &Path, key: &str, value: toml_edit::Item) -> std::io::Result<()> {
-    let mut document = match std::fs::read_to_string(path) {
+    let mut document = read_document(path)?;
+    document[key] = value;
+    write_document(path, &document)
+}
+
+/// Set one file type's spell-check entry in `[spelling_files]`, keeping the
+/// rest of the file and its comments.
+pub fn write_spelling_file(path: &Path, language_id: &str, value: &str) -> std::io::Result<()> {
+    let mut document = read_document(path)?;
+    let table = document
+        .as_table_mut()
+        .entry("spelling_files")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = table.as_table_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "spelling_files is not a table",
+        )
+    })?;
+    table.insert(language_id, toml_edit::value(value));
+    write_document(path, &document)
+}
+
+fn read_document(path: &Path) -> std::io::Result<DocumentMut> {
+    match std::fs::read_to_string(path) {
         Ok(text) => text
             .parse::<DocumentMut>()
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
-        Err(error) => return Err(error),
-    };
-    document[key] = value;
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_document(path: &Path, document: &DocumentMut) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -530,6 +656,9 @@ mod tests {
         assert!(config.insert_spaces);
         assert_eq!(config.color_scheme, FOLLOW_DESKTOP);
         assert!(!config.vim_mode);
+        assert!(config.spelling);
+        assert!(config.spelling_language.is_empty());
+        assert!(config.spelling_files.is_empty());
         assert!(config.shortcuts.is_empty());
         assert_eq!(
             config.accelerator("app.quit").as_deref(),
@@ -620,6 +749,11 @@ mod tests {
             insert_spaces = false
             color_scheme = "Adwaita-dark"
             vim_mode = true
+            spelling = true
+            spelling_language = "en_GB"
+            [spelling_files]
+            markdown = "en_US"
+            rust = "off"
             [shortcuts]
             app.quit = "<Control><Shift>q"
             tab.new = ["<Control>t", "<Control>j"]
@@ -641,6 +775,20 @@ mod tests {
         assert!(!loaded.config.insert_spaces);
         assert_eq!(loaded.config.color_scheme, "Adwaita-dark");
         assert!(loaded.config.vim_mode);
+        assert!(loaded.config.spelling);
+        assert_eq!(loaded.config.spelling_language, "en_GB");
+        assert_eq!(
+            loaded
+                .config
+                .spelling_files
+                .get("markdown")
+                .map(String::as_str),
+            Some("en_US")
+        );
+        assert_eq!(
+            loaded.config.spelling_files.get("rust").map(String::as_str),
+            Some("off")
+        );
         assert_eq!(
             loaded.config.accelerator("app.quit").as_deref(),
             Some("<Control><Shift>q")
@@ -826,6 +974,110 @@ mod tests {
         assert_eq!(loaded.config.scale, 0.6);
         assert_eq!(loaded.config.opacity, DEFAULT_OPACITY);
         assert_eq!(loaded.config.word_wrap, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spelling_is_on_for_prose_and_off_for_code_by_default() {
+        let config = Config::default();
+        assert!(config.spelling_enabled_for(None));
+        assert!(config.spelling_enabled_for(Some("text")));
+        assert!(config.spelling_enabled_for(Some("markdown")));
+        assert!(!config.spelling_enabled_for(Some("rust")));
+        assert!(!config.spelling_enabled_for(Some("nix")));
+        assert_eq!(config.spelling_language_for(Some("markdown")), None);
+    }
+
+    #[test]
+    fn spelling_entries_override_one_file_type() {
+        let loaded = parse(
+            r#"
+            spelling_language = "en_GB"
+            [spelling_files]
+            markdown = "off"
+            rust = "en_US"
+            "#,
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let config = loaded.config;
+        assert!(!config.spelling_enabled_for(Some("markdown")));
+        assert!(config.spelling_enabled_for(Some("rust")));
+        assert_eq!(
+            config.spelling_language_for(Some("rust")).as_deref(),
+            Some("en_US")
+        );
+        assert_eq!(
+            config.spelling_language_for(Some("text")).as_deref(),
+            Some("en_GB")
+        );
+        // The master switch wins over every entry.
+        let mut off = config.clone();
+        off.spelling = false;
+        assert!(!off.spelling_enabled_for(Some("text")));
+        assert!(!off.spelling_enabled_for(Some("rust")));
+    }
+
+    #[test]
+    fn an_untitled_buffer_uses_the_plain_text_spelling_entry() {
+        let loaded = parse("[spelling_files]\ntext = \"off\"\nmarkdown = \"en_GB\"\n");
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(!loaded.config.spelling_enabled_for(None));
+        assert!(!loaded.config.spelling_enabled_for(Some("text")));
+        assert!(loaded.config.spelling_enabled_for(Some("markdown")));
+        assert_eq!(loaded.config.spelling_language_for(None).as_deref(), None);
+        assert_eq!(
+            loaded
+                .config
+                .spelling_language_for(Some("markdown"))
+                .as_deref(),
+            Some("en_GB")
+        );
+    }
+
+    #[test]
+    fn a_bad_spelling_entry_is_dropped_with_a_warning() {
+        let loaded = parse("[spelling_files]\nrust = 7\nmarkdown = \"\"\n");
+        assert_eq!(loaded.warnings.len(), 2, "{:?}", loaded.warnings);
+        assert!(loaded.config.spelling_files.is_empty());
+    }
+
+    #[test]
+    fn writing_a_spelling_entry_keeps_the_other_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-spelling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# Kyle's notes\nopacity = 0.7\n\n[shortcuts]\napp.quit = \"<Control>q\"\n",
+        )
+        .unwrap();
+        write_spelling_file(&path, "markdown", "en_US").unwrap();
+        write_spelling_file(&path, "rust", SPELLING_OFF).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Kyle's notes"), "{text}");
+        assert!(text.contains("[shortcuts]"), "{text}");
+        let loaded = load(Some(&path));
+        assert_eq!(
+            loaded
+                .config
+                .spelling_files
+                .get("markdown")
+                .map(String::as_str),
+            Some("en_US")
+        );
+        assert_eq!(
+            loaded.config.spelling_files.get("rust").map(String::as_str),
+            Some(SPELLING_OFF)
+        );
+        assert_eq!(loaded.config.opacity, 0.7);
+        assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

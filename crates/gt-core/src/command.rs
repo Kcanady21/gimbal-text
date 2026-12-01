@@ -60,8 +60,9 @@ pub struct CommandSpec {
 }
 
 const TAB_INDEX: ArgKind = ArgKind::Number { min: 0, max: 999 };
+const LINE_ENDINGS: &[&str] = &["lf", "crlf", "cr"];
 
-/// Every command M1b knows. The UI may only call these.
+/// Every command M1c knows. The UI may only call these.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "app.quit",
@@ -74,6 +75,63 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "file.open",
+        summary: "Open a file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.open-path",
+        summary: "Open a file at a known path.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "file.save",
+        summary: "Save the current file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.save-as",
+        summary: "Save the current file under another name.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.reload",
+        summary: "Reload the current file from disk.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.keep-mine",
+        summary: "Keep the buffer when the file changed on disk.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.dismiss-notice",
+        summary: "Dismiss the current tab's notice.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.line-ending",
+        summary: "Choose the line ending to save with.",
+        args: &[ArgSpec {
+            name: "ending",
+            kind: ArgKind::Choice(LINE_ENDINGS),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "file.reopen-encoding",
+        summary: "Reopen the file with a chosen encoding.",
+        args: &[ArgSpec {
+            name: "encoding",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
         name: "tab.new",
         summary: "Open a new tab.",
         args: &[],
@@ -81,6 +139,16 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "tab.close",
         summary: "Close the current tab.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.close-discard",
+        summary: "Close the current tab without saving.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tab.save-and-close",
+        summary: "Save the current tab, then close it.",
         args: &[],
     },
     CommandSpec {
@@ -187,6 +255,65 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "view.vim-mode",
         summary: "Toggle Vim mode.",
         args: &[],
+    },
+    CommandSpec {
+        name: "edit.find",
+        summary: "Find in the current file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.replace",
+        summary: "Find and replace in the current file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.find-next",
+        summary: "Go to the next match.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.find-previous",
+        summary: "Go to the previous match.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.replace-one",
+        summary: "Replace the next match.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.replace-all",
+        summary: "Replace every match.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.find-regex",
+        summary: "Toggle regular expressions in the find bar.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.find-case",
+        summary: "Toggle case-sensitive searching.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "edit.find-word",
+        summary: "Toggle whole-word searching.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "spell.toggle",
+        summary: "Toggle spell check for this file type.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "spell.language",
+        summary: "Choose the spell-check language for this file type.",
+        args: &[ArgSpec {
+            name: "language",
+            kind: ArgKind::Text,
+            required: true,
+        }],
     },
 ];
 
@@ -483,6 +610,47 @@ mod tests {
         let command = validate(&Invocation::new("view.color-scheme").arg("scheme", "Adwaita"))
             .expect("a scheme");
         assert_eq!(command.name, "view.color-scheme");
+    }
+
+    #[test]
+    fn the_file_search_and_spelling_commands_validate() {
+        for name in [
+            "file.open",
+            "file.save",
+            "file.save-as",
+            "file.reload",
+            "file.keep-mine",
+            "file.dismiss-notice",
+            "tab.close-discard",
+            "tab.save-and-close",
+            "edit.find",
+            "edit.replace",
+            "edit.find-next",
+            "edit.find-previous",
+            "edit.replace-one",
+            "edit.replace-all",
+            "edit.find-regex",
+            "edit.find-case",
+            "edit.find-word",
+            "spell.toggle",
+        ] {
+            validate(&Invocation::new(name)).unwrap_or_else(|error| panic!("{error}"));
+        }
+        for ending in ["lf", "crlf", "cr"] {
+            validate(&Invocation::new("file.line-ending").arg("ending", ending))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        assert_eq!(
+            validate(&Invocation::new("file.line-ending").arg("ending", "native"))
+                .expect_err("native is not a choice")
+                .kind,
+            CommandErrorKind::WrongType
+        );
+        validate(&Invocation::new("file.reopen-encoding").arg("encoding", "UTF-8"))
+            .expect("an encoding");
+        validate(&Invocation::new("spell.language").arg("language", "en_US"))
+            .expect("a spelling language");
+        validate(&Invocation::new("file.open-path").arg("path", "/tmp/notes.md")).expect("a path");
     }
 
     #[test]

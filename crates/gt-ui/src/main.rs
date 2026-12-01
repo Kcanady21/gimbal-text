@@ -2,10 +2,12 @@
 //! Gimbal Text: the GTK4 + libadwaita front end.
 
 mod app;
+mod find;
 mod header;
 mod log;
 mod look;
 mod platform;
+mod spell;
 mod window;
 
 use std::cell::RefCell;
