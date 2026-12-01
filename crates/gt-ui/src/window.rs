@@ -444,6 +444,7 @@ pub struct EditorWindow {
     editor_area: gtk::Box,
     /// The split view currently in `editor_area`, so it can release its tiles.
     split_view: RefCell<Option<Rc<split::SplitView>>>,
+    dissolving_split: RefCell<Option<Rc<split::SplitView>>>,
     /// The group `editor_area` was built for, so a focus change within it only
     /// updates the ring instead of rebuilding every tile.
     shown_group: Cell<Option<gt_core::workspace::GroupId>>,
@@ -586,6 +587,7 @@ impl EditorWindow {
             search_prefs: RefCell::new(SearchPrefs::default()),
             editor_area,
             split_view: RefCell::new(None),
+            dissolving_split: RefCell::new(None),
             shown_group: Cell::new(None),
             workspace: RefCell::new(None),
             tabs: RefCell::new(Vec::new()),
@@ -904,6 +906,9 @@ impl EditorWindow {
     /// The scale changed: the stylesheet is regenerated once by `Look`; the
     /// blur's corner radius and the sidebar's widths are the per-window part.
     pub fn set_scale(self: &Rc<Self>, scale: f64) {
+        if let Some(view) = self.split_view.borrow().as_ref() {
+            view.update_metrics();
+        }
         self.sidebar.set_scale(scale);
         self.window.set_size_request(
             sidebar_layout::minimum_window_width(scale, self.sidebar.minimum_width()),
@@ -923,6 +928,9 @@ impl EditorWindow {
     /// reloaded by `Look`; the tab labels need their character budget again,
     /// and the sidebar must measure its pages and title at the new text size.
     pub fn ui_text_changed(self: &Rc<Self>) {
+        if let Some(view) = self.split_view.borrow().as_ref() {
+            view.update_metrics();
+        }
         self.header.refresh(self);
         self.sidebar.log_page_widths();
         self.quick.invalidate();
@@ -2175,6 +2183,57 @@ impl EditorWindow {
         }
     }
 
+    pub(crate) fn split_drop(
+        self: &Rc<Self>,
+        group: workspace::GroupId,
+        from: TabId,
+        drop: workspace::Drop,
+    ) -> bool {
+        let applied = self.model_mut(|window| {
+            window
+                .focused_group()
+                .is_some_and(|shown| shown.id == group)
+                && window
+                    .group_of(from)
+                    .is_some_and(|source| source.id == group)
+                && window.apply_tile_drop(from, drop).is_ok()
+        }) == Some(true);
+        if applied {
+            self.sync_order();
+            self.set_active(self.active.get());
+            self.refresh_body(true);
+            self.header.refresh(self);
+            if let Some(tab) = self.current_tab() {
+                tab.view.grab_focus();
+            }
+        }
+        applied
+    }
+
+    pub(crate) fn split_sizes(
+        self: &Rc<Self>,
+        group: workspace::GroupId,
+        layout: workspace::SplitLayout,
+    ) {
+        let changed = self.model_mut(|window| {
+            if window.focused_group().is_none_or(|shown| shown.id != group) {
+                return false;
+            }
+            let Some(current) = window.groups.get_mut(&group) else {
+                return false;
+            };
+            if current.layout.columns != layout.columns || current.layout == layout {
+                return false;
+            }
+            current.layout.heights = layout.heights;
+            current.layout.widths = layout.widths;
+            true
+        }) == Some(true);
+        if changed {
+            self.refresh_body(true);
+        }
+    }
+
     /// Move the focus between tiles.
     pub fn focus_tile(self: &Rc<Self>, direction: FocusDir) {
         match self.model_mut(|window| window.focus_dir(direction)) {
@@ -2193,6 +2252,7 @@ impl EditorWindow {
     }
 
     /// The model's focused tab.
+    #[cfg(test)]
     pub fn focused_tab_id(&self) -> Option<TabId> {
         self.model(|window| window.focused_tab)
     }
@@ -4620,9 +4680,8 @@ impl EditorWindow {
         view.refresh_titles(&titles);
     }
 
-    /// Put the focused group in the body: one tab's scroller, or the split's
-    /// tiles. A focus change inside the same split only moves the ring; a
-    /// layout change (`force`) rebuilds it.
+    /// Put the focused group in the body and reuse its split widgets
+    /// across layout changes.
     fn refresh_body(self: &Rc<Self>, force: bool) {
         let Some(window) = self.workspace.borrow().clone() else {
             return;
@@ -4630,18 +4689,43 @@ impl EditorWindow {
         let Some(group) = window.focused_group() else {
             return;
         };
-        if !force && self.shown_group.get() == Some(group.id) {
-            if let Some(view) = self.split_view.borrow().as_ref() {
-                view.set_focused(window.focused_tab);
+        let existing = self.split_view.borrow().clone();
+        let same_group = self.shown_group.get() == Some(group.id);
+        let focused = window.focused_tab;
+        if !group.is_split() {
+            if same_group
+                && existing.is_none()
+                && (!force || self.dissolving_split.borrow().is_some())
+            {
+                return;
             }
+            self.shown_group.set(Some(group.id));
+            let Some(tab) = self.tab_by_id(focused) else {
+                return;
+            };
+            let old = self.split_view.borrow_mut().take();
+            if let Some(old) = old {
+                let weak = Rc::downgrade(self);
+                if old.group() == group.id
+                    && old.dissolve(focused, move |view| {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.finish_split_dissolve(view, focused);
+                        }
+                    })
+                {
+                    *self.dissolving_split.borrow_mut() = Some(old);
+                    return;
+                }
+                old.release();
+            }
+            self.show_single_editor(&tab);
             return;
         }
-        let group_id = group.id;
-        let split = group.is_split();
-        let columns = group.layout.columns.clone();
-        let heights = group.layout.heights.clone();
-        let widths = group.layout.widths.clone();
-        let focused = window.focused_tab;
+
+        if !force && let Some(view) = existing.as_ref().filter(|view| view.group() == group.id) {
+            view.set_focused(focused);
+            return;
+        }
         let tiles: Vec<split::TileInfo> = group
             .tabs
             .iter()
@@ -4656,35 +4740,67 @@ impl EditorWindow {
                 })
             })
             .collect();
+        if let Some(view) = existing.as_ref().filter(|view| view.group() == group.id) {
+            view.sync(tiles, &group.layout);
+            view.set_focused(focused);
+            return;
+        }
 
+        let formation = self.editor_area.first_child().and_then(|child| {
+            tiles
+                .iter()
+                .find(|tile| child == tile.scroller)
+                .filter(|_| child.is_mapped() && child.width() > 1 && child.height() > 1)
+                .map(|tile| (tile.id, child.width(), child.height()))
+        });
         if let Some(old) = self.split_view.borrow_mut().take() {
+            old.release();
+        }
+        if let Some(old) = self.dissolving_split.borrow_mut().take() {
             old.release();
         }
         while let Some(child) = self.editor_area.first_child() {
             self.editor_area.remove(&child);
         }
-        if split {
-            let view = split::SplitView::new(
-                self,
-                group_id,
-                tiles,
-                &columns,
-                &heights,
-                &widths,
-                self.state.scale(),
-            );
-            view.widget().set_hexpand(true);
-            view.widget().set_vexpand(true);
-            view.set_focused(focused);
-            self.editor_area.append(view.widget());
-            *self.split_view.borrow_mut() = Some(view);
-        } else if let Some(tab) = group.tabs.first().and_then(|id| self.tab_by_id(*id)) {
-            tab.scroller.set_hexpand(true);
-            tab.scroller.set_vexpand(true);
-            self.editor_area.append(&tab.scroller);
+        let view = split::SplitView::new(self, group.id, tiles, &group.layout, formation);
+        view.set_focused(focused);
+        self.editor_area.append(view.widget());
+        *self.split_view.borrow_mut() = Some(view);
+        self.shown_group.set(Some(group.id));
+        if let Some(tab) = self.current_tab() {
             tab.view.grab_focus();
         }
-        self.shown_group.set(Some(group_id));
+    }
+
+    fn finish_split_dissolve(self: &Rc<Self>, view: &Rc<split::SplitView>, id: TabId) {
+        let is_current = self
+            .dissolving_split
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| Rc::ptr_eq(shown, view));
+        if is_current && let Some(tab) = self.tab_by_id(id) {
+            self.show_single_editor(&tab);
+        }
+    }
+
+    fn show_single_editor(&self, tab: &Tab) {
+        if let Some(old) = self.dissolving_split.borrow_mut().take() {
+            old.release();
+        }
+        if self
+            .editor_area
+            .first_child()
+            .is_some_and(|child| child == tab.scroller)
+        {
+            return;
+        }
+        while let Some(child) = self.editor_area.first_child() {
+            self.editor_area.remove(&child);
+        }
+        tab.scroller.set_hexpand(true);
+        tab.scroller.set_vexpand(true);
+        self.editor_area.append(&tab.scroller);
+        tab.view.grab_focus();
     }
 
     fn update_title(&self) {

@@ -85,7 +85,7 @@ fn css_impl(
     let editor_size = scaled(TEXT_EDITOR * editor_zoom, scale);
     let dot = p(GAP_S);
     let status_h = row_height(p(STATUS_H), tsmall);
-    let pill_h = row_height((p(CONTROL_H) - 2 * mid).max(1), tc);
+    let pill_h = pill_height(scale, ui_text_size) - 2 * mid;
     let field_h = row_height(pill_h, tc);
     let menu_h = row_height(ch, trow);
     let banner_h = row_height(pill_h, trow);
@@ -140,6 +140,7 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-tile-slot.focused .gl-tile-pill {{ background-color: {pill_active}; color: {RAISED_FG}; }}
 .gl-tile-slot.focused .gl-tile-pill .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
 .gl-split-scroll, .gl-split-scroll > viewport {{ background-color: transparent; }}
+.gl-split-drop-line {{ background-color: {OUTLINE}; }}
 .gl-split-add {{ background-color: {pill_bg}; border: {thin}px solid {OUTLINE}; }}
 .gl-menu {{ padding: {gs}px; }}
 .gl-menu-item {{ all: unset; min-height: {menu_h}px; padding: {gs}px {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}

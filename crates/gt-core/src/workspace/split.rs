@@ -32,7 +32,7 @@ pub enum Width {
     /// Equal shares of the width the columns fit in.
     #[default]
     Default,
-    /// A hand-set width in unscaled design pixels. M2c2 sets it by drag.
+    /// A hand-set width in unscaled design pixels.
     Hand(i32),
 }
 
@@ -382,26 +382,50 @@ pub fn move_within_column(columns: &Columns, tab: TabId, up: bool) -> Option<Col
     Some(out)
 }
 
-/// The new heights after the columns change. A column that gained or lost a
-/// tile goes back to the default; the others keep theirs. A swap or reorder
-/// changes no length, so each column keeps its heights. When a column is
-/// added or removed every index can name a different column, so every height
-/// goes back to the default.
+/// A push changes just the size on the near side of a border.
+pub fn push_size(size: i32, delta: i32, minimum: i32) -> i32 {
+    size.saturating_add(delta).max(minimum)
+}
+
+/// Row sizes belong to slots. Swaps and in-column reorders keep them;
+/// a column that gains or loses a tile returns to the default.
 pub fn heights_after_change(
     old_columns: &Columns,
     old_heights: &[Heights],
     new_columns: &Columns,
 ) -> Vec<Heights> {
-    if old_columns.len() != new_columns.len() {
-        return vec![Heights::Default; new_columns.len()];
-    }
-    (0..new_columns.len())
-        .map(|column| {
-            if old_columns[column].len() == new_columns[column].len() {
-                old_heights.get(column).cloned().unwrap_or(Heights::Default)
+    new_columns
+        .iter()
+        .enumerate()
+        .map(|(index, new)| {
+            if old_columns.len() == new_columns.len() && old_columns[index].len() == new.len() {
+                old_heights.get(index).cloned().unwrap_or_default()
             } else {
-                Heights::Default
+                old_columns
+                    .iter()
+                    .position(|old| old == new)
+                    .and_then(|old| old_heights.get(old).cloned())
+                    .unwrap_or_default()
             }
+        })
+        .collect()
+}
+
+/// A close can remove a column and rebalance its neighbour without changing
+/// the number of columns. Only columns with their full membership keep sizes.
+pub(super) fn heights_after_close(
+    old_columns: &Columns,
+    old_heights: &[Heights],
+    new_columns: &Columns,
+) -> Vec<Heights> {
+    new_columns
+        .iter()
+        .map(|new| {
+            old_columns
+                .iter()
+                .position(|old| old == new)
+                .and_then(|old| old_heights.get(old).cloned())
+                .unwrap_or_default()
         })
         .collect()
 }
@@ -715,7 +739,44 @@ mod tests {
 
         let moved = columns_after_new_column(&four, tab(0), 2).unwrap();
         let reset = heights_after_change(&four, &hand, &moved);
-        assert_eq!(reset, vec![Heights::Default; 3]);
+        assert_eq!(
+            reset,
+            vec![Heights::Default, hand[1].clone(), Heights::Default]
+        );
+    }
+
+    #[test]
+    fn a_push_grows_and_shrinks_only_the_side_with_the_border() {
+        for (size, floor) in [(320, 122), (820, 576)] {
+            assert_eq!(push_size(size, 70, floor), size + 70);
+            assert_eq!(push_size(size, -30, floor), size - 30);
+            assert_eq!(push_size(size, -1000, floor), floor);
+        }
+    }
+
+    #[test]
+    fn add_and_close_reset_the_affected_column_and_keep_the_others() {
+        let old = vec![tabs(&[1, 2]), tabs(&[3]), tabs(&[4, 5])];
+        let heights = vec![
+            Heights::Hand(vec![250, 180]),
+            Heights::Hand(vec![600]),
+            Heights::Hand(vec![170, 400]),
+        ];
+        let mut added = old.clone();
+        add_to_shorter(&mut added, tab(6));
+        assert_eq!(
+            heights_after_change(&old, &heights, &added),
+            [heights[0].clone(), Heights::Default, heights[2].clone()]
+        );
+        let closed = columns_without(&old, tab(3));
+        assert_eq!(
+            heights_after_close(&old, &heights, &closed),
+            [heights[0].clone(), heights[2].clone()]
+        );
+        assert_eq!(
+            heights_after_close(&old, &heights, &columns_without(&old, tab(5))),
+            [heights[0].clone(), heights[1].clone(), Heights::Default]
+        );
     }
 
     #[test]

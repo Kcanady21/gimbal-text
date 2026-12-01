@@ -32,6 +32,10 @@ pub const SIDEBAR_MIN: f64 = 300.0;
 /// The editor keeps at least this much design width beside the sidebar, so
 /// the window's minimum size never leaves a pane with nothing to show.
 pub const EDITOR_MIN_W: f64 = 320.0;
+pub const TILE_MIN_W: f64 = 576.0;
+/// Three default editor lines at about 20 px each, plus the frame borders.
+pub const TILE_MIN_FRAME_H: f64 = 3.0 * 20.0 + 2.0 * LINE_THIN;
+pub const SPLIT_SCROLL_EDGE: f64 = 48.0;
 
 // The header's controls.
 pub const PILL_W: f64 = 270.0;
@@ -98,6 +102,15 @@ pub fn scaled(token: f64, scale: f64) -> i32 {
 /// `editor_zoom`.
 pub fn ui_text_px(token: f64, scale: f64, ui_text_size: f64) -> i32 {
     scaled(token * ui_text_size, scale)
+}
+
+/// The CSS pill minimum, including both borders.
+pub fn pill_height(scale: f64, ui_text_size: f64) -> i32 {
+    let border = 2 * scaled(LINE_MID, scale);
+    row_height(
+        (scaled(CONTROL_H, scale) - border).max(1),
+        ui_text_px(TEXT_CONTROL, scale, ui_text_size),
+    ) + border
 }
 
 /// The height a line of `text_px` needs, including ascenders and descenders.

@@ -18,7 +18,7 @@ pub use split::{
     AddColumn, Columns, Drop, FocusDir, Heights, Selection, Width, add_column, add_column_plan,
     add_to_shorter, apply_drop, column_counts, columns_after_insert, columns_after_new_column,
     columns_after_swap, columns_without, heights_after_change, initial_columns, move_to_column,
-    move_within_column, neighbour, selection_after, widths_after_change,
+    move_within_column, neighbour, push_size, selection_after, widths_after_change,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -424,7 +424,7 @@ impl Window {
             group.tabs.retain(|id| *id != tab);
             let old = group.layout.columns.clone();
             let new = columns_without(&old, tab);
-            group.layout.heights = heights_after_change(&old, &group.layout.heights, &new);
+            group.layout.heights = split::heights_after_close(&old, &group.layout.heights, &new);
             group.layout.widths =
                 widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
             group.layout.columns = new;
@@ -474,7 +474,7 @@ impl Window {
         group.tabs.retain(|id| *id != tab);
         let old = group.layout.columns.clone();
         let new = columns_without(&old, tab);
-        group.layout.heights = heights_after_change(&old, &group.layout.heights, &new);
+        group.layout.heights = split::heights_after_close(&old, &group.layout.heights, &new);
         group.layout.widths =
             widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
         group.layout.columns = new;

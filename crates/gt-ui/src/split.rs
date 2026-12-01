@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // From gimbal-files 7a56702: crates/fm-ui/src/split.rs
-//! The split view's tiles and pixel rules.
-//!
-//! Ported from gimbal-files 7a56702 `crates/fm-ui/src/split.rs`, generalised
-//! from two columns to n. The pure functions at the top decide the columns'
-//! widths, the tiles' heights and where the body scrolls; [`SplitView`] draws
-//! them with Gimbal Text's tokens. Dragging, borders, animations and pinned
-//! short columns are M2c2.
+//! The workspace split's tiles, layout, and motion.
+
+mod geometry;
+mod input;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -14,93 +11,15 @@ use std::rc::{Rc, Weak};
 use gtk::prelude::*;
 
 use crate::header::tab_content;
-use crate::look::tokens::{GAP_2XL, GAP_L, GAP_S, scaled};
+use crate::look::{
+    motion,
+    tokens::{GAP_S, LINE_THIN, PILL_W, TILE_MIN_FRAME_H, pill_height, scaled},
+};
 use crate::window::{EditorWindow, TabView};
+use geometry::{Board, Metrics, Rect, stuck_geometry};
 use gt_core::command::{Caller, Invocation};
-use gt_core::workspace::{Columns, GroupId, Heights, TabId, Width};
-
-/// The narrowest a column may be: about 60 monospace characters at the
-/// default editor size. At `TEXT_EDITOR` 16 px a monospace glyph averages
-/// 0.6 em (9.6 px), so 60 × 9.6 = 576 design px.
-pub const TILE_MIN_W: f64 = 576.0;
-
-pub fn tile_min_width(scale: f64) -> i32 {
-    scaled(TILE_MIN_W, scale)
-}
-
-/// One column's tiles' slot heights, in pixels, and the body's content size.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Geometry {
-    pub widths: Vec<i32>,
-    pub heights: Vec<Vec<i32>>,
-    pub content_w: i32,
-    pub content_h: i32,
-    pub scroll_x: bool,
-    pub scroll_y: bool,
-}
-
-/// The pixel layout for `columns` in a visible body `view_w` × `view_h`.
-///
-/// When every column can be its minimum width, they share the width equally;
-/// otherwise each is exactly the minimum and the body scrolls sideways.
-/// A column's tiles share the visible height equally; past two tiles each
-/// stays at half the visible height and the body scrolls vertically. In
-/// M2c1 the whole body scrolls as one, as the brief says.
-pub fn geometry(columns: &Columns, view_w: i32, view_h: i32, scale: f64) -> Geometry {
-    let count = columns.len().max(1);
-    let inset = scaled(GAP_2XL, scale);
-    let gutter = scaled(GAP_L, scale);
-    let inner_w = (view_w - 2 * inset).max(1);
-    let minimum = tile_min_width(scale);
-    let needed = count as i32 * minimum + (count as i32 - 1) * gutter;
-
-    let (mut widths, scroll_x) = if needed <= inner_w {
-        let available = (inner_w - (count as i32 - 1) * gutter).max(1);
-        let each = (available / count as i32).max(1);
-        (vec![each; count], false)
-    } else {
-        (vec![minimum; count], true)
-    };
-    let total: i32 = widths.iter().sum::<i32>() + (count as i32 - 1) * gutter;
-    if let Some(last) = widths.last_mut() {
-        *last += (inner_w - total).max(0);
-    }
-
-    let inner_h = (view_h - inset).max(1);
-    let heights: Vec<Vec<i32>> = columns
-        .iter()
-        .map(|column| {
-            let tiles = column.len().max(1);
-            let available = (inner_h - (tiles as i32 - 1) * gutter).max(1);
-            let mut each = (available / tiles as i32).max(1);
-            if tiles > 2 {
-                each = each.max(inner_h / 2);
-            }
-            vec![each; tiles]
-        })
-        .collect();
-
-    let content_h = heights
-        .iter()
-        .map(|column| column.iter().sum::<i32>() + (column.len().saturating_sub(1) as i32) * gutter)
-        .max()
-        .unwrap_or(0)
-        + inset;
-    let content_w = if scroll_x {
-        2 * inset + count as i32 * minimum + (count as i32 - 1) * gutter
-    } else {
-        view_w.max(1)
-    };
-
-    Geometry {
-        widths,
-        heights,
-        content_w,
-        content_h,
-        scroll_x,
-        scroll_y: content_h > view_h,
-    }
-}
+use gt_core::workspace::{GroupId, SplitLayout, TabId};
+use input::Drag;
 
 /// One tab's widgets for a tile.
 pub struct TileInfo {
@@ -113,61 +32,154 @@ pub struct TileInfo {
 
 struct Tile {
     id: TabId,
-    /// The tab's title, kept here so a focus log and a retitle can name it
-    /// without reaching back into the window.
     title: RefCell<String>,
     slot: gtk::Box,
     frame: gtk::Box,
     pill: gtk::CenterBox,
     scroller: gtk::ScrolledWindow,
+    pose: Cell<Option<Pose>>,
+    slide: Cell<Option<Slide<Pose>>>,
+    stuck: Cell<bool>,
 }
 
-/// The split's visible widget: the columns, their tiles and the add-column
-/// button in a reserved strip at the right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pose {
+    rect: Rect,
+    pin: f64,
+    stick: f64,
+}
+
+impl Pose {
+    fn free(rect: Rect) -> Self {
+        Self {
+            rect,
+            pin: 0.0,
+            stick: 0.0,
+        }
+    }
+
+    fn drawn(self, scroll: i32, metrics: Metrics) -> Rect {
+        let rect = Rect {
+            y: self.rect.y + blend(0, scroll, self.pin),
+            ..self.rect
+        };
+        let stuck = stuck_geometry(rect, scroll, metrics);
+        mix_rect(rect, stuck, self.stick)
+    }
+
+    fn mix(self, end: Self, progress: f64) -> Self {
+        Self {
+            rect: mix_rect(self.rect, end.rect, progress),
+            pin: interpolate(self.pin, end.pin, progress),
+            stick: interpolate(self.stick, end.stick, progress),
+        }
+    }
+}
+
+fn mix_rect(start: Rect, end: Rect, progress: f64) -> Rect {
+    Rect {
+        x: blend(start.x, end.x, progress),
+        y: blend(start.y, end.y, progress),
+        w: blend(start.w, end.w, progress),
+        h: blend(start.h, end.h, progress),
+    }
+}
+
+fn blend(start: i32, end: i32, progress: f64) -> i32 {
+    interpolate(f64::from(start), f64::from(end), progress).round() as i32
+}
+
+fn interpolate(start: f64, end: f64, progress: f64) -> f64 {
+    start + (end - start) * progress
+}
+
+#[derive(Clone, Copy)]
+struct Slide<T> {
+    from: T,
+    to: T,
+    started: i64,
+}
+
+impl<T> Slide<T> {
+    fn new(from: T, to: T) -> Self {
+        Self {
+            from,
+            to,
+            started: gtk::glib::monotonic_time(),
+        }
+    }
+
+    fn progress(&self, now: i64) -> f64 {
+        let duration = i64::from(motion::ms(200)) * 1000;
+        let elapsed = (now - self.started).clamp(0, duration);
+        1.0 - (1.0 - elapsed as f64 / duration as f64).powi(3)
+    }
+}
+
+type Finish = Box<dyn FnOnce(&Rc<SplitView>)>;
+
+/// A single split group. Its tile widgets survive layout edits.
 pub struct SplitView {
+    group: GroupId,
     root: gtk::Box,
     scroller: gtk::ScrolledWindow,
     add: gtk::Button,
-    canvas: gtk::Box,
-    columns: RefCell<Columns>,
+    extent: gtk::Box,
+    canvas: gtk::Fixed,
+    line: gtk::Box,
+    layout: RefCell<SplitLayout>,
     tiles: RefCell<Vec<Tile>>,
-    scale: Cell<f64>,
+    board: RefCell<Option<(Metrics, Board)>>,
     ui: Weak<EditorWindow>,
-    adjusting: Cell<bool>,
     focused: Cell<Option<TabId>>,
+    formation: Cell<Option<(TabId, Rect)>>,
+    finish: RefCell<Option<Finish>>,
     pending_scroll: Cell<Option<TabId>>,
-    scroll_idle: Cell<bool>,
+    scroll_slide: Cell<Option<Slide<(f64, f64)>>>,
+    ticking: Cell<bool>,
+    drag: RefCell<Option<Drag>>,
+    capture: gtk::EventControllerLegacy,
+    logged_pins: RefCell<Vec<bool>>,
 }
 
 impl SplitView {
     pub fn new(
         ui: &Rc<EditorWindow>,
-        _id: GroupId,
+        group: GroupId,
         infos: Vec<TileInfo>,
-        columns: &Columns,
-        _heights: &[Heights],
-        _widths: &[Width],
-        scale: f64,
+        layout: &SplitLayout,
+        formation: Option<(TabId, i32, i32)>,
     ) -> Rc<Self> {
-        let gutter = scaled(GAP_L, scale);
-        let canvas = gtk::Box::new(gtk::Orientation::Horizontal, gutter);
+        let scale = ui.state().scale();
+        let extent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let canvas = gtk::Fixed::new();
         canvas.add_css_class("gl-split-canvas");
-        canvas.set_valign(gtk::Align::Start);
-        // The button lives beside the scroller, not over it: the scroller's
-        // width is already the body minus the button's width and one `gap-s`,
-        // so no pill or tile can ever slide under it, scrolled or not.
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        line.add_css_class("gl-split-drop-line");
+        line.set_can_target(false);
+        line.set_visible(false);
+        canvas.put(&line, 0.0, 0.0);
+
+        // The scrolling extent comes from the layout, independent of
+        // transient positions while a tile is lifted or sliding.
+        let plane = gtk::Overlay::new();
+        plane.set_child(Some(&extent));
+        plane.add_overlay(&canvas);
+        plane.set_measure_overlay(&canvas, false);
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-split-scroll");
+        scroller.set_hexpand(true);
+        scroller.set_vexpand(true);
+        let viewport =
+            gtk::Viewport::new(Some(&scroller.hadjustment()), Some(&scroller.vadjustment()));
+        viewport.set_scroll_to_focus(false);
+        viewport.set_child(Some(&plane));
+        scroller.set_child(Some(&viewport));
+
         let root = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_S, scale));
         root.add_css_class("gl-split");
         root.set_hexpand(true);
         root.set_vexpand(true);
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.add_css_class("gl-split-scroll");
-        scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-        scroller.set_propagate_natural_width(false);
-        scroller.set_propagate_natural_height(false);
-        scroller.set_hexpand(true);
-        scroller.set_vexpand(true);
-        scroller.set_child(Some(&canvas));
         root.append(&scroller);
 
         let add = gtk::Button::new();
@@ -186,24 +198,44 @@ impl SplitView {
         });
         root.append(&add);
 
+        let band = pill_height(scale, ui.state().ui_text_size()) + scaled(GAP_S, scale);
+        let border = scaled(LINE_THIN, scale);
         let view = Rc::new(Self {
+            group,
             root,
             scroller,
             add,
+            extent,
             canvas,
-            columns: RefCell::new(columns.clone()),
+            line,
+            layout: RefCell::new(layout.clone()),
             tiles: RefCell::new(Vec::new()),
-            scale: Cell::new(scale),
+            board: RefCell::new(None),
             ui: Rc::downgrade(ui),
-            adjusting: Cell::new(false),
-            // Seed a new split from its window. Later focus changes arrive
-            // through set_focused, including requests made before allocation.
-            focused: Cell::new(ui.focused_tab_id()),
+            focused: Cell::new(None),
+            formation: Cell::new(formation.map(|(id, w, h)| {
+                (
+                    id,
+                    Rect {
+                        x: -border,
+                        y: -band - border,
+                        w: w + 2 * border,
+                        h: h + band + 2 * border,
+                    },
+                )
+            })),
+            finish: RefCell::new(None),
             pending_scroll: Cell::new(None),
-            scroll_idle: Cell::new(false),
+            scroll_slide: Cell::new(None),
+            ticking: Cell::new(false),
+            drag: RefCell::new(None),
+            capture: gtk::EventControllerLegacy::new(),
+            logged_pins: RefCell::new(Vec::new()),
         });
-        view.build(infos, columns, scale);
-        view.watch();
+        view.sync_tiles(infos);
+        view.wire();
+        #[cfg(debug_assertions)]
+        view.install_debug_action();
         view
     }
 
@@ -211,45 +243,52 @@ impl SplitView {
         &self.root
     }
 
-    fn build(self: &Rc<Self>, infos: Vec<TileInfo>, columns: &Columns, scale: f64) {
-        let gutter = scaled(GAP_L, scale);
-        let by_id: std::collections::HashMap<TabId, TileInfo> =
-            infos.into_iter().map(|info| (info.id, info)).collect();
-        for column in columns {
-            let column_box = gtk::Box::new(gtk::Orientation::Vertical, gutter);
-            column_box.add_css_class("gl-split-column");
-            column_box.set_valign(gtk::Align::Start);
-            for id in column {
-                let Some(info) = by_id.get(id) else {
-                    continue;
-                };
-                let (slot, frame, pill, scroller) = self.make_tile(info, scale);
-                column_box.append(&slot);
-                self.tiles.borrow_mut().push(Tile {
-                    id: *id,
-                    title: RefCell::new(info.title.clone()),
-                    slot,
-                    frame,
-                    pill,
-                    scroller,
-                });
-            }
-            self.canvas.append(&column_box);
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    pub fn sync(self: &Rc<Self>, infos: Vec<TileInfo>, layout: &SplitLayout) {
+        if &*self.layout.borrow() == layout {
+            return;
+        }
+        self.clear_drag();
+        self.sync_tiles(infos);
+        *self.layout.borrow_mut() = layout.clone();
+        self.relayout(true);
+        if let Some(id) = self.focused.get() {
+            self.queue_scroll(id);
         }
     }
 
-    fn make_tile(
-        self: &Rc<Self>,
-        info: &TileInfo,
-        scale: f64,
-    ) -> (gtk::Box, gtk::Box, gtk::CenterBox, gtk::ScrolledWindow) {
-        let slot = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_S, scale));
+    fn sync_tiles(self: &Rc<Self>, infos: Vec<TileInfo>) {
+        let mut tiles = self.tiles.borrow_mut();
+        tiles.retain(|tile| {
+            if infos.iter().any(|info| info.id == tile.id) {
+                return true;
+            }
+            tile.frame.remove(&tile.scroller);
+            self.canvas.remove(&tile.slot);
+            false
+        });
+        for info in infos {
+            if !tiles.iter().any(|tile| tile.id == info.id) {
+                tiles.push(self.make_tile(&info));
+            }
+        }
+    }
+
+    fn make_tile(self: &Rc<Self>, info: &TileInfo) -> Tile {
+        let slot = gtk::Box::new(
+            gtk::Orientation::Vertical,
+            scaled(GAP_S, self.metrics().scale),
+        );
         slot.add_css_class("gl-tile-slot");
         slot.set_valign(gtk::Align::Start);
 
         let pill = gtk::CenterBox::new();
         pill.add_css_class("gl-pill");
         pill.add_css_class("gl-tile-pill");
+        pill.set_halign(gtk::Align::Center);
         pill.set_valign(gtk::Align::Center);
         pill.set_tooltip_text(Some(&info.title));
         pill.update_property(&[gtk::accessible::Property::Label(info.title.as_str())]);
@@ -299,9 +338,10 @@ impl SplitView {
         let right = gtk::GestureClick::new();
         right.set_button(3);
         let weak_ui = self.ui.clone();
-        let anchor = slot.clone().upcast::<gtk::Widget>();
-        right.connect_pressed(move |_, _, x, y| {
-            if let Some(ui) = weak_ui.upgrade() {
+        right.connect_pressed(move |gesture, _, x, y| {
+            if let Some(ui) = weak_ui.upgrade()
+                && let Some(anchor) = gesture.widget()
+            {
                 ui.tile_menu(id, &anchor, x, y);
             }
         });
@@ -317,186 +357,363 @@ impl SplitView {
         frame.append(&scroller);
         slot.append(&pill);
         slot.append(&frame);
-        (slot, frame, pill, scroller)
+        self.canvas.put(&slot, 0.0, 0.0);
+        Tile {
+            id,
+            title: RefCell::new(info.title.clone()),
+            slot,
+            frame,
+            pill,
+            scroller,
+            pose: Cell::new(
+                self.formation
+                    .get()
+                    .filter(|(id, _)| *id == info.id)
+                    .map(|(_, rect)| Pose::free(rect)),
+            ),
+            slide: Cell::new(None),
+            stuck: Cell::new(false),
+        }
     }
 
-    fn watch(self: &Rc<Self>) {
+    fn wire(self: &Rc<Self>) {
         for adjustment in [self.scroller.hadjustment(), self.scroller.vadjustment()] {
             let weak = Rc::downgrade(self);
             adjustment.connect_notify_local(Some("page-size"), move |_, _| {
                 if let Some(view) = weak.upgrade() {
-                    view.relayout();
+                    view.ensure_tick();
                 }
             });
         }
         let weak = Rc::downgrade(self);
-        self.scroller.connect_map(move |_| {
+        self.root.connect_map(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.relayout();
+                view.ensure_tick();
             }
         });
         let weak = Rc::downgrade(self);
         self.scroller
-            .connect_notify_local(Some("width"), move |_, _| {
+            .vadjustment()
+            .connect_value_changed(move |adjustment| {
                 if let Some(view) = weak.upgrade() {
-                    view.relayout();
+                    view.paint();
+                    crate::log_verbose!(
+                        "split",
+                        "vertical scroll {:.0}, pinned columns {:?}",
+                        adjustment.value(),
+                        view.pinned_columns()
+                    );
                 }
             });
-        let weak = Rc::downgrade(self);
-        self.scroller
-            .connect_notify_local(Some("height"), move |_, _| {
-                if let Some(view) = weak.upgrade() {
-                    view.relayout();
-                }
-            });
+        self.wire_input();
     }
 
-    /// The scroller's visible size, with a fallback before the first map.
-    fn viewport(&self) -> (i32, i32) {
-        let width = self.scroller.hadjustment().page_size() as i32;
-        let height = self.scroller.vadjustment().page_size() as i32;
-        let width = if width > 0 {
-            width
-        } else {
-            self.scroller.width().max(1)
-        };
-        let height = if height > 0 {
-            height
-        } else {
-            self.scroller.height().max(1)
-        };
-        (width, height)
+    fn metrics(&self) -> Metrics {
+        let (scale, text) = self.ui.upgrade().map_or((1.0, 1.0), |ui| {
+            (ui.state().scale(), ui.state().ui_text_size())
+        });
+        Metrics {
+            w: self.scroller.hadjustment().page_size().round() as i32,
+            h: self.scroller.vadjustment().page_size().round() as i32,
+            scale,
+            pill_h: pill_height(scale, text),
+        }
     }
 
-    pub fn relayout(self: &Rc<Self>) {
-        if self.adjusting.replace(true) {
+    pub fn update_metrics(self: &Rc<Self>) {
+        self.root.set_spacing(scaled(GAP_S, self.metrics().scale));
+        self.ensure_tick();
+    }
+
+    fn relayout(self: &Rc<Self>, animate: bool) {
+        let metrics = self.metrics();
+        if metrics.w <= 1 || metrics.h <= 1 || self.finish.borrow().is_some() {
             return;
         }
-        let (view_w, view_h) = self.viewport();
-        let geometry = geometry(&self.columns.borrow(), view_w, view_h, self.scale.get());
-        let columns = self.canvas.observe_children();
-        for index in 0..columns.n_items() {
-            let Some(column) = columns
-                .item(index)
-                .and_then(|item| item.downcast::<gtk::Box>().ok())
-            else {
+        let layout = self.layout.borrow().clone();
+        let board = Board::new(&layout, metrics);
+        self.show_layout(&layout, &board, metrics, animate);
+        if self.formation.take().is_some() && animate {
+            crate::log!("split", "formed a split from the standalone editor");
+        }
+        *self.board.borrow_mut() = Some((metrics, board));
+    }
+
+    fn show_layout(
+        self: &Rc<Self>,
+        layout: &SplitLayout,
+        board: &Board,
+        metrics: Metrics,
+        animate: bool,
+    ) {
+        let scroll = self.scroll().1;
+        let pins: Vec<_> = (0..board.slots.len())
+            .map(|column| board.column_fits(column, metrics))
+            .collect();
+        let mut moving = 0;
+        let tiles = self.tiles.borrow();
+        for (column, (ids, slots)) in layout.columns.iter().zip(&board.slots).enumerate() {
+            for (&id, &rect) in ids.iter().zip(slots) {
+                if self.is_lifted(id) {
+                    continue;
+                }
+                let Some(tile) = tiles.iter().find(|tile| tile.id == id) else {
+                    continue;
+                };
+                moving += usize::from(self.place(
+                    tile,
+                    Pose {
+                        rect,
+                        pin: f64::from(pins[column]),
+                        stick: 1.0,
+                    },
+                    animate,
+                ));
+            }
+        }
+        drop(tiles);
+        self.set_extent(board.w, board.h, moving > 0);
+        for (column, pinned) in pins.iter().enumerate() {
+            if self.logged_pins.borrow().get(column) != Some(pinned) {
+                crate::log!(
+                    "split",
+                    "column {} {}",
+                    column + 1,
+                    if *pinned {
+                        "pinned"
+                    } else {
+                        "scrolls vertically"
+                    }
+                );
+            }
+        }
+        *self.logged_pins.borrow_mut() = pins;
+        self.paint();
+        crate::log!(
+            "split",
+            "{} columns {:?}, widths {:?}, heights {:?}, body {}x{} of {}x{}, scroll y={scroll}",
+            layout.columns.len(),
+            layout.columns.iter().map(Vec::len).collect::<Vec<_>>(),
+            board
+                .slots
+                .iter()
+                .filter_map(|rows| rows.first().map(|rect| rect.w))
+                .collect::<Vec<_>>(),
+            board
+                .slots
+                .iter()
+                .map(|rows| rows.iter().map(|rect| rect.h).collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            board.w,
+            board.h,
+            metrics.w,
+            metrics.h,
+        );
+        self.log_motion(moving, animate);
+        self.ensure_tick();
+    }
+
+    fn pinned_columns(&self) -> Vec<usize> {
+        self.logged_pins
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(column, pinned)| pinned.then_some(column + 1))
+            .collect()
+    }
+
+    fn motion_enabled(&self) -> bool {
+        self.root.is_mapped() && self.root.settings().is_gtk_enable_animations()
+    }
+
+    fn place(&self, tile: &Tile, end: Pose, animate: bool) -> bool {
+        if animate && self.motion_enabled() {
+            if tile.slide.get().is_some_and(|slide| slide.to == end) {
+                return false;
+            }
+            let start = tile.pose.get().unwrap_or_else(|| {
+                let metrics = self.metrics();
+                Pose {
+                    rect: Rect {
+                        h: scaled(TILE_MIN_FRAME_H, metrics.scale) + metrics.band(),
+                        ..end.rect
+                    },
+                    ..end
+                }
+            });
+            if start != end {
+                tile.pose.set(Some(start));
+                tile.slide.set(Some(Slide::new(start, end)));
+                return true;
+            }
+        }
+        tile.pose.set(Some(end));
+        tile.slide.set(None);
+        false
+    }
+
+    fn log_motion(&self, count: usize, requested: bool) {
+        if requested && self.motion_enabled() {
+            crate::log!(
+                "split",
+                "animate {} ms: {count} tiles move",
+                motion::ms(200)
+            );
+        } else {
+            crate::log!("split", "layout applied directly");
+        }
+    }
+
+    fn set_extent(&self, w: i32, h: i32, keep_old: bool) {
+        let w = if keep_old {
+            w.max(self.extent.width_request())
+        } else {
+            w
+        };
+        let h = if keep_old {
+            h.max(self.extent.height_request())
+        } else {
+            h
+        };
+        self.extent.set_size_request(w, h);
+    }
+
+    fn paint(&self) {
+        let metrics = self.metrics();
+        let scroll = self.scroll().1.round() as i32;
+        for tile in self.tiles.borrow().iter() {
+            let Some(pose) = tile.pose.get() else {
                 continue;
             };
-            let width = geometry.widths.get(index as usize).copied().unwrap_or(1);
-            column.set_size_request(width, -1);
-            let heights = geometry
-                .heights
-                .get(index as usize)
-                .cloned()
-                .unwrap_or_default();
-            let mut row = 0;
-            let mut child = column.first_child();
-            while let Some(widget) = child {
-                let next = widget.next_sibling();
-                if let Some(slot) = widget.downcast_ref::<gtk::Box>() {
-                    slot.set_size_request(width, heights.get(row).copied().unwrap_or(1));
+            let rect = pose.drawn(scroll, metrics);
+            self.canvas
+                .move_(&tile.slot, f64::from(rect.x), f64::from(rect.y));
+            tile.slot.set_size_request(rect.w, rect.h);
+            tile.pill
+                .set_width_request(scaled(PILL_W, metrics.scale).min(rect.w));
+            tile.slot.set_spacing(scaled(GAP_S, metrics.scale));
+            let stuck = pose.stick > 0.0
+                && scroll > pose.rect.y + blend(0, scroll, pose.pin)
+                && rect.y == scroll;
+            if tile.stuck.replace(stuck) != stuck {
+                if stuck {
+                    crate::log!(
+                        "split",
+                        "tile {} stuck (frame {} px)",
+                        tile.title.borrow(),
+                        rect.h - metrics.band()
+                    );
+                } else {
+                    crate::log!("split", "tile {} unstuck", tile.title.borrow());
                 }
-                row += 1;
-                child = next;
             }
         }
-        let inset = scaled(GAP_2XL, self.scale.get());
-        self.canvas.set_margin_start(inset);
-        self.canvas.set_margin_end(inset);
-        self.canvas.set_margin_bottom(inset);
-        self.canvas
-            .set_size_request(geometry.content_w - 2 * inset, geometry.content_h - inset);
-        self.adjusting.set(false);
-        crate::log!(
-            "split",
-            "{} columns {:?}, widths {}, body {}x{} of {}x{} ({})",
-            geometry.widths.len(),
-            geometry.heights.iter().map(Vec::len).collect::<Vec<_>>(),
-            geometry
-                .widths
-                .iter()
-                .map(i32::to_string)
-                .collect::<Vec<_>>()
-                .join("/"),
-            geometry.content_w,
-            geometry.content_h,
-            view_w,
-            view_h,
-            match (geometry.scroll_x, geometry.scroll_y) {
-                (true, true) => "scrolls both ways",
-                (true, false) => "scrolls sideways",
-                (false, true) => "scrolls vertically",
-                (false, false) => "fits",
-            }
-        );
-        if let Some(id) = self.focused.get() {
-            self.queue_scroll_to(id);
-            self.schedule_scroll_idle();
-        }
-        self.schedule_add_button_gap_log();
     }
 
-    /// Log the reserved strip once the frame has allocated the button: its
-    /// width is zero while the layout callback runs.
-    fn schedule_add_button_gap_log(self: &Rc<Self>) {
+    fn ensure_tick(self: &Rc<Self>) {
+        if self.ticking.replace(true) {
+            return;
+        }
         let weak = Rc::downgrade(self);
-        gtk::glib::idle_add_local_once(move || {
+        self.root.add_tick_callback(move |_, _| {
             if let Some(view) = weak.upgrade() {
-                view.log_add_button_gap();
+                if view.tick() {
+                    return gtk::glib::ControlFlow::Continue;
+                }
+                view.ticking.set(false);
             }
+            gtk::glib::ControlFlow::Break
         });
     }
 
-    /// The reserved strip's proof for the live log: the button's allocation
-    /// and the last column's visible right edge, which is the scroller's edge
-    /// clamped, never the button's space.
-    fn log_add_button_gap(&self) {
-        let (view_w, view_h) = self.viewport();
-        if view_w <= 1 {
-            return;
+    fn tick(self: &Rc<Self>) -> bool {
+        let dissolving = self.finish.borrow().is_some();
+        let metrics = self.metrics();
+        if !dissolving
+            && self.drag.borrow().is_none()
+            && self
+                .board
+                .borrow()
+                .as_ref()
+                .is_none_or(|(old, _)| *old != metrics)
+        {
+            self.relayout(true);
         }
-        let columns = self.columns.borrow();
-        let geometry = geometry(&columns, view_w, view_h, self.scale.get());
-        let inset = scaled(GAP_2XL, self.scale.get());
-        let scroll = self.scroller.hadjustment().value();
-        let content_right = (geometry.content_w - inset) as f64;
-        let visible_end = (content_right - scroll).clamp(0.0, f64::from(view_w));
-        // The button is the root box's second child, one `gap-s` after the
-        // scroller; its width is its measured allocation.
-        let button_x =
-            f64::from(self.scroller.width()) + f64::from(scaled(GAP_S, self.scale.get()));
-        crate::log!(
-            "split",
-            "add button x={:.0} w={:.0}, last column ends at {:.0}",
-            button_x,
-            f64::from(self.add.width()),
-            visible_end
-        );
+        let now = gtk::glib::monotonic_time();
+        let mut moving = false;
+        for tile in self.tiles.borrow().iter() {
+            if let Some(slide) = tile.slide.get() {
+                let progress = slide.progress(now);
+                tile.pose.set(Some(slide.from.mix(slide.to, progress)));
+                if progress == 1.0 {
+                    tile.slide.set(None);
+                } else {
+                    moving = true;
+                }
+            }
+        }
+        if let Some(slide) = self.scroll_slide.get() {
+            let progress = slide.progress(now);
+            self.set_scroll((
+                interpolate(slide.from.0, slide.to.0, progress),
+                interpolate(slide.from.1, slide.to.1, progress),
+            ));
+            if progress == 1.0 {
+                self.scroll_slide.set(None);
+            }
+        }
+        self.paint();
+        if dissolving && !moving && self.scroll_slide.get().is_none() {
+            let finish = self.finish.borrow_mut().take();
+            if let Some(finish) = finish {
+                finish(self);
+                crate::log!("split", "dissolved into the standalone editor");
+            }
+            return false;
+        }
+        if !moving
+            && self.drag.borrow().is_none()
+            && let Some((_, board)) = &*self.board.borrow()
+        {
+            self.set_extent(board.w, board.h, false);
+        }
+        self.start_pending_scroll();
+        let dragging = self.tick_edge_scroll(now);
+        moving
+            || dragging
+            || self.pending_scroll.get().is_some()
+            || self.scroll_slide.get().is_some()
+    }
+
+    fn scroll(&self) -> (f64, f64) {
+        (
+            self.scroller.hadjustment().value(),
+            self.scroller.vadjustment().value(),
+        )
+    }
+
+    fn set_scroll(&self, (x, y): (f64, f64)) {
+        self.scroller.hadjustment().set_value(x);
+        self.scroller.vadjustment().set_value(y);
     }
 
     pub fn set_focused(self: &Rc<Self>, id: TabId) {
+        if self.focused.get() == Some(id) || !self.tiles.borrow().iter().any(|tile| tile.id == id) {
+            return;
+        }
         self.focused.set(Some(id));
-        let mut focused: Option<(String, usize, usize)> = None;
         for tile in self.tiles.borrow().iter() {
-            if tile.id == id {
+            let active = tile.id == id;
+            if active {
+                crate::log!("split", "focused {}", tile.title.borrow());
                 tile.frame.add_css_class("focused");
                 tile.slot.add_css_class("focused");
-                let columns = self.columns.borrow();
-                for (column, ids) in columns.iter().enumerate() {
-                    if let Some(row) = ids.iter().position(|candidate| *candidate == id) {
-                        focused = Some((tile.title.borrow().clone(), column + 1, row + 1));
-                        break;
-                    }
-                }
             } else {
                 tile.frame.remove_css_class("focused");
                 tile.slot.remove_css_class("focused");
             }
         }
-        if let Some((title, column, row)) = focused {
-            crate::log!("split", "focused {title} (column {column}, row {row})");
-        }
-        self.scroll_to(id);
+        self.queue_scroll(id);
     }
 
     /// A load or a rename changed one or more tabs' names. Update the tile
@@ -525,145 +742,133 @@ impl SplitView {
         }
     }
 
-    fn scroll_to(self: &Rc<Self>, id: TabId) {
-        if self.pending_scroll.get().is_some() || !self.scroll_allocated_tile(id) {
-            self.queue_scroll_to(id);
-        }
+    fn queue_scroll(self: &Rc<Self>, id: TabId) {
+        self.pending_scroll.set(Some(id));
+        self.ensure_tick();
     }
 
-    fn queue_scroll_to(self: &Rc<Self>, id: TabId) {
-        if self.pending_scroll.replace(Some(id)).is_some() {
-            self.schedule_scroll_idle();
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        self.scroller.add_tick_callback(move |_, _| {
-            let Some(view) = weak.upgrade() else {
-                return gtk::glib::ControlFlow::Break;
-            };
-            // Focus may change again while the first layout is pending.
-            if let Some(id) = view.pending_scroll.get()
-                && !view.scroll_allocated_tile(id)
-            {
-                return gtk::glib::ControlFlow::Continue;
-            }
-            view.pending_scroll.set(None);
-            gtk::glib::ControlFlow::Break
-        });
-        self.schedule_scroll_idle();
-    }
-
-    /// A tick callback only runs while the frame clock ticks. A rebuilt split
-    /// can allocate and then sit idle with its scroll still pending, so try
-    /// again from the main loop as well; the first attempt that sees allocated
-    /// bounds wins and the other becomes a no-op.
-    fn schedule_scroll_idle(self: &Rc<Self>) {
-        if self.scroll_idle.replace(true) {
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        gtk::glib::idle_add_local_once(move || {
-            if let Some(view) = weak.upgrade() {
-                view.scroll_idle.set(false);
-                view.run_pending_scroll();
-            }
-        });
-    }
-
-    fn run_pending_scroll(self: &Rc<Self>) {
+    fn start_pending_scroll(&self) {
         let Some(id) = self.pending_scroll.get() else {
             return;
         };
-        if self.scroll_allocated_tile(id) {
-            self.pending_scroll.set(None);
+        let board = self.board.borrow();
+        let Some((metrics, board)) = &*board else {
+            return;
+        };
+        let horizontal = self.scroller.hadjustment();
+        let vertical = self.scroller.vadjustment();
+        if horizontal.upper() < f64::from(board.w) || vertical.upper() < f64::from(board.h) {
+            return;
+        }
+        self.pending_scroll.set(None);
+        let layout = self.layout.borrow();
+        let Some((column, row)) = layout.columns.iter().enumerate().find_map(|(column, ids)| {
+            ids.iter()
+                .position(|candidate| *candidate == id)
+                .map(|row| (column, row))
+        }) else {
+            return;
+        };
+        let rect = board.slots[column][row];
+        let start = self.scroll();
+        let x = reveal(start.0, metrics.w, rect.x, rect.right())
+            .clamp(0.0, f64::from(board.w - metrics.w));
+        let y = if board.column_fits(column, *metrics) {
+            start.1
+        } else {
+            reveal(start.1, metrics.h, rect.y, rect.bottom())
+        }
+        .clamp(0.0, f64::from(board.h - metrics.h));
+        if self.animate_scroll_to((x, y)) {
+            crate::log!(
+                "split",
+                "animate {} ms: scroll to tile {id}, x={x:.0} y={y:.0}, Add Column strip {} px",
+                motion::ms(200),
+                self.add.width()
+            );
         }
     }
 
-    fn scroll_allocated_tile(self: &Rc<Self>, id: TabId) -> bool {
-        let horizontal = self.scroller.hadjustment();
-        let vertical = self.scroller.vadjustment();
-        let inset = scaled(GAP_2XL, self.scale.get());
-        // The frame callback can run before GTK allocates the requested size.
-        if !self.scroller.is_mapped()
-            || horizontal.page_size() <= 0.0
-            || vertical.page_size() <= 0.0
-            || horizontal.upper() < f64::from(self.canvas.width_request() + 2 * inset)
-            || vertical.upper() < f64::from(self.canvas.height_request() + inset)
-        {
+    fn animate_scroll_to(&self, end: (f64, f64)) -> bool {
+        self.scroll_slide.set(None);
+        let start = self.scroll();
+        if start == end {
             return false;
         }
+        if self.motion_enabled() {
+            self.scroll_slide.set(Some(Slide::new(start, end)));
+            true
+        } else {
+            self.set_scroll(end);
+            false
+        }
+    }
+
+    /// Morph the remaining editor into the allocation of a normal tab.
+    pub fn dissolve(self: &Rc<Self>, keep: TabId, done: impl FnOnce(&Rc<Self>) + 'static) -> bool {
+        if !self.motion_enabled() {
+            return false;
+        }
+        self.clear_drag();
+        self.pending_scroll.set(None);
+        let metrics = self.metrics();
+        let border = scaled(LINE_THIN, metrics.scale);
         let tiles = self.tiles.borrow();
-        let Some(tile) = tiles.iter().find(|tile| tile.id == id) else {
-            return true;
-        };
-        let Some(bounds) = tile.slot.compute_bounds(&self.canvas) else {
+        let Some(tile) = tiles
+            .iter()
+            .find(|tile| tile.id == keep && tile.pose.get().is_some())
+        else {
             return false;
         };
-        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return false;
+        let end = Rect {
+            x: -border,
+            y: -metrics.band() - border,
+            w: self.root.width() + 2 * border,
+            h: self.root.height() + metrics.band() + 2 * border,
+        };
+        for other in tiles.iter().filter(|other| other.id != keep) {
+            other.slot.set_visible(false);
+            other.slide.set(None);
         }
-        let x = f64::from(bounds.x()) + f64::from(inset);
-        let right = x + f64::from(bounds.width());
-        let y = f64::from(bounds.y());
-        let old_x = horizontal.value();
-        scroll_into(&horizontal, x, right);
-        scroll_into(&vertical, y, y + f64::from(bounds.height()));
-        let value = horizontal.value();
+        tile.frame.remove_css_class("focused");
+        self.add.set_visible(false);
+        self.root.set_can_target(false);
+        self.place(tile, Pose::free(end), true);
+        self.animate_scroll_to((0.0, 0.0));
+        *self.finish.borrow_mut() = Some(Box::new(done));
         crate::log!(
             "split",
-            "scrolled to {}: x {x:.0}..{right:.0}, view {value:.0}..{:.0}",
-            tile.title.borrow(),
-            value + horizontal.page_size()
+            "animate {} ms: dissolve split into tile {keep}",
+            motion::ms(200)
         );
-        if value != old_x {
-            self.schedule_add_button_gap_log();
-        }
+        self.ensure_tick();
         true
     }
 
-    /// Take the tab scrollers back out of the tile frames so a rebuild can
-    /// put them somewhere else.
-    pub fn release(self: &Rc<Self>) {
-        for tile in self.tiles.borrow().iter() {
-            if tile.scroller.parent().is_some() {
-                tile.frame.remove(&tile.scroller);
-            }
+    /// Return editors to the window before changing the displayed group.
+    pub fn release(&self) {
+        self.clear_drag();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.gtk_window().remove_controller(&self.capture);
         }
-        self.tiles.borrow_mut().clear();
+        for tile in self.tiles.borrow_mut().drain(..) {
+            tile.frame.remove(&tile.scroller);
+        }
     }
 }
 
-fn scroll_into(adjustment: &gtk::Adjustment, start: f64, end: f64) {
-    let value = adjustment.value();
-    let page = adjustment.page_size();
-    if start < value || end - start > page {
-        adjustment.set_value(start);
-    } else if end > value + page {
-        adjustment.set_value(end - page);
+fn reveal(value: f64, page: i32, start: i32, end: i32) -> f64 {
+    if f64::from(start) < value || end - start > page {
+        f64::from(start)
+    } else {
+        value.max(f64::from(end - page))
     }
 }
 
-/// The tile frame's outline comes from the look module; the only CSS this
-/// file relies on is `gl-tile`, `gl-tile.focused`, `gl-tile-pill` and
-/// `gl-split`.
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn columns(counts: &[usize]) -> Columns {
-        let mut raw = 0u64;
-        counts
-            .iter()
-            .map(|count| {
-                (0..*count)
-                    .map(|_| {
-                        raw += 1;
-                        TabId::from_raw(raw)
-                    })
-                    .collect()
-            })
-            .collect()
-    }
+    use crate::look::tokens::{GAP_2XL, GAP_L, TILE_MIN_W};
 
     fn split_scroller(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
         if widget.has_css_class("gl-split-scroll") {
@@ -702,26 +907,59 @@ mod tests {
             .and_downcast::<gtk::Viewport>()
             .expect("split viewport");
         let canvas = viewport.child().expect("split canvas");
-        let column = canvas
-            .observe_children()
-            .item(column_index)
-            .and_downcast::<gtk::Box>()
-            .expect("expected split column");
-        let tile = column.first_child().expect("top tile");
-        assert!(tile.has_css_class("focused"));
+        let fixed = canvas.last_child().expect("split tile layer");
+        let tile = std::iter::successors(fixed.first_child(), gtk::Widget::next_sibling)
+            .find(|widget| widget.has_css_class("focused"))
+            .expect("focused tile");
         let scale = ui.state().scale();
         let min_content = 2 * scaled(GAP_2XL, scale)
-            + count as i32 * tile_min_width(scale)
+            + count as i32 * scaled(TILE_MIN_W, scale)
             + (count as i32 - 1) * scaled(GAP_L, scale);
         wait_for(|| horizontal.upper() >= f64::from(min_content));
-        assert!(horizontal.page_size() < f64::from(2 * tile_min_width(scale)));
+        assert!(horizontal.page_size() < f64::from(2 * scaled(TILE_MIN_W, scale)));
         wait_for(|| {
             let bounds = tile.compute_bounds(&canvas).expect("allocated tile bounds");
-            let start = f64::from(bounds.x()) + f64::from(canvas.margin_start());
+            let start = f64::from(bounds.x());
             let end = start + f64::from(bounds.width());
             let value = horizontal.value();
-            bounds.width() > 0.0 && start >= value && end <= value + horizontal.page_size()
+            let column_start = scaled(GAP_2XL, scale)
+                + column_index as i32 * (scaled(TILE_MIN_W, scale) + scaled(GAP_L, scale));
+            start == f64::from(column_start)
+                && start >= value
+                && end <= value + horizontal.page_size()
         });
+    }
+
+    fn assert_pinned_and_stuck(ui: &EditorWindow) {
+        let scroller = split_scroller(ui.gtk_window().upcast_ref()).expect("split scroller");
+        let viewport = scroller
+            .child()
+            .and_downcast::<gtk::Viewport>()
+            .expect("viewport");
+        let canvas = viewport
+            .child()
+            .and_then(|plane| plane.last_child())
+            .expect("tile layer");
+        let mut tiles = std::iter::successors(canvas.first_child(), gtk::Widget::next_sibling)
+            .filter(|child| child.has_css_class("gl-tile-slot"));
+        let tall = tiles.next().expect("first tile");
+        let pinned = tiles.nth(2).expect("first tile in the second column");
+        let vertical = scroller.vadjustment();
+        wait_for(|| vertical.upper() > vertical.page_size() + 100.0);
+        let top = |tile: &gtk::Widget| tile.compute_bounds(&viewport).expect("visible tile").y();
+        let before = tall.height();
+        vertical.set_value(100.0);
+        wait_for(|| top(&tall).abs() < 1.0 && top(&pinned).abs() < 1.0 && tall.height() < before);
+        assert_eq!(tall.height(), before - 100);
+        let pill = tall.first_child().expect("tile pill");
+        let frame = tall.last_child().expect("tile frame");
+        let pill = pill.compute_bounds(&tall).expect("pill allocation");
+        let frame = frame.compute_bounds(&tall).expect("frame allocation");
+        assert_eq!(
+            frame.y() - (pill.y() + pill.height()),
+            scaled(GAP_S, ui.state().scale()) as f32
+        );
+        vertical.set_value(0.0);
     }
 
     #[gtk::test]
@@ -746,6 +984,7 @@ mod tests {
         state.dispatch(Caller::Ui, Invocation::new("group.split"));
         ui.present();
         assert_column_in_view(&ui, 0, 2);
+        assert_pinned_and_stuck(&ui);
 
         state.dispatch(Caller::Ui, Invocation::new("split.focus-right"));
         assert_column_in_view(&ui, 1, 2);
@@ -761,57 +1000,5 @@ mod tests {
         assert_eq!(ui.focused_tab_id(), focused);
         assert_column_in_view(&ui, 1, 3);
         ui.gtk_window().destroy();
-    }
-
-    #[test]
-    fn three_columns_share_the_width_when_they_fit() {
-        let columns = columns(&[1, 1, 1]);
-        let layout = geometry(&columns, 2000, 1000, 1.0);
-        assert!(!layout.scroll_x);
-        assert_eq!(layout.widths.len(), 3);
-        assert!(layout.widths.iter().all(|width| *width >= 576));
-        assert_eq!(
-            layout.widths.iter().sum::<i32>() + 2 * scaled(GAP_L, 1.0) + 2 * scaled(GAP_2XL, 1.0),
-            2000
-        );
-        assert_eq!(layout.content_w, 2000);
-    }
-
-    #[test]
-    fn narrow_bodies_scroll_sideways_at_the_minimum() {
-        let columns = columns(&[1, 1, 1]);
-        let layout = geometry(&columns, 1200, 800, 1.0);
-        assert!(layout.scroll_x);
-        assert_eq!(layout.widths, vec![576, 576, 576]);
-        assert_eq!(
-            layout.content_w,
-            2 * scaled(GAP_2XL, 1.0) + 3 * 576 + 2 * scaled(GAP_L, 1.0)
-        );
-    }
-
-    #[test]
-    fn a_column_past_two_tiles_stays_at_half_the_height() {
-        let columns = columns(&[3, 1]);
-        let layout = geometry(&columns, 2000, 1000, 1.0);
-        let inner_h = 1000 - scaled(GAP_2XL, 1.0);
-        assert_eq!(layout.heights[0], vec![inner_h / 2; 3]);
-        assert!(layout.scroll_y);
-        assert!(!layout.scroll_x);
-    }
-
-    #[test]
-    fn two_tiles_share_the_visible_height() {
-        let columns = columns(&[2, 2]);
-        let layout = geometry(&columns, 2000, 1000, 1.0);
-        let inner_h = 1000 - scaled(GAP_2XL, 1.0);
-        let each = (inner_h - scaled(GAP_L, 1.0)) / 2;
-        assert_eq!(layout.heights[0], vec![each, each]);
-        assert!(!layout.scroll_y);
-    }
-
-    #[test]
-    fn the_minimum_scales_with_the_interface() {
-        assert_eq!(tile_min_width(1.0), 576);
-        assert_eq!(tile_min_width(2.0), 1152);
     }
 }
