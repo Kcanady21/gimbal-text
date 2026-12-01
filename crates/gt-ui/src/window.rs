@@ -934,6 +934,13 @@ impl EditorWindow {
         }
     }
 
+    /// The opacity changed: the stylesheet is regenerated once by `Look`, and
+    /// this window's blur region follows the same value. At 100 % the blur code
+    /// removes its region, so keeping it attached costs nothing visible.
+    pub fn set_opacity(&self, opacity: f64) {
+        self.blur.borrow_mut().set_opacity(opacity);
+    }
+
     /// The interface text multiplier changed. The stylesheet is already
     /// reloaded by `Look`; the tab labels need their character budget again,
     /// and the sidebar must measure its pages and title at the new text size.
@@ -3220,12 +3227,35 @@ impl EditorWindow {
         }
     }
 
-    /// Give every buffer the look's current syntax scheme.
+    /// Give every buffer the look's current syntax scheme, and every editor
+    /// view its reading-colour class. The header, sidebar and pane bars are
+    /// not touched: reading colours change only the editor's surface.
     pub fn apply_style_scheme(&self) {
-        let scheme = self.state.look.style_scheme();
         for tab in self.tabs.borrow().iter() {
-            tab.buffer.set_style_scheme(scheme.as_ref());
+            self.style_tab(tab);
         }
+    }
+
+    fn style_tab(&self, tab: &Tab) {
+        let look = &self.state.look;
+        tab.buffer.set_style_scheme(look.style_scheme().as_ref());
+        for class in ["gl-reading-gray", "gl-reading-paper"] {
+            tab.view.remove_css_class(class);
+            tab.scroller.remove_css_class(class);
+        }
+        let reading = look.reading();
+        if let Some(class) = reading.css_class() {
+            tab.view.add_css_class(class);
+            tab.scroller.add_css_class(class);
+        }
+        crate::log!(
+            "scheme",
+            "view {} uses {:?} ({}, {})",
+            tab.id,
+            look.style_scheme().map(|scheme| scheme.id().to_string()),
+            reading.name(),
+            reading.css_class().unwrap_or("translucent")
+        );
     }
 
     /// Recompute spell-check adapters after the config changes.
@@ -3725,8 +3755,7 @@ impl EditorWindow {
             let config = self.state.config();
             tab.apply_options(&config);
         }
-        tab.buffer
-            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        self.style_tab(&tab);
 
         self.wire_tab(&tab);
         self.apply_spelling(&tab);
@@ -4071,8 +4100,7 @@ impl EditorWindow {
         let config = self.state.config();
         tab.apply_options(&config);
         tab.buffer.set_modified(false);
-        tab.buffer
-            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        self.style_tab(tab);
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&Some(path.to_path_buf()));
@@ -4162,8 +4190,7 @@ impl EditorWindow {
         let config = self.state.config();
         tab.apply_options(&config);
         tab.buffer.set_modified(false);
-        tab.buffer
-            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        self.style_tab(tab);
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&path);

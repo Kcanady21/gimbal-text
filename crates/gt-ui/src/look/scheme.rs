@@ -19,6 +19,81 @@ use std::path::{Path, PathBuf};
 /// The scheme's id, which `color_scheme` never names (it is "follow").
 pub const SCHEME_ID: &str = "gimbal";
 pub const SCHEME_NAME: &str = "Gimbal";
+/// The two high-contrast reading schemes, also generated here.
+pub const GRAY_ID: &str = "gimbal-gray";
+pub const GRAY_NAME: &str = "Gimbal Gray";
+pub const PAPER_ID: &str = "gimbal-paper";
+pub const PAPER_NAME: &str = "Gimbal Paper";
+
+/// Whether `id` is one of this module's generated schemes. They never appear
+/// in the scheme chooser; the chooser offers "Follow desktop" and the
+/// Reading Colours row instead.
+pub fn is_generated(id: &str) -> bool {
+    matches!(id, SCHEME_ID | GRAY_ID | PAPER_ID)
+}
+
+/// The editor's reading-colour choice. `theme` is today's generated scheme;
+/// `gray` and `paper` are the fixed high-contrast schemes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Theme,
+    Gray,
+    Paper,
+}
+
+impl Reading {
+    pub fn from_config(value: &str) -> Self {
+        match value {
+            gt_core::config::READING_GRAY => Self::Gray,
+            gt_core::config::READING_PAPER => Self::Paper,
+            _ => Self::Theme,
+        }
+    }
+
+    pub fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Theme => None,
+            Self::Gray => Some(GRAY_ID),
+            Self::Paper => Some(PAPER_ID),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Theme => SCHEME_NAME,
+            Self::Gray => GRAY_NAME,
+            Self::Paper => PAPER_NAME,
+        }
+    }
+
+    /// The CSS class that makes the editor's own background opaque. `None`
+    /// for `theme`, which keeps the window's translucency.
+    pub fn css_class(self) -> Option<&'static str> {
+        match self {
+            Self::Theme => None,
+            Self::Gray => Some("gl-reading-gray"),
+            Self::Paper => Some("gl-reading-paper"),
+        }
+    }
+
+    pub fn is_reading(self) -> bool {
+        self != Self::Theme
+    }
+
+    fn base(self) -> Option<(Rgb, Rgb)> {
+        match self {
+            Self::Theme => None,
+            Self::Gray => Some((
+                Rgb::from_hex(crate::look::tokens::READING_GRAY_BG).expect("the gray background"),
+                Rgb::from_hex(crate::look::tokens::READING_GRAY_FG).expect("the gray foreground"),
+            )),
+            Self::Paper => Some((
+                Rgb::from_hex(crate::look::tokens::READING_PAPER_BG).expect("the paper background"),
+                Rgb::from_hex(crate::look::tokens::READING_PAPER_FG).expect("the paper foreground"),
+            )),
+        }
+    }
+}
 
 /// Every style the mapping table promises. The test renders the scheme and
 /// checks that each one is present.
@@ -147,6 +222,59 @@ impl Rgb {
     pub fn hue_turn(self, degrees: f64) -> Self {
         let (h, s, l) = self.to_hsl();
         Self::from_hsl((h + degrees).rem_euclid(360.0), s, l)
+    }
+
+    /// WCAG relative luminance of an opaque colour.
+    pub fn relative_luminance(self) -> f64 {
+        let channel = |value: f64| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+    }
+
+    /// WCAG contrast ratio; `black on white` is 21:1 and a colour against
+    /// itself is 1:1.
+    pub fn contrast_ratio(self, other: Self) -> f64 {
+        let a = self.relative_luminance();
+        let b = other.relative_luminance();
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The colour closest in HSL lightness to `self` that reaches `target`
+    /// contrast against `background`. Hue and saturation are kept, so a
+    /// scheme's hues still come from the theme. A colour that already meets
+    /// the target is returned unchanged.
+    pub fn with_contrast(self, background: Self, target: f64) -> Self {
+        if self.contrast_ratio(background) >= target {
+            return self;
+        }
+        let (h, s, lightness) = self.to_hsl();
+        let mut best: Option<(f64, Self)> = None;
+        for step in 0..=1000 {
+            let candidate_lightness = f64::from(step) / 1000.0;
+            let candidate = Self::from_hsl(h, s, candidate_lightness);
+            if candidate.contrast_ratio(background) >= target {
+                let distance = (candidate_lightness - lightness).abs();
+                if best.is_none_or(|(closest, _)| distance < closest) {
+                    best = Some((distance, candidate));
+                }
+            }
+        }
+        best.map(|(_, colour)| colour).unwrap_or_else(|| {
+            // With saturation at an extreme the search can fail only for a
+            // pathological target; black or white is always the best contrast.
+            let black = Self::new(0.0, 0.0, 0.0);
+            let white = Self::new(1.0, 1.0, 1.0);
+            if black.contrast_ratio(background) >= white.contrast_ratio(background) {
+                black
+            } else {
+                white
+            }
+        })
     }
 
     fn to_hsl(self) -> (f64, f64, f64) {
@@ -369,32 +497,118 @@ pub fn read_theme(path: &Path, dark: bool) -> Option<Theme> {
     })
 }
 
-/// Render the scheme. The table is the brief's, with the extra
+/// Render the theme-following scheme. The table is the brief's, with the extra
 /// `def:`-prefixed ids GtkSourceView's language files use for the same
 /// concepts, so a language that asks for `def:number` is coloured like
 /// `number`.
 pub fn render(theme: &Theme, dark: bool) -> String {
-    let keyword = theme.accent;
-    let type_ = theme.accent.hue_turn(120.0);
-    let function = theme.accent.hue_turn(-120.0);
-    let string = theme.accent.hue_turn(60.0);
-    let constant = theme.accent.hue_turn(-60.0);
-    let comment = theme.fg.mix(theme.bg, 0.45);
-    let line_numbers = theme.fg.mix(theme.bg, 0.40);
-    let current_line = theme.accent.to_hex_alpha(0.10);
-    let selection = theme.accent_bg.to_hex_alpha(0.45);
-    let search_match = theme.accent_bg.to_hex_alpha(0.30);
-    let fg = theme.fg.to_hex();
-    let error = theme.error_bg.to_hex();
-    let variant = if dark { "dark" } else { "light" };
+    render_impl(theme, dark, Reading::Theme)
+}
+
+/// Render one of the fixed high-contrast reading schemes. Its base colours
+/// are fixed (tokens); the syntax hues still come from `theme`, with their
+/// lightness moved until every colour reaches WCAG AA (4.5:1) on that base.
+pub fn render_reading(theme: &Theme, dark: bool, reading: Reading) -> String {
+    debug_assert!(reading.is_reading());
+    render_impl(theme, dark, reading)
+}
+
+fn render_impl(theme: &Theme, dark: bool, reading: Reading) -> String {
+    let (id, name, variant) = match reading {
+        Reading::Theme => (SCHEME_ID, SCHEME_NAME, if dark { "dark" } else { "light" }),
+        Reading::Gray => (GRAY_ID, GRAY_NAME, "dark"),
+        Reading::Paper => (PAPER_ID, PAPER_NAME, "light"),
+    };
+
+    let base = reading.base();
+    let (
+        keyword,
+        type_,
+        function,
+        string,
+        constant,
+        comment,
+        line_numbers,
+        current_line,
+        selection,
+        search_match,
+        error,
+        fg,
+    ) = if let Some((background, foreground)) = base {
+        let keyword = theme.accent.with_contrast(background, AA_CONTRAST);
+        let type_ = theme
+            .accent
+            .hue_turn(120.0)
+            .with_contrast(background, AA_CONTRAST);
+        let function = theme
+            .accent
+            .hue_turn(-120.0)
+            .with_contrast(background, AA_CONTRAST);
+        let string = theme
+            .accent
+            .hue_turn(60.0)
+            .with_contrast(background, AA_CONTRAST);
+        let constant = theme
+            .accent
+            .hue_turn(-60.0)
+            .with_contrast(background, AA_CONTRAST);
+        let comment = theme
+            .fg
+            .mix(theme.bg, 0.45)
+            .with_contrast(background, AA_CONTRAST);
+        let line_numbers = theme
+            .fg
+            .mix(theme.bg, 0.40)
+            .with_contrast(background, AA_CONTRAST);
+        let error = theme.error_bg.with_contrast(background, AA_CONTRAST);
+        // Fills are blends of the theme's accent into the fixed background.
+        // The amount is reduced if needed so the scheme's own text stays AA
+        // on top of them.
+        let current_line = readable_fill(background, theme.accent, 0.10, foreground).to_hex();
+        let selection = readable_fill(background, theme.accent_bg, 0.30, foreground).to_hex();
+        let search_match = readable_fill(background, theme.accent_bg, 0.20, foreground).to_hex();
+        (
+            keyword,
+            type_,
+            function,
+            string,
+            constant,
+            comment,
+            line_numbers,
+            current_line,
+            selection,
+            search_match,
+            error,
+            foreground.to_hex(),
+        )
+    } else {
+        (
+            theme.accent,
+            theme.accent.hue_turn(120.0),
+            theme.accent.hue_turn(-120.0),
+            theme.accent.hue_turn(60.0),
+            theme.accent.hue_turn(-60.0),
+            theme.fg.mix(theme.bg, 0.45),
+            theme.fg.mix(theme.bg, 0.40),
+            theme.accent.to_hex_alpha(0.10),
+            theme.accent_bg.to_hex_alpha(0.45),
+            theme.accent_bg.to_hex_alpha(0.30),
+            theme.error_bg,
+            theme.fg.to_hex(),
+        )
+    };
 
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str(&format!(
-        "<style-scheme id=\"{SCHEME_ID}\" name=\"{SCHEME_NAME}\" version=\"1.0\">\n"
+        "<style-scheme id=\"{id}\" name=\"{name}\" version=\"1.0\">\n"
     ));
     xml.push_str("  <author>Gimbal Text</author>\n");
-    xml.push_str("  <description>Generated from the desktop theme.</description>\n");
+    xml.push_str(if reading.is_reading() {
+        "  <description>Fixed high-contrast reading colours; syntax hues from the desktop theme.</description>\n"
+    } else {
+        "  <description>Generated from the desktop theme.</description>\n"
+    });
     xml.push_str("  <metadata>\n");
     xml.push_str(&format!(
         "    <property name=\"variant\">{variant}</property>\n"
@@ -411,9 +625,18 @@ pub fn render(theme: &Theme, dark: bool) -> String {
         "  <color name=\"search_match\" value=\"{search_match}\"/>\n"
     ));
 
-    // Global styles. `text` deliberately has no background: the window's
-    // translucency must show through the editor.
-    xml.push_str(&format!("  <style name=\"text\" foreground=\"{fg}\"/>\n"));
+    // The theme-following text style deliberately has no background: the
+    // window's translucency must show through the editor. The reading schemes
+    // do the opposite: their fixed background is what makes the page
+    // legible, so the text style paints it.
+    if let Some((background, _)) = base {
+        xml.push_str(&format!(
+            "  <style name=\"text\" foreground=\"{fg}\" background=\"{}\"/>\n",
+            background.to_hex()
+        ));
+    } else {
+        xml.push_str(&format!("  <style name=\"text\" foreground=\"{fg}\"/>\n"));
+    }
     xml.push_str(&format!(
         "  <style name=\"line-numbers\" foreground=\"{}\"/>\n",
         line_numbers.to_hex()
@@ -423,8 +646,21 @@ pub fn render(theme: &Theme, dark: bool) -> String {
         "  <style name=\"current-line-number\" background=\"current_line\" foreground=\"{}\"/>\n",
         line_numbers.to_hex()
     ));
-    xml.push_str("  <style name=\"selection\" background=\"selection\"/>\n");
-    xml.push_str("  <style name=\"search-match\" background=\"search_match\"/>\n");
+    if reading.is_reading() {
+        // The fills keep the scheme's text at AA, but a syntax colour is only
+        // guaranteed readable against the page, not against every fill. The
+        // reading schemes make selected and search-matched text the scheme's
+        // own foreground so those backgrounds stay legible too.
+        xml.push_str(&format!(
+            "  <style name=\"selection\" background=\"selection\" foreground=\"{fg}\"/>\n"
+        ));
+        xml.push_str(&format!(
+            "  <style name=\"search-match\" background=\"search_match\" foreground=\"{fg}\"/>\n"
+        ));
+    } else {
+        xml.push_str("  <style name=\"selection\" background=\"selection\"/>\n");
+        xml.push_str("  <style name=\"search-match\" background=\"search_match\"/>\n");
+    }
     xml.push_str(&format!(
         "  <style name=\"draw-spaces\" foreground=\"{}\"/>\n",
         line_numbers.to_hex()
@@ -434,7 +670,8 @@ pub fn render(theme: &Theme, dark: bool) -> String {
         keyword.to_hex()
     ));
     xml.push_str(&format!(
-        "  <style name=\"bracket-mismatch\" foreground=\"{error}\" bold=\"true\" underline=\"single\"/>\n"
+        "  <style name=\"bracket-mismatch\" foreground=\"{}\" bold=\"true\" underline=\"single\"/>\n",
+        error.to_hex()
     ));
 
     for name in [
@@ -514,7 +751,8 @@ pub fn render(theme: &Theme, dark: bool) -> String {
     ));
     for name in ["error", "def:error"] {
         xml.push_str(&format!(
-            "  <style name=\"{name}\" foreground=\"{error}\"/>\n"
+            "  <style name=\"{name}\" foreground=\"{}\"/>\n",
+            error.to_hex()
         ));
     }
     xml.push_str(&format!(
@@ -523,6 +761,27 @@ pub fn render(theme: &Theme, dark: bool) -> String {
     ));
     xml.push_str("</style-scheme>\n");
     xml
+}
+
+/// WCAG AA is 4.5:1. The reading schemes aim slightly above it so that
+/// rounding to 8-bit hex cannot leave a colour just under the threshold.
+const AA_CONTRAST: f64 = 4.6;
+
+/// A blend of `tint` into `background` at `amount`, reduced if necessary so
+/// `fg` keeps at least 4.5:1 against it. The reading schemes use this for the
+/// current-line, selection and search fills.
+fn readable_fill(background: Rgb, tint: Rgb, amount: f64, fg: Rgb) -> Rgb {
+    let mut amount = amount.clamp(0.0, 1.0);
+    while amount > 0.0 {
+        // `mix` takes the *first* colour at `amount`; call it the other way
+        // round so this is a little tint in the background, not the other way.
+        let fill = tint.mix(background, amount);
+        if fg.contrast_ratio(fill) >= AA_CONTRAST {
+            return fill;
+        }
+        amount -= 0.02;
+    }
+    background
 }
 
 /// Write the scheme, creating the folder. A temporary file and rename keep a
@@ -692,6 +951,168 @@ mod tests {
         assert!(xml.contains("<style name=\"selection\" background=\"selection\"/>"));
         assert!(!xml.contains("rgba("));
         assert!(!xml.contains("background=\"#"));
+    }
+
+    #[test]
+    fn contrast_arithmetic_matches_the_known_pairs() {
+        let black = Rgb::new(0.0, 0.0, 0.0);
+        let white = Rgb::new(1.0, 1.0, 1.0);
+        assert!((black.contrast_ratio(white) - 21.0).abs() < 0.001);
+        assert!((white.contrast_ratio(white) - 1.0).abs() < 0.001);
+        let grey = Rgb::from_hex("#777777").unwrap();
+        assert!((grey.contrast_ratio(white) - 4.478).abs() < 0.01);
+        assert!((white.relative_luminance() - 1.0).abs() < 1e-9);
+        assert!(black.relative_luminance() < 1e-9);
+    }
+
+    #[test]
+    fn with_contrast_keeps_the_hue_and_reaches_the_target() {
+        let background = Rgb::from_hex(crate::look::tokens::READING_GRAY_BG).unwrap();
+        let seed = Rgb::new(0.10, 0.30, 0.80);
+        let adjusted = seed.with_contrast(background, 4.5);
+        assert!(
+            adjusted.contrast_ratio(background) >= 4.5,
+            "{adjusted:?} on {background:?}"
+        );
+        let (hue, saturation, _) = seed.to_hsl();
+        let (adjusted_hue, adjusted_saturation, _) = adjusted.to_hsl();
+        assert!((hue - adjusted_hue).abs() < 0.01, "{hue} → {adjusted_hue}");
+        assert!((saturation - adjusted_saturation).abs() < 0.01);
+        // A colour that already passes is untouched.
+        let white = Rgb::new(1.0, 1.0, 1.0);
+        assert_eq!(white.with_contrast(background, 4.5), white);
+    }
+
+    #[test]
+    fn the_reading_base_colours_reach_twelve_to_one() {
+        for reading in [Reading::Gray, Reading::Paper] {
+            let (background, foreground) = reading.base().unwrap();
+            let ratio = foreground.contrast_ratio(background);
+            assert!(
+                ratio >= 12.0,
+                "{} {} is {ratio:.2}:1",
+                reading.name(),
+                background.to_hex()
+            );
+        }
+        assert_eq!(
+            Reading::from_config(gt_core::config::READING_GRAY),
+            Reading::Gray
+        );
+        assert_eq!(
+            Reading::from_config(gt_core::config::READING_PAPER),
+            Reading::Paper
+        );
+        assert_eq!(
+            Reading::from_config(gt_core::config::READING_THEME),
+            Reading::Theme
+        );
+        assert!(is_generated(GRAY_ID) && is_generated(PAPER_ID) && is_generated(SCHEME_ID));
+        assert!(!is_generated("Adwaita"));
+    }
+
+    /// Every literal colour a reading scheme uses as a foreground must reach
+    /// WCAG AA on its fixed background. Named fills are checked separately.
+    #[test]
+    fn every_reading_syntax_colour_reaches_four_point_five_to_one() {
+        let theme = fallback(false);
+        for reading in [Reading::Gray, Reading::Paper] {
+            let (background, foreground) = reading.base().unwrap();
+            let xml = render_reading(&theme, false, reading);
+            let mut checked = 0;
+            for line in xml.lines() {
+                let Some(start) = line.find("foreground=\"#") else {
+                    continue;
+                };
+                let rest = &line[start + "foreground=\"#".len()..];
+                let digits = rest.split('"').next().unwrap();
+                let colour = Rgb::from_hex(&format!("#{digits}")).expect("a literal colour");
+                let ratio = colour.contrast_ratio(background);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: {} on {} is {ratio:.2}:1 — {line}",
+                    reading.name(),
+                    colour.to_hex(),
+                    background.to_hex()
+                );
+                checked += 1;
+            }
+            assert!(
+                checked >= 10,
+                "only {checked} literal colours in {reading:?}"
+            );
+
+            // The fills keep the scheme's own text readable.
+            for name in ["current_line", "selection", "search_match"] {
+                let marker = format!("<color name=\"{name}\" value=\"#");
+                let start = xml.find(&marker).unwrap_or_else(|| panic!("{name}"));
+                let rest = &xml[start + marker.len()..];
+                let digits = rest.split('"').next().unwrap();
+                let fill = Rgb::from_hex(&format!("#{digits}")).expect("a fill");
+                let ratio = foreground.contrast_ratio(fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{}'s {name} leaves {ratio:.2}:1 for the text",
+                    reading.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_focused_pane_tint_keeps_the_title_readable() {
+        // CSS paints `alpha(@accent_bg_color, 0.35)` over the tile's raised
+        // fill. The scheme parser carries the window fill rather than the
+        // card fill; both are close enough for this bound, and the fallback
+        // roles are the colours the compositor composites.
+        for dark in [true, false] {
+            let theme = fallback(dark);
+            let tint = theme.bg.mix(theme.accent_bg, 0.35);
+            let ratio = theme.fg.contrast_ratio(tint);
+            assert!(
+                ratio >= 4.5,
+                "focused bar title is {ratio:.2}:1 in {}",
+                if dark { "dark" } else { "light" }
+            );
+        }
+    }
+
+    #[test]
+    fn a_reading_scheme_paints_its_own_fixed_background() {
+        let theme = fallback(true);
+        let gray = render_reading(&theme, true, Reading::Gray);
+        assert!(gray.contains("id=\"gimbal-gray\""));
+        assert!(gray.contains("<property name=\"variant\">dark</property>"));
+        assert!(gray.contains(&format!(
+            "<style name=\"text\" foreground=\"#ffffff\" background=\"{}\"/>",
+            crate::look::tokens::READING_GRAY_BG
+        )));
+        assert!(gray.contains(
+            "<style name=\"selection\" background=\"selection\" foreground=\"#ffffff\"/>"
+        ));
+        assert!(gray.contains(
+            "<style name=\"search-match\" background=\"search_match\" foreground=\"#ffffff\"/>"
+        ));
+        let paper = render_reading(&theme, true, Reading::Paper);
+        assert!(paper.contains("id=\"gimbal-paper\""));
+        assert!(paper.contains("<property name=\"variant\">light</property>"));
+        assert!(paper.contains(&format!(
+            "<style name=\"text\" foreground=\"#111111\" background=\"{}\"/>",
+            crate::look::tokens::READING_PAPER_BG
+        )));
+        assert!(paper.contains(
+            "<style name=\"selection\" background=\"selection\" foreground=\"#111111\"/>"
+        ));
+        assert!(paper.contains(
+            "<style name=\"search-match\" background=\"search_match\" foreground=\"#111111\"/>"
+        ));
+        // The theme scheme still has no background.
+        let theme_xml = render(&theme, true);
+        let text = theme_xml
+            .lines()
+            .find(|line| line.contains("<style name=\"text\""))
+            .unwrap();
+        assert!(!text.contains("background"), "{text}");
     }
 
     #[test]

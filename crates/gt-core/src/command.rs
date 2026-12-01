@@ -31,12 +31,18 @@ impl fmt::Display for Caller {
 }
 
 /// The type and bounds of one argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ArgKind {
     /// An integer in an inclusive range.
     Number {
         min: i64,
         max: i64,
+    },
+    /// A decimal number in an inclusive range. Opacity uses this so the
+    /// command's value reads as the config's own 0.50–1.00.
+    Decimal {
+        min: f64,
+        max: f64,
     },
     /// A non-empty string.
     Text,
@@ -45,14 +51,14 @@ pub enum ArgKind {
     Choice(&'static [&'static str]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArgSpec {
     pub name: &'static str,
     pub kind: ArgKind,
     pub required: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CommandSpec {
     pub name: &'static str,
     pub summary: &'static str,
@@ -67,6 +73,13 @@ const TEXT_INDEX: ArgKind = ArgKind::Number {
     max: 1_000_000_000,
 };
 const LINE_ENDINGS: &[&str] = &["lf", "crlf", "cr"];
+/// The window opacity, in the config's own range.
+const OPACITY: ArgKind = ArgKind::Decimal {
+    min: 0.50,
+    max: 1.00,
+};
+/// `reading_colors`' three values, in menu order.
+const READING_COLORS: &[&str] = crate::config::READING_COLORS;
 
 /// Every command M1c knows. The UI may only call these.
 pub const COMMANDS: &[CommandSpec] = &[
@@ -453,6 +466,44 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.set-opacity",
+        summary: "Set the window opacity.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: OPACITY,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.opacity-up",
+        summary: "Make the window more opaque by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.opacity-down",
+        summary: "Make the window more transparent by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.opacity-reset",
+        summary: "Reset the window opacity to 85 %.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.reading-colors",
+        summary: "Choose the editor's reading colours.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(READING_COLORS),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.reading-colors-next",
+        summary: "Cycle the editor's reading colours.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.line-numbers",
         summary: "Toggle line numbers.",
         args: &[],
@@ -639,6 +690,7 @@ pub fn spec(name: &str) -> Option<&'static CommandSpec> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArgValue {
     Number(i64),
+    Decimal(f64),
     Text(String),
     Bool(bool),
 }
@@ -647,6 +699,7 @@ impl fmt::Display for ArgValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ArgValue::Number(value) => write!(f, "{value}"),
+            ArgValue::Decimal(value) => write!(f, "{value:.2}"),
             ArgValue::Text(value) => f.write_str(value),
             ArgValue::Bool(value) => write!(f, "{value}"),
         }
@@ -693,6 +746,12 @@ impl Invocation {
 impl From<i64> for ArgValue {
     fn from(value: i64) -> Self {
         ArgValue::Number(value)
+    }
+}
+
+impl From<f64> for ArgValue {
+    fn from(value: f64) -> Self {
+        ArgValue::Decimal(value)
     }
 }
 
@@ -808,6 +867,9 @@ pub fn validate(invocation: &Invocation) -> Result<&'static CommandSpec, Command
 fn matches(kind: ArgKind, value: &ArgValue) -> bool {
     match (kind, value) {
         (ArgKind::Number { min, max }, ArgValue::Number(number)) => (min..=max).contains(number),
+        (ArgKind::Decimal { min, max }, ArgValue::Decimal(number)) => {
+            number.is_finite() && (min..=max).contains(number)
+        }
         (ArgKind::Text, ArgValue::Text(text)) => !text.trim().is_empty(),
         (ArgKind::Bool, ArgValue::Bool(_)) => true,
         (ArgKind::Choice(options), ArgValue::Text(text)) => options.contains(&text.as_str()),
@@ -818,6 +880,7 @@ fn matches(kind: ArgKind, value: &ArgValue) -> bool {
 fn kind_label(kind: ArgKind) -> String {
     match kind {
         ArgKind::Number { min, max } => format!("a number in {min}–{max}"),
+        ArgKind::Decimal { min, max } => format!("a number in {min:.2}–{max:.2}"),
         ArgKind::Text => "a non-empty string".to_string(),
         ArgKind::Bool => "true or false".to_string(),
         ArgKind::Choice(options) => format!("one of {}", options.join(", ")),
@@ -913,6 +976,44 @@ mod tests {
         )
         .expect_err("negative to");
         assert_eq!(error.kind, CommandErrorKind::WrongType);
+    }
+
+    #[test]
+    fn opacity_takes_a_decimal_in_the_configs_range() {
+        let command = validate(&Invocation::new("view.set-opacity").arg("value", 0.65f64))
+            .expect("a decimal opacity");
+        assert_eq!(command.name, "view.set-opacity");
+        for value in [0.50f64, 1.00] {
+            validate(&Invocation::new("view.set-opacity").arg("value", value))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        for value in [0.49f64, 1.01, -1.0] {
+            let error = validate(&Invocation::new("view.set-opacity").arg("value", value))
+                .expect_err("out of range");
+            assert_eq!(error.kind, CommandErrorKind::WrongType, "{value}");
+        }
+        let error = validate(&Invocation::new("view.set-opacity").arg("value", 85i64))
+            .expect_err("an integer is not a decimal value");
+        assert_eq!(error.kind, CommandErrorKind::WrongType);
+    }
+
+    #[test]
+    fn reading_colors_takes_only_the_three_values() {
+        for value in crate::config::READING_COLORS {
+            validate(&Invocation::new("view.reading-colors").arg("value", *value))
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+        }
+        let error = validate(&Invocation::new("view.reading-colors").arg("value", "sepia"))
+            .expect_err("not a reading colour");
+        assert_eq!(error.kind, CommandErrorKind::WrongType);
+        for name in [
+            "view.opacity-up",
+            "view.opacity-down",
+            "view.opacity-reset",
+            "view.reading-colors-next",
+        ] {
+            assert!(spec(name).is_some(), "{name}");
+        }
     }
 
     #[test]

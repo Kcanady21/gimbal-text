@@ -321,7 +321,7 @@ impl SplitView {
         };
         bar.set_center_widget(Some(&tab_content(&view, 48)));
         let close = gtk::Button::new();
-        close.add_css_class("gl-pill-close");
+        close.add_css_class("gl-tile-close");
         close.set_valign(gtk::Align::Center);
         close.set_tooltip_text(Some("Close Tile"));
         close.update_property(&[gtk::accessible::Property::Label("Close Tile")]);

@@ -14,8 +14,9 @@ use crate::window::EditorWindow;
 use gt_core::cli::OpenRequest;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
 use gt_core::config::{
-    self, Config, DEFAULT_SPLIT_GAP, MAX_EDITOR_ZOOM, MAX_SCALE, MAX_SPLIT_GAP, MAX_UI_TEXT_SIZE,
-    MIN_EDITOR_ZOOM, MIN_SCALE, MIN_UI_TEXT_SIZE, SPLIT_GAP_STEP,
+    self, Config, DEFAULT_OPACITY, DEFAULT_SPLIT_GAP, MAX_EDITOR_ZOOM, MAX_OPACITY, MAX_SCALE,
+    MAX_SPLIT_GAP, MAX_UI_TEXT_SIZE, MIN_EDITOR_ZOOM, MIN_OPACITY, MIN_SCALE, MIN_UI_TEXT_SIZE,
+    READING_COLORS, SPLIT_GAP_STEP,
 };
 use gt_core::paths;
 use gt_core::workspace::FocusDir;
@@ -27,6 +28,8 @@ pub const SCALE_STEP: f64 = 0.05;
 pub const EDITOR_ZOOM_STEP: f64 = 0.10;
 /// One step of `view.ui-text-*`.
 pub const UI_TEXT_STEP: f64 = 0.05;
+/// One step of the window opacity, the same 5 % the slider uses.
+pub const OPACITY_STEP: f64 = 0.05;
 
 /// Keys that Vim mode owns. While Vim mode is on these are not application
 /// accelerators, so GtkSourceView's Vim context receives them; the ☰ menu
@@ -79,15 +82,7 @@ impl State {
         if config_path.is_none() {
             crate::log!("config", "no config path; using defaults");
         }
-        let look = Look::new(
-            config.scale,
-            config.ui_text_size,
-            config.opacity,
-            config.font.clone(),
-            config.editor_font.clone(),
-            config.editor_zoom,
-            config.color_scheme.clone(),
-        );
+        let look = Look::new(&config);
         let recovered = gt_core::recovery::Store::default_store()
             .map(|store| store.scan())
             .unwrap_or_default();
@@ -131,7 +126,7 @@ impl State {
         let config = state.config.borrow();
         crate::log!(
             "config",
-            "scale {:.2}, ui text {:.2}, opacity {:.2}, editor zoom {:.2}, font {:?}, editor font {:?}, scheme {:?}, {} shortcut(s)",
+            "scale {:.2}, ui text {:.2}, opacity {:.2}, editor zoom {:.2}, font {:?}, editor font {:?}, scheme {:?}, reading colours {:?}, {} shortcut(s)",
             config.scale,
             config.ui_text_size,
             config.opacity,
@@ -139,6 +134,7 @@ impl State {
             config.font,
             config.editor_font,
             config.color_scheme,
+            config.reading_colors,
             config.shortcuts.len()
         );
         drop(config);
@@ -250,6 +246,82 @@ impl State {
 
     pub fn split_gap(&self) -> u32 {
         self.config.borrow().split_gap
+    }
+
+    pub fn opacity(&self) -> f64 {
+        self.look.opacity()
+    }
+
+    /// Apply and persist the window opacity. The value is clamped to the
+    /// config's range and rounded to the slider's 5 % step.
+    ///
+    /// The save decision compares with the *saved* config value, not with the
+    /// look: a slider drag has already previewed the new value into the look,
+    /// and only the debounced command writes it.
+    pub fn set_opacity(&self, value: f64) {
+        let opacity = round_opacity(value);
+        let saved = self.config.borrow().opacity;
+        let change = opacity_change(opacity, saved, self.look.opacity());
+        if !change.show && !change.save {
+            return;
+        }
+        if change.save {
+            self.config.borrow_mut().opacity = opacity;
+            self.with_path(|path| config::write_opacity(path, opacity));
+        }
+        if change.show {
+            self.look.set_opacity(opacity);
+            for window in self.window_list() {
+                window.set_opacity(opacity);
+            }
+        }
+        crate::log!("opacity", "{opacity:.2}");
+    }
+
+    /// The slider's live drag: every window follows at once, but the config
+    /// is written only when the change settles (`view.set-opacity`).
+    pub fn preview_opacity(&self, value: f64) {
+        let opacity = round_opacity(value);
+        if (opacity - self.look.opacity()).abs() < f64::EPSILON {
+            return;
+        }
+        self.look.set_opacity(opacity);
+        for window in self.window_list() {
+            window.set_opacity(opacity);
+        }
+    }
+
+    pub fn reading_colors(&self) -> String {
+        self.look.reading_colors()
+    }
+
+    /// Switch the editor's reading colours. `theme` restores `color_scheme`;
+    /// `gray` and `paper` keep it selected but inactive until then.
+    pub fn set_reading_colors(&self, value: &str) {
+        if !READING_COLORS.contains(&value) {
+            crate::log!(
+                "command",
+                "reading colours {value:?} is not one of {READING_COLORS:?}"
+            );
+            return;
+        }
+        if self.look.reading_colors() == value {
+            return;
+        }
+        self.config.borrow_mut().reading_colors = value.to_string();
+        self.look.set_reading_colors(value);
+        self.with_path(|path| config::write_string(path, "reading_colors", value));
+        crate::log!("scheme", "reading colours {value}");
+    }
+
+    pub fn cycle_reading_colors(&self) {
+        let current = self.look.reading_colors();
+        let index = READING_COLORS
+            .iter()
+            .position(|value| *value == current)
+            .unwrap_or(0);
+        let next = READING_COLORS[(index + 1) % READING_COLORS.len()];
+        self.set_reading_colors(next);
     }
 
     pub fn set_split_gap(&self, gap: u32) {
@@ -765,6 +837,24 @@ impl State {
                 self.set_split_gap(self.split_gap().saturating_sub(SPLIT_GAP_STEP))
             }
             "view.split-gap-reset" => self.set_split_gap(DEFAULT_SPLIT_GAP),
+            "view.set-opacity" => {
+                let Some(ArgValue::Decimal(value)) = invocation.get("value") else {
+                    crate::log!("command", "{caller}: view.set-opacity has no value");
+                    return;
+                };
+                self.set_opacity(*value);
+            }
+            "view.opacity-up" => self.set_opacity(self.opacity() + OPACITY_STEP),
+            "view.opacity-down" => self.set_opacity(self.opacity() - OPACITY_STEP),
+            "view.opacity-reset" => self.set_opacity(DEFAULT_OPACITY),
+            "view.reading-colors" => {
+                let Some(ArgValue::Text(value)) = invocation.get("value") else {
+                    crate::log!("command", "{caller}: view.reading-colors has no value");
+                    return;
+                };
+                self.set_reading_colors(value);
+            }
+            "view.reading-colors-next" => self.cycle_reading_colors(),
             "view.text-zoom-in" => self.set_editor_zoom(self.look.editor_zoom() + EDITOR_ZOOM_STEP),
             "view.text-zoom-out" => {
                 self.set_editor_zoom(self.look.editor_zoom() - EDITOR_ZOOM_STEP)
@@ -1004,6 +1094,30 @@ fn number_argument(invocation: &Invocation, name: &str) -> Option<usize> {
     }
 }
 
+/// Clamp to the config's opacity range and round to the slider's 5 % step,
+/// without the floating-point dust that a repeated add would leave.
+fn round_opacity(value: f64) -> f64 {
+    let opacity = ((value.clamp(MIN_OPACITY, MAX_OPACITY) * 20.0).round() / 20.0)
+        .clamp(MIN_OPACITY, MAX_OPACITY);
+    (opacity * 100.0).round() / 100.0
+}
+
+/// What a settled opacity request changes. The saved value and the shown one
+/// are kept apart because a slider drag previews through `Look` long before
+/// the debounced `view.set-opacity` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpacityChange {
+    show: bool,
+    save: bool,
+}
+
+fn opacity_change(requested: f64, saved: f64, shown: f64) -> OpacityChange {
+    OpacityChange {
+        show: (requested - shown).abs() >= f64::EPSILON,
+        save: (requested - saved).abs() >= f64::EPSILON,
+    }
+}
+
 fn text_argument<'a>(invocation: &'a Invocation, name: &str) -> Option<&'a str> {
     match invocation.get(name) {
         Some(ArgValue::Text(value)) => Some(value),
@@ -1044,8 +1158,83 @@ fn finish_waiter(waiter: Rc<Waiter>) {
 
 #[cfg(test)]
 mod tests {
+    use super::OpacityChange;
     use super::forget_where;
+    use super::opacity_change;
+    use super::round_opacity;
     use super::vim_takes;
+
+    #[test]
+    fn opacity_is_clamped_and_rounded_to_five_percent() {
+        assert_eq!(round_opacity(0.63), 0.65);
+        assert_eq!(round_opacity(0.62), 0.60);
+        assert_eq!(round_opacity(0.0), 0.50);
+        assert_eq!(round_opacity(2.0), 1.00);
+        assert_eq!(round_opacity(0.85), 0.85);
+        assert_eq!(round_opacity(0.5 + 0.05 + 0.05), 0.60);
+    }
+
+    /// The M2u-r1 bug: `preview_opacity` had already put 1.0 into the look, so
+    /// `set_opacity(1.0)` saw no difference and returned before writing. The
+    /// save decision must compare with the config's saved value instead.
+    #[test]
+    fn a_previewed_opacity_is_saved_when_the_slider_settles() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-opacity-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        gt_core::config::write_opacity(&path, 0.85).unwrap();
+
+        // A slider drag: `preview_opacity(1.0)` moves the look and the
+        // windows; the config stays at 0.85.
+        let saved = 0.85;
+        let commit = round_opacity(1.0);
+        let shown = commit;
+        assert_eq!(shown, 1.0);
+
+        // The debounced command: the look already matches, the config does not.
+        let settled = opacity_change(commit, saved, shown);
+        assert_eq!(
+            settled,
+            OpacityChange {
+                show: false,
+                save: true
+            }
+        );
+        if settled.save {
+            gt_core::config::write_opacity(&path, commit).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("opacity = 1.0"), "{text}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Moving the slider back to the saved value must restore the windows
+    /// without rewriting the config.
+    #[test]
+    fn returning_the_slider_to_the_saved_opacity_skips_the_write() {
+        assert_eq!(
+            opacity_change(0.85, 0.85, 1.0),
+            OpacityChange {
+                show: true,
+                save: false
+            }
+        );
+        assert_eq!(
+            opacity_change(0.85, 0.85, 0.85),
+            OpacityChange {
+                show: false,
+                save: false
+            }
+        );
+    }
 
     #[test]
     fn vim_mode_takes_the_five_named_keys_and_no_others() {

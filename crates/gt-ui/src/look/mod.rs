@@ -44,6 +44,7 @@ pub struct Look {
     schemes: sourceview5::StyleSchemeManager,
     scheme: RefCell<Option<sourceview5::StyleScheme>>,
     color_scheme: RefCell<String>,
+    reading_colors: RefCell<String>,
     scheme_callback: RefCell<Option<SchemeCallback>>,
 }
 
@@ -51,15 +52,15 @@ impl Look {
     /// Install the one stylesheet provider for the display, start the theme
     /// monitor and build the first syntax scheme. Call once per process,
     /// before the first window.
-    pub fn new(
-        scale: f64,
-        ui_text_size: f64,
-        opacity: f64,
-        font: Option<String>,
-        editor_font: Option<String>,
-        editor_zoom: f64,
-        color_scheme: String,
-    ) -> Rc<Self> {
+    pub fn new(config: &gt_core::config::Config) -> Rc<Self> {
+        let scale = config.scale;
+        let ui_text_size = config.ui_text_size;
+        let opacity = config.opacity;
+        let font = config.font.clone();
+        let editor_font = config.editor_font.clone();
+        let editor_zoom = config.editor_zoom;
+        let color_scheme = config.color_scheme.clone();
+        let reading_colors = config.reading_colors.clone();
         let provider = gtk::CssProvider::new();
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -106,6 +107,7 @@ impl Look {
             schemes,
             scheme: RefCell::new(None),
             color_scheme: RefCell::new(color_scheme),
+            reading_colors: RefCell::new(reading_colors),
             scheme_callback: RefCell::new(None),
         });
         *slot.borrow_mut() = Rc::downgrade(&look);
@@ -168,6 +170,21 @@ impl Look {
         self.opacity.get()
     }
 
+    /// Set the window opacity and regenerate the stylesheet, so every window
+    /// follows at once. The caller decides whether to persist it.
+    pub fn set_opacity(&self, opacity: f64) {
+        if (opacity - self.opacity.get()).abs() < f64::EPSILON {
+            return;
+        }
+        self.opacity.set(opacity);
+        self.reload();
+        let background = tokens::BG;
+        crate::log!(
+            "opacity",
+            "{opacity:.2}: window background alpha({background}, {opacity:.2})"
+        );
+    }
+
     pub fn editor_zoom(&self) -> f64 {
         self.editor_zoom.get()
     }
@@ -189,6 +206,24 @@ impl Look {
         self.color_scheme.borrow().clone()
     }
 
+    pub fn reading_colors(&self) -> String {
+        self.reading_colors.borrow().clone()
+    }
+
+    pub fn reading(&self) -> scheme::Reading {
+        scheme::Reading::from_config(&self.reading_colors.borrow())
+    }
+
+    /// Switch between theme colours and the fixed reading schemes. `theme`
+    /// restores `color_scheme`; `gray` and `paper` ignore it until then.
+    pub fn set_reading_colors(&self, value: &str) {
+        if self.reading_colors.borrow().as_str() == value {
+            return;
+        }
+        self.reading_colors.replace(value.to_string());
+        self.reload_scheme();
+    }
+
     /// Switch between "follow" and an installed GtkSourceView scheme id.
     pub fn set_color_scheme(&self, id: &str) {
         self.color_scheme.replace(id.to_string());
@@ -201,15 +236,15 @@ impl Look {
         *self.scheme_callback.borrow_mut() = Some(Box::new(callback));
     }
 
-    /// The installed schemes as `(id, display name)`, sorted by name. The
-    /// generated `gimbal` scheme is filtered out: "Follow desktop" is its
-    /// menu entry.
+    /// The installed schemes as `(id, display name)`, sorted by name. Every
+    /// generated scheme is filtered out: "Follow desktop" is the theme entry,
+    /// and Reading Colours owns the reading ones.
     pub fn scheme_ids(&self) -> Vec<(String, String)> {
         let mut schemes: Vec<(String, String)> = self
             .schemes
             .scheme_ids()
             .into_iter()
-            .filter(|id| id.as_str() != scheme::SCHEME_ID)
+            .filter(|id| !scheme::is_generated(id))
             .map(|id| {
                 let name = self
                     .schemes
@@ -225,32 +260,68 @@ impl Look {
 
     /// Regenerate (or reselect) the scheme. On a missing theme file the
     /// built-in Adwaita scheme is used, following libadwaita's dark setting.
+    /// The two reading schemes are generated even then: their base colours are
+    /// fixed and only the syntax hues come from the theme, which falls back to
+    /// the built-in Adwaita roles.
     fn reload_scheme(&self) {
         let dark = adw::StyleManager::default().is_dark();
         let chosen = self.color_scheme.borrow().clone();
+        let reading = self.reading();
+        let theme = scheme::read_theme(&theme::noctalia_path(), dark);
+        let mut wrote = false;
         let mut scheme = None;
 
-        if chosen == FOLLOW_DESKTOP {
-            match scheme::read_theme(&theme::noctalia_path(), dark) {
-                Some(theme) => {
-                    if let Some(dir) = style_dir() {
-                        let path = dir.join("gimbal.xml");
-                        let xml = scheme::render(&theme, dark);
-                        match scheme::write(&path, &xml) {
-                            Ok(()) => {
-                                self.schemes.force_rescan();
-                                scheme = self.schemes.scheme(scheme::SCHEME_ID);
-                                crate::log!(
-                                    "scheme",
-                                    "regenerated {} and applied {:?}",
-                                    path.display(),
-                                    scheme.as_ref().map(|scheme| scheme.id())
-                                );
-                            }
-                            Err(error) => {
-                                crate::log!("scheme", "cannot write {}: {error}", path.display())
-                            }
+        if let Some(dir) = style_dir() {
+            if let Some(theme) = &theme {
+                let path = dir.join("gimbal.xml");
+                match scheme::write(&path, &scheme::render(theme, dark)) {
+                    Ok(()) => wrote = true,
+                    Err(error) => {
+                        crate::log!("scheme", "cannot write {}: {error}", path.display())
+                    }
+                }
+            }
+            if reading.is_reading() {
+                let theme = theme.unwrap_or_else(|| scheme::fallback(dark));
+                for variant in [scheme::Reading::Gray, scheme::Reading::Paper] {
+                    let id = variant.id().expect("a reading scheme id");
+                    let path = dir.join(format!("{id}.xml"));
+                    match scheme::write(&path, &scheme::render_reading(&theme, dark, variant)) {
+                        Ok(()) => wrote = true,
+                        Err(error) => {
+                            crate::log!("scheme", "cannot write {}: {error}", path.display())
                         }
+                    }
+                }
+            }
+        }
+
+        if wrote {
+            self.schemes.force_rescan();
+        }
+
+        if let Some(id) = reading.id() {
+            scheme = self.schemes.scheme(id);
+            match scheme.as_ref() {
+                Some(scheme) => crate::log!(
+                    "scheme",
+                    "reading colours {} ({:?}): applied {:?}",
+                    reading.name(),
+                    self.reading_colors.borrow(),
+                    scheme.id()
+                ),
+                None => crate::log!("scheme", "no generated reading scheme {id}; falling back"),
+            }
+        } else if chosen == FOLLOW_DESKTOP {
+            match &theme {
+                Some(_) => {
+                    if wrote {
+                        scheme = self.schemes.scheme(scheme::SCHEME_ID);
+                        crate::log!(
+                            "scheme",
+                            "regenerated the theme scheme and applied {:?}",
+                            scheme.as_ref().map(|scheme| scheme.id())
+                        );
                     }
                 }
                 None => crate::log!(

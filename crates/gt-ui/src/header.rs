@@ -24,7 +24,7 @@ use crate::platform;
 use crate::spell;
 use crate::window::{EditorWindow, GroupView, TabView};
 use gt_core::command::{Caller, Invocation};
-use gt_core::config::FOLLOW_DESKTOP;
+use gt_core::config::{FOLLOW_DESKTOP, READING_COLORS, READING_GRAY, READING_PAPER, READING_THEME};
 use gt_core::format::LineEnding;
 
 #[derive(Clone, Copy)]
@@ -206,6 +206,17 @@ impl Header {
         let header = self.clone();
         self.menu_button
             .connect_clicked(move |_| header.open_menu());
+
+        // Debug-only Broadway hook: `GIMBAL_TEXT_TEST_OPACITY=<percent>` opens
+        // the menu so its Opacity row is built; the row then sets its own
+        // scale, exactly as a drag does.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("GIMBAL_TEXT_TEST_OPACITY").is_some() {
+            let header = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+                header.open_menu();
+            });
+        }
 
         let header = self.clone();
         self.new_tab.connect_clicked(move |_| {
@@ -721,10 +732,13 @@ impl Header {
             config.show_ignored,
             &popover,
         ));
+        menu.append(&subheading("Appearance"));
         menu.append(&self.size_row(&ui, SizeKind::Scale));
         menu.append(&self.size_row(&ui, SizeKind::UiText));
         menu.append(&self.size_row(&ui, SizeKind::Editor));
         menu.append(&self.gap_row(&ui));
+        menu.append(&self.opacity_row(&ui));
+        menu.append(&self.reading_row(&ui));
 
         menu.append(&rule());
         menu.append(&heading("Split"));
@@ -881,16 +895,25 @@ impl Header {
         menu.append(&rule());
         menu.append(&heading("Syntax Colours"));
         let current = ui.state().look.color_scheme();
+        let reading_on = ui.state().look.reading().is_reading();
         menu.append(&self.menu_scheme(
             &ui,
             "Follow desktop",
             FOLLOW_DESKTOP,
             current == FOLLOW_DESKTOP,
+            !reading_on,
             &popover,
         ));
         let scheme_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         for (id, name) in ui.state().look.scheme_ids() {
-            scheme_box.append(&self.menu_scheme(&ui, &name, &id, current.as_str() == id, &popover));
+            scheme_box.append(&self.menu_scheme(
+                &ui,
+                &name,
+                &id,
+                current.as_str() == id,
+                !reading_on,
+                &popover,
+            ));
         }
         let scheme_scroller = gtk::ScrolledWindow::new();
         scheme_scroller.add_css_class("gl-menu-scroll");
@@ -1036,6 +1059,123 @@ impl Header {
         row
     }
 
+    /// The Opacity row: a 50–100 % scale in 5 % steps. Moving it previews the
+    /// new translucency in every window at once; the value is persisted once the
+    /// movement settles, through `view.set-opacity` (5 % steps, the config's
+    /// range). A menu that closes mid-drag still saves the last value.
+    fn opacity_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-opacity-row");
+
+        let name = gtk::Label::new(Some("Opacity"));
+        name.add_css_class("gl-size-name");
+        name.set_xalign(0.0);
+        row.append(&name);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 50.0, 100.0, 5.0);
+        scale.add_css_class("gl-opacity-scale");
+        scale.set_draw_value(true);
+        scale.set_value_pos(gtk::PositionType::Right);
+        scale.set_digits(0);
+        scale.set_format_value_func(|_, value| format!("{value:.0} %"));
+        scale.set_size_request(scaled(200.0, ui.state().scale()), -1);
+        scale.set_value((ui.state().opacity() * 100.0).round());
+        scale.set_tooltip_text(Some("Window opacity"));
+        scale.update_property(&[gtk::accessible::Property::Label("Opacity")]);
+        row.append(&scale);
+
+        let weak = Rc::downgrade(ui);
+        scale.connect_value_changed(move |scale| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let value = scale.value().round() / 100.0;
+            ui.state().preview_opacity(value);
+            // Only the last change of a drag persists: an earlier timeout
+            // sees a different slider value and does nothing.
+            let scale = scale.clone();
+            let weak = Rc::downgrade(&ui);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if (scale.value().round() / 100.0 - value).abs() > f64::EPSILON {
+                    return;
+                }
+                ui.state().dispatch(
+                    Caller::Ui,
+                    Invocation::new("view.set-opacity").arg("value", value),
+                );
+            });
+        });
+
+        // The other half of the debug hook above: moving the scale through
+        // `set_value` runs the same `value-changed` handler a drag does.
+        #[cfg(debug_assertions)]
+        if let Ok(percent) = std::env::var("GIMBAL_TEXT_TEST_OPACITY") {
+            let scale = scale.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                if let Ok(percent) = percent.parse::<f64>() {
+                    scale.set_value(percent);
+                }
+            });
+        }
+        row
+    }
+
+    /// The Reading Colours row: the menu's segmented toggle look, so the
+    /// current choice is marked. The change is live and the menu stays open.
+    fn reading_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-size-row");
+
+        let name = gtk::Label::new(Some("Reading Colours"));
+        name.add_css_class("gl-size-name");
+        name.set_xalign(0.0);
+        row.append(&name);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        segments.add_css_class("gl-segments");
+        let current = ui.state().reading_colors();
+        let mut group: Option<gtk::ToggleButton> = None;
+        for value in READING_COLORS {
+            let label = match *value {
+                READING_GRAY => "Light on Gray",
+                READING_PAPER => "Dark on White",
+                READING_THEME => "Theme",
+                _ => "Theme",
+            };
+            let button = gtk::ToggleButton::with_label(label);
+            button.add_css_class("gl-segment");
+            button.set_tooltip_text(Some(label));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            button.set_active(current == *value);
+            match &group {
+                Some(group) => button.set_group(Some(group)),
+                None => group = Some(button.clone()),
+            }
+            let state = ui.state().clone();
+            let value = *value;
+            button.connect_clicked(move |_| {
+                state.dispatch(
+                    Caller::Ui,
+                    Invocation::new("view.reading-colors").arg("value", value),
+                );
+            });
+            segments.append(&button);
+        }
+        row.append(&segments);
+        row
+    }
+
     fn menu_item(
         self: &Rc<Self>,
         ui: &Rc<EditorWindow>,
@@ -1085,15 +1225,21 @@ impl Header {
         label: &str,
         id: &str,
         current: bool,
+        enabled: bool,
         popover: &gtk::Popover,
     ) -> gtk::Button {
-        self.menu_invocation(
+        let button = self.menu_invocation(
             ui,
             label,
             Invocation::new("view.color-scheme").arg("scheme", id),
             popover,
             current.then(|| "•".to_string()),
-        )
+        );
+        if !enabled {
+            button.set_sensitive(false);
+            button.set_tooltip_text(Some("Reading colours are on"));
+        }
+        button
     }
 
     fn menu_line_ending(
@@ -1440,6 +1586,15 @@ fn size_button(label: &str, tooltip: &str) -> gtk::Button {
 fn heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("gl-menu-item");
+    label.set_xalign(0.0);
+    label
+}
+
+/// A small grouping label inside a menu section (the View section's
+/// "Appearance"), quieter than a heading and not clickable.
+fn subheading(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("gl-menu-note");
     label.set_xalign(0.0);
     label
 }

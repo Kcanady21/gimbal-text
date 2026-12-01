@@ -87,7 +87,10 @@ fn css_impl(
     let status_h = row_height(p(STATUS_H), tsmall);
     let pill_h = pill_height(scale, ui_text_size) - 2 * mid;
     let bar_h = tile_bar_height(scale, ui_text_size);
-    let bar_inner = (bar_h - 2 * gs).max(1);
+    let bar_pad = (gs / 2).max(1);
+    let bar_inner = (bar_h - 2 * bar_pad).max(1);
+    let pane_close = p(ICON_PANE_CLOSE);
+    let pane_close_inner = (pane_close - 2 * thin).max(1);
     let field_h = row_height(pill_h, tc);
     let menu_h = row_height(ch, trow);
     let banner_h = row_height(pill_h, trow);
@@ -138,10 +141,12 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill-wrap.slide-right {{ transform: translateX({pitch}px); }}
 .gl-tile {{ background-color: {RAISED}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-tile.focused {{ outline: {thin}px solid {FOCUS_RING}; outline-offset: {gs2}px; }}
-.gl-tile-bar {{ min-height: {bar_inner}px; padding: {gs}px {gm}px; border-radius: {r}px {r}px 0 0; background-color: transparent; color: {FG}; }}
+.gl-tile-bar {{ min-height: {bar_inner}px; padding: {bar_pad}px {gm}px; border-radius: {r}px {r}px 0 0; background-color: transparent; color: {FG}; }}
 .gl-tile-bar label {{ font-size: {trow}px; }}
-.gl-tile.focused .gl-tile-bar {{ background-color: {pill_active}; color: {RAISED_FG}; }}
-.gl-tile.focused .gl-tile-bar .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
+.gl-tile.focused .gl-tile-bar {{ background-color: alpha(@accent_bg_color, 0.35); color: {FG}; }}
+.gl-tile-close {{ all: unset; min-width: {pane_close_inner}px; min-height: {pane_close_inner}px; padding: 0; -gtk-icon-size: {pane_close_inner}px; border: {thin}px solid {FG}; border-radius: {rp}px; color: {FG}; margin-left: {gm}px; }}
+.gl-tile-close:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-tile-close:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-tile-bar-rule {{ min-height: {thin}px; background-color: {OUTLINE}; }}
 /* At a 0 px gap the panes' borders touch. The trailing edge gives up its
    border, and both sides square the meeting corners, so one line remains. */
@@ -175,12 +180,22 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-size-value {{ all: unset; min-height: {menu_h}px; padding: 0 {gs}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
 .gl-size-value:hover {{ background-color: {HOVER}; }}
 .gl-size-value:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-opacity-row {{ min-height: {menu_h}px; padding: {gs}px {gm}px; }}
+.gl-opacity-scale {{ min-height: {menu_h}px; }}
+.gl-opacity-scale trough {{ min-height: {small_h}px; background-color: {RECESSED}; border-radius: {rp}px; }}
+.gl-opacity-scale highlight {{ background-color: {OUTLINE}; border-radius: {rp}px; }}
+.gl-opacity-scale slider {{ min-width: {small_h}px; min-height: {small_h}px; background-color: {OUTLINE}; border-radius: {rp}px; }}
+.gl-opacity-scale value {{ color: {FG}; font-size: {trow}px; }}
 .gl-title {{ font-size: {tt}px; color: {FG}; }}
 .gl-rule {{ min-height: {hair}px; background-color: {RULE}; }}
 .gl-mono, .gl-text {{ {mono_family} }}
 .gl-text {{ font-size: {tmono}px; }}
 .gl-editor {{ {mono_prefix}font-size: {editor_size}px; }}
 window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > border.left, window.gimbal-look .gl-editor > border.right, window.gimbal-look .gl-editor > border.left > gutter, window.gimbal-look .gl-editor > border.right > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
+/* Reading colours own the editor's whole surface: its fixed background is
+   the point, so it stays opaque whatever the window opacity is. */
+window.gimbal-look .gl-editor.gl-reading-gray, window.gimbal-look .gl-editor.gl-reading-gray > text, window.gimbal-look .gl-editor.gl-reading-gray > border.left, window.gimbal-look .gl-editor.gl-reading-gray > border.right, window.gimbal-look .gl-editor.gl-reading-gray > border.left > gutter, window.gimbal-look .gl-editor.gl-reading-gray > border.right > gutter, window.gimbal-look .gl-editor-scroll.gl-reading-gray, window.gimbal-look .gl-editor-scroll.gl-reading-gray > viewport {{ background-color: {READING_GRAY_BG}; }}
+window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl-reading-paper > text, window.gimbal-look .gl-editor.gl-reading-paper > border.left, window.gimbal-look .gl-editor.gl-reading-paper > border.right, window.gimbal-look .gl-editor.gl-reading-paper > border.left > gutter, window.gimbal-look .gl-editor.gl-reading-paper > border.right > gutter, window.gimbal-look .gl-editor-scroll.gl-reading-paper, window.gimbal-look .gl-editor-scroll.gl-reading-paper > viewport {{ background-color: {READING_PAPER_BG}; }}
 .gl-newtab {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; margin-right: {gs}px; }}
 .gl-tab-dot {{ min-width: {dot}px; min-height: {dot}px; border-radius: {rp}px; background-color: {OUTLINE}; margin-right: {gs}px; }}
 .gl-tab-shield {{ -gtk-icon-size: {trow_icon}px; color: {FG}; margin-right: {gs}px; }}
@@ -435,10 +450,17 @@ mod tests {
     #[test]
     fn spec_rules() {
         let plain = css(1.0, None, PLAIN);
+        // The reading colours are the brief's one exception: their fixed base
+        // colours live in tokens and the class names legitimately say "gray".
+        let theme_only = plain
+            .replace("gl-reading-gray", "")
+            .replace("gl-reading-paper", "")
+            .replace(READING_GRAY_BG, "")
+            .replace(READING_PAPER_BG, "");
         for bad in [
             "#", "rgb(", "hsl(", "red", "white", "black", "gray", "green",
         ] {
-            assert!(!plain.contains(bad), "colour literal {bad:?}");
+            assert!(!theme_only.contains(bad), "colour literal {bad:?}");
         }
         assert!(!plain.contains("font-family"));
         assert!(css(1.0, Some("Fira Sans"), PLAIN).contains("font-family: \"Fira Sans\";"));
@@ -491,9 +513,10 @@ mod tests {
     fn the_tile_bar_is_compact_and_joins_at_a_zero_gap() {
         let plain = css(1.0, None, PLAIN);
         for rule in [
-            ".gl-tile-bar { min-height: 28px; padding: 8px 16px; border-radius: 12px 12px 0 0; background-color: transparent; color: @window_fg_color; }",
+            ".gl-tile-bar { min-height: 28px; padding: 4px 16px; border-radius: 12px 12px 0 0; background-color: transparent; color: @window_fg_color; }",
             ".gl-tile-bar label { font-size: 20px; }",
-            ".gl-tile.focused .gl-tile-bar { background-color: alpha(@card_bg_color, 0.85); color: @card_fg_color; }",
+            ".gl-tile.focused .gl-tile-bar { background-color: alpha(@accent_bg_color, 0.35); color: @window_fg_color; }",
+            ".gl-tile-close { all: unset; min-width: 16px; min-height: 16px; padding: 0; -gtk-icon-size: 16px; border: 2px solid @window_fg_color; border-radius: 999px; color: @window_fg_color; margin-left: 16px; }",
             ".gl-tile-bar-rule { min-height: 2px; background-color: @accent_color; }",
             ".gl-tile.join-right { border-right-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }",
             ".gl-tile.join-bottom { border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }",
@@ -501,6 +524,45 @@ mod tests {
             assert!(plain.contains(rule), "missing {rule:?}");
         }
         assert!(!plain.contains("gl-tile-pill"));
+        let half = css(0.5, None, PLAIN);
+        assert!(half.contains(".gl-tile-bar { min-height: 14px; padding: 2px 8px;"));
+        assert!(half.contains(".gl-tile-close { all: unset; min-width: 8px; min-height: 8px;"));
+    }
+
+    #[test]
+    fn reading_colours_paint_only_the_editor_surface() {
+        let plain = css(1.0, None, PLAIN);
+        for rule in [
+            "window.gimbal-look .gl-editor.gl-reading-gray, window.gimbal-look .gl-editor.gl-reading-gray > text,",
+            "window.gimbal-look .gl-editor-scroll.gl-reading-gray, window.gimbal-look .gl-editor-scroll.gl-reading-gray > viewport { background-color: #353535; }",
+            "window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl-reading-paper > text,",
+            "window.gimbal-look .gl-editor-scroll.gl-reading-paper, window.gimbal-look .gl-editor-scroll.gl-reading-paper > viewport { background-color: #ffffff; }",
+        ] {
+            assert!(plain.contains(rule), "missing {rule:?}");
+        }
+        // The header and the sidebar keep the window fill.
+        assert!(!plain.contains(".gl-header { background-color: #"));
+        assert!(!plain.contains(".gl-tile { background-color: #"));
+    }
+
+    #[test]
+    fn the_opacity_slider_is_styled_from_the_menu_look() {
+        let plain = css(1.0, None, PLAIN);
+        for rule in [
+            ".gl-opacity-row { min-height: 50px; padding: 8px 16px; }",
+            ".gl-opacity-scale trough { min-height: 19px; background-color: shade(@window_bg_color, 0.8); border-radius: 999px; }",
+            ".gl-opacity-scale highlight { background-color: @accent_color; border-radius: 999px; }",
+            ".gl-opacity-scale slider { min-width: 19px; min-height: 19px; background-color: @accent_color; border-radius: 999px; }",
+            ".gl-opacity-scale value { color: @window_fg_color; font-size: 20px; }",
+        ] {
+            assert!(plain.contains(rule), "missing {rule:?}");
+        }
+        // The row and slider grow with the interface text like every M2t row.
+        let big = css_with_mono(1.0, None, None, PLAIN, 1.0, 2.0);
+        assert!(big.contains(".gl-opacity-row { min-height: 54px;"));
+        assert!(
+            big.contains(".gl-opacity-scale value { color: @window_fg_color; font-size: 40px; }")
+        );
     }
 
     #[test]

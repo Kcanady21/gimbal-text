@@ -69,9 +69,23 @@ pub const MENU_MAX_H: f64 = 320.0;
 
 // Icons.
 pub const ICON_TAB_CLOSE: f64 = 28.0;
+/// The pane title bar's own smaller ✕. A 20 px box keeps the bar slim while
+/// staying comfortably clickable; the header pills keep `ICON_TAB_CLOSE`.
+pub const ICON_PANE_CLOSE: f64 = 20.0;
 pub const ICON_NAV: f64 = 32.0;
 pub const ICON_HEADER_SMALL: f64 = 24.0;
 pub const ICON_PIN: f64 = 24.0;
+
+// The reading colours' fixed base colours (M2u, Kyle's request). These are
+// the one deliberate exception to "colours come only from the theme": a
+// reading scheme must keep its contrast whatever the desktop theme does.
+// Both pairs give at least 12:1 text contrast:
+//   gray  #353535 / #ffffff  12.27:1
+//   paper #ffffff / #111111  18.88:1
+pub const READING_GRAY_BG: &str = "#353535";
+pub const READING_GRAY_FG: &str = "#ffffff";
+pub const READING_PAPER_BG: &str = "#ffffff";
+pub const READING_PAPER_FG: &str = "#111111";
 
 // Colour roles. Every colour is a theme colour or a GTK colour function of
 // one; no literal colour appears anywhere in the generated stylesheet.
@@ -115,14 +129,21 @@ pub fn pill_height(scale: f64, ui_text_size: f64) -> i32 {
     ) + border
 }
 
-/// A pane's title bar: one `TEXT_ROW` line with `GAP_S` above and below,
-/// grown with the interface text like [`row_height`]. It is never taller than
-/// the header pill it replaces.
+/// A pane's title bar: one `TEXT_ROW` line with `GAP_S / 2` above and below,
+/// grown with the interface text like [`row_height`]. The ✕ uses the smaller
+/// `ICON_PANE_CLOSE`, so at 100 % the bar is
+/// `max(text line, 20) + 2 × 4 = 36 px`, down from M2c3's 44 px.
 pub fn tile_bar_height(scale: f64, ui_text_size: f64) -> i32 {
-    let padding = 2 * scaled(GAP_S, scale);
-    let close = scaled(ICON_TAB_CLOSE, scale);
-    let line = text_line(ui_text_px(TEXT_ROW, scale, ui_text_size)).max(close);
-    (line + padding).min(pill_height(scale, ui_text_size))
+    let padding = 2 * (scaled(GAP_S, scale) / 2).max(1);
+    let close = scaled(ICON_PANE_CLOSE, scale);
+    let text = ui_text_px(TEXT_ROW, scale, ui_text_size);
+    // The bar's label is allocated by Pango at 1.40 em, one pixel more than
+    // `text_line`'s 1.35 em minimum; using the allocated line keeps the bar's
+    // logged height equal to the height GTK gives it.
+    let line = ((f64::from(text) * 1.40).ceil() as i32)
+        .max(text)
+        .max(close);
+    line + padding
 }
 
 /// The height a line of `text_px` needs, including ascenders and descenders.
@@ -166,14 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn the_tile_bar_is_a_text_row_plus_padding_and_never_a_tall_pill() {
-        // 20 px text needs 27 px; the 28 px close control sets the row, so
-        // the bar is 28 px plus 8 px above and below.
-        assert_eq!(tile_bar_height(1.0, 1.0), 44);
-        assert!(tile_bar_height(1.0, 2.0) <= pill_height(1.0, 2.0));
-        assert_eq!(tile_bar_height(1.0, 0.75), 44);
-        assert_eq!(tile_bar_height(2.0, 1.0), 88);
-        assert_eq!(tile_bar_height(0.5, 1.0), 22);
+    fn the_tile_bar_is_a_text_row_plus_half_a_gap_and_never_a_tall_pill() {
+        // 20 px text is allocated a 28 px line; the 20 px close control does
+        // not exceed it, so the bar is 28 px plus 4 px above and below.
+        // M2c3's 44 px bar is gone; the header pill is still much taller.
+        assert_eq!(tile_bar_height(1.0, 1.0), 36);
+        assert!(tile_bar_height(1.0, 1.0) < pill_height(1.0, 1.0));
+        assert_eq!(tile_bar_height(1.0, 2.0), 64);
+        assert_eq!(tile_bar_height(1.0, 0.75), 29);
+        assert_eq!(tile_bar_height(2.0, 1.0), 72);
+        assert_eq!(tile_bar_height(0.5, 1.0), 18);
     }
 
     #[test]
@@ -199,6 +222,7 @@ mod tests {
             (SIDEBAR_W, 348.0),
             (SIDEBAR_MIN, 300.0),
             (ICON_TAB_CLOSE, 28.0),
+            (ICON_PANE_CLOSE, 20.0),
             (ICON_PIN, 24.0),
             (PILL_W, 270.0),
             (ICON_NAV, 32.0),

@@ -48,6 +48,15 @@ pub const MAX_SIDEBAR_WIDTH: u32 = 1200;
 /// The `color_scheme` value that means "generate the scheme from the theme".
 pub const FOLLOW_DESKTOP: &str = "follow";
 
+/// The values `reading_colors` accepts. `theme` follows the theme and the
+/// `color_scheme` choice; `gray` and `paper` force a high-contrast editor
+/// scheme with a fixed, opaque background.
+pub const READING_THEME: &str = "theme";
+pub const READING_GRAY: &str = "gray";
+pub const READING_PAPER: &str = "paper";
+pub const READING_COLORS: &[&str] = &[READING_THEME, READING_GRAY, READING_PAPER];
+pub const DEFAULT_READING_COLORS: &str = READING_THEME;
+
 /// A `[spelling_files]` entry that turns spell check off for one file type.
 pub const SPELLING_OFF: &str = "off";
 
@@ -128,6 +137,10 @@ pub struct Config {
     pub insert_spaces: bool,
     /// `FOLLOW_DESKTOP`, or the id of an installed GtkSourceView scheme.
     pub color_scheme: String,
+    /// `theme`, `gray` or `paper`: the editor's reading colours. `gray` and
+    /// `paper` use an opaque, high-contrast editor scheme and ignore
+    /// `color_scheme` until this is back on `theme`.
+    pub reading_colors: String,
     pub vim_mode: bool,
     /// The master spell-check switch. Per-file-type entries below can still
     /// turn it off (or on) for one language.
@@ -170,6 +183,7 @@ impl Default for Config {
             tab_width: DEFAULT_TAB_WIDTH,
             insert_spaces: true,
             color_scheme: FOLLOW_DESKTOP.to_string(),
+            reading_colors: DEFAULT_READING_COLORS.to_string(),
             vim_mode: false,
             spelling: true,
             spelling_language: String::new(),
@@ -378,6 +392,15 @@ pub fn parse(text: &str) -> Loaded {
                 loaded.config.color_scheme =
                     choice(key, item, FOLLOW_DESKTOP, &mut loaded.warnings);
             }
+            "reading_colors" => {
+                loaded.config.reading_colors = one_of(
+                    key,
+                    item,
+                    READING_COLORS,
+                    DEFAULT_READING_COLORS,
+                    &mut loaded.warnings,
+                );
+            }
             "vim_mode" => {
                 loaded.config.vim_mode = boolean(key, item, false, &mut loaded.warnings);
             }
@@ -518,6 +541,35 @@ fn choice(key: &str, item: &Item, default: &str, warnings: &mut Vec<String>) -> 
             warnings.push(format!("{key}: expected a string, using {default}"));
             default.to_string()
         }
+    }
+}
+
+/// A string key restricted to a fixed list of values.
+fn one_of(
+    key: &str,
+    item: &Item,
+    allowed: &[&str],
+    default: &str,
+    warnings: &mut Vec<String>,
+) -> String {
+    let value = match item.as_str() {
+        Some(text) => text.trim(),
+        None => {
+            warnings.push(format!(
+                "{key}: expected one of {}, using {default}",
+                allowed.join(", ")
+            ));
+            return default.to_string();
+        }
+    };
+    if allowed.contains(&value) {
+        value.to_string()
+    } else {
+        warnings.push(format!(
+            "{key}: {value:?} is not one of {}, using {default}",
+            allowed.join(", ")
+        ));
+        default.to_string()
     }
 }
 
@@ -711,6 +763,13 @@ pub fn write_editor_zoom(path: &Path, zoom: f64) -> std::io::Result<()> {
     write_key(path, "editor_zoom", toml_edit::value(zoom))
 }
 
+/// Save the window opacity. The look rounds it to its 0.05 step before this
+/// is called; the clamp here is the same one the parser applies.
+pub fn write_opacity(path: &Path, opacity: f64) -> std::io::Result<()> {
+    let opacity = opacity.clamp(MIN_OPACITY, MAX_OPACITY);
+    write_key(path, "opacity", toml_edit::value(opacity))
+}
+
 pub fn write_split_gap(path: &Path, gap: u32) -> std::io::Result<()> {
     let gap = gap.clamp(MIN_SPLIT_GAP, MAX_SPLIT_GAP);
     write_key(path, "split_gap", toml_edit::value(i64::from(gap)))
@@ -763,6 +822,7 @@ mod tests {
         assert_eq!(config.tab_width, 4);
         assert!(config.insert_spaces);
         assert_eq!(config.color_scheme, FOLLOW_DESKTOP);
+        assert_eq!(config.reading_colors, READING_THEME);
         assert!(!config.vim_mode);
         assert!(config.spelling);
         assert!(config.spelling_language.is_empty());
@@ -889,6 +949,7 @@ mod tests {
             tab_width = 8
             insert_spaces = false
             color_scheme = "Adwaita-dark"
+            reading_colors = "paper"
             vim_mode = true
             spelling = true
             spelling_language = "en_GB"
@@ -920,6 +981,7 @@ mod tests {
         assert_eq!(loaded.config.tab_width, 8);
         assert!(!loaded.config.insert_spaces);
         assert_eq!(loaded.config.color_scheme, "Adwaita-dark");
+        assert_eq!(loaded.config.reading_colors, READING_PAPER);
         assert!(loaded.config.vim_mode);
         assert!(loaded.config.spelling);
         assert_eq!(loaded.config.spelling_language, "en_GB");
@@ -967,6 +1029,29 @@ mod tests {
         assert_eq!(loaded.config.scale, 2.0);
         assert_eq!(loaded.config.ui_text_size, 2.0);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn reading_colors_accepts_the_three_values_and_refuses_others() {
+        for value in READING_COLORS {
+            let loaded = parse(&format!("reading_colors = \"{value}\""));
+            assert!(loaded.warnings.is_empty(), "{value}: {:?}", loaded.warnings);
+            assert_eq!(loaded.config.reading_colors, *value);
+        }
+        let loaded = parse("reading_colors = \"sepia\"");
+        assert_eq!(loaded.config.reading_colors, READING_THEME);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("reading_colors")),
+            "{:?}",
+            loaded.warnings
+        );
+        let loaded = parse("reading_colors = 1");
+        assert_eq!(loaded.config.reading_colors, READING_THEME);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("reading_colors")),
+            "{:?}",
+            loaded.warnings
+        );
     }
 
     #[test]
@@ -1110,12 +1195,14 @@ mod tests {
         write_editor_zoom(&path, 1.2).unwrap();
         write_bool(&path, "vim_mode", true).unwrap();
         write_string(&path, "color_scheme", "Adwaita").unwrap();
+        write_string(&path, "reading_colors", READING_GRAY).unwrap();
+        write_opacity(&path, 0.65).unwrap();
         write_word_wrap(&path, Some(false)).unwrap();
         write_sidebar_width(&path, 420).unwrap();
         write_split_gap(&path, 48).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Kyle's notes"), "{text}");
-        assert!(text.contains("opacity = 0.7"), "{text}");
+        assert!(text.contains("opacity = 0.65"), "{text}");
         assert!(
             text.contains("[shortcuts]") && text.contains("app.quit"),
             "{text}"
@@ -1126,10 +1213,11 @@ mod tests {
         assert_eq!(loaded.config.editor_zoom, 1.2);
         assert!(loaded.config.vim_mode);
         assert_eq!(loaded.config.color_scheme, "Adwaita");
+        assert_eq!(loaded.config.reading_colors, READING_GRAY);
         assert_eq!(loaded.config.word_wrap, Some(false));
         assert_eq!(loaded.config.sidebar_width, 420);
         assert_eq!(loaded.config.split_gap, 48);
-        assert_eq!(loaded.config.opacity, 0.7);
+        assert_eq!(loaded.config.opacity, 0.65);
         assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

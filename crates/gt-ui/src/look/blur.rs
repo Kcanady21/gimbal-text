@@ -239,6 +239,13 @@ impl Blur {
         self.inner.update();
     }
 
+    /// The window opacity changed. At 100 % `update` removes the region, so
+    /// the effect stays attached but invisible.
+    pub fn set_opacity(&self, opacity: f64) {
+        self.inner.opacity.set(opacity);
+        self.inner.update();
+    }
+
     fn bind(&self) -> Result<Protocol, String> {
         let display = gdk::Display::default().ok_or("no GDK display")?;
         let wayland = display
