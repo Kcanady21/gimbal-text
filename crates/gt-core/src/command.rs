@@ -415,6 +415,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "markdown.preview",
+        summary: "Show or hide a live Markdown preview beside the focused document.",
+        args: &[],
+    },
+    CommandSpec {
         name: "tab.open-in-own-tab",
         summary: "Show the focused tile's file as a single pill after the split.",
         args: &[],

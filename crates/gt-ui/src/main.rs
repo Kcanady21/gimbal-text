@@ -7,6 +7,7 @@ mod header;
 mod log;
 mod look;
 mod platform;
+mod preview;
 mod quick_open;
 mod root;
 mod session_picker;

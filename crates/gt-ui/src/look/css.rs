@@ -187,6 +187,7 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-settings-dialog .gl-segments {{ margin-left: {gs}px; }}
 .gl-shortcut-name {{ color: {FG}; font-size: {trow}px; }}
 .gl-shortcut-chip {{ padding: 0 {gs}px; border-radius: {rp}px; background-color: {RECESSED}; }}
+.gl-shortcut-chip .gl-shortcut-key {{ padding: {hair}px {gs2}px; border: {thin}px solid {OUTLINE}; border-radius: {r}px; }}
 /* A compact −/value/+ row in the ☰ menu's View section. It borrows the menu
    row's start padding and vertical padding so its label lines up with every
    other row; the −/value/+ group sits at the right like a shortcut hint. */
@@ -602,6 +603,7 @@ mod tests {
             ".gl-segments.gl-settings-switcher { margin-left: 0; }",
             ".gl-settings-switcher-scroll { background-color: transparent; }",
             ".gl-shortcut-chip { padding: 0 8px; border-radius: 999px; background-color: shade(@window_bg_color, 0.8); }",
+            ".gl-shortcut-chip .gl-shortcut-key { padding: 1px 4px; border: 2px solid @accent_color; border-radius: 12px; }",
         ] {
             assert!(plain.contains(rule), "missing {rule:?}");
         }

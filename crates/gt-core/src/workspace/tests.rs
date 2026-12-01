@@ -261,6 +261,29 @@ fn focus_moves_between_tiles() {
 }
 
 #[test]
+fn a_tile_added_beside_a_document_makes_a_new_column_to_its_right() {
+    let mut window = Window::new(tab(0));
+    let group = window.focused_group().unwrap().id;
+    assert_eq!(window.add_tile_beside(group, tab(1), tab(0)), Ok(1));
+    assert_eq!(columns(&window), vec![vec![tab(0)], vec![tab(1)]]);
+    assert_eq!(window.focused_tab, tab(0));
+    assert!(window.focused_group().unwrap().is_split());
+
+    let mut window = Window::new(tab(0));
+    window.add_standalone(tab(1), None);
+    select(&mut window, &[0, 1]);
+    window.group_split().unwrap();
+    let first = window.focused_group().unwrap().id;
+    window.add_tile_beside(first, tab(2), tab(0)).unwrap();
+    assert_eq!(
+        columns(&window),
+        vec![vec![tab(0)], vec![tab(2)], vec![tab(1)]]
+    );
+    assert_eq!(window.focused_tab, tab(0));
+    assert!(window.check_invariants().is_ok());
+}
+
+#[test]
 fn show_in_new_tile_adds_the_same_tab_id_to_the_shortest_column() {
     let mut window = window(4);
     select(&mut window, &[0, 1, 2, 3]);

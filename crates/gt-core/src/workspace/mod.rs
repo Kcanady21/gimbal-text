@@ -706,6 +706,31 @@ impl Window {
         column
     }
 
+    /// Put `tab` in a new column immediately right of the column holding
+    /// `anchor`. A single-tab group becomes its two-column split. The focused
+    /// tab is left alone: a preview opens beside the document without taking
+    /// the editor's focus.
+    pub fn add_tile_beside(
+        &mut self,
+        group: GroupId,
+        tab: TabId,
+        anchor: TabId,
+    ) -> Result<usize, WorkspaceError> {
+        let group = self
+            .groups
+            .get_mut(&group)
+            .ok_or(WorkspaceError::NoSuchGroup(group))?;
+        let old = group.layout.columns.clone();
+        let (column, _) = locate(&old, anchor).ok_or(WorkspaceError::NoSuchTab(anchor))?;
+        let at = column + 1;
+        group.layout.columns.insert(at, vec![tab]);
+        group.layout.heights.insert(at, Heights::Default);
+        group.layout.widths.insert(at, Width::Default);
+        group.tabs.push(tab);
+        reorder_tabs(group);
+        Ok(at)
+    }
+
     /// A second view of the focused tab's document, as a new tile in the
     /// shortest column.
     pub fn show_in_new_tile(&mut self, tab: TabId) -> Result<(), WorkspaceError> {

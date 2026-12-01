@@ -18,6 +18,8 @@ nucleo-matcher.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
 grep-matcher.workspace = true
+pulldown-cmark.workspace = true
+ammonia.workspace = true
 
 [lints]
 workspace = true

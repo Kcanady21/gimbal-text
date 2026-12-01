@@ -178,6 +178,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("file.dismiss-notice", "Dismiss the file notice"),
     ("tab.new", "New tab"),
     ("tab.close", "Close tab"),
+    ("markdown.preview", "Show or hide the Markdown preview"),
     ("tab.close-discard", "Close tab and discard"),
     ("tab.save-and-close", "Save and close tab"),
     ("tab.next", "Next tab"),
@@ -954,10 +955,14 @@ impl Editor {
                 chip.add_css_class("gl-shortcut-chip");
                 let caps = gtk::Box::new(
                     gtk::Orientation::Horizontal,
-                    scaled(GAP_S / 4.0, self.scale),
+                    scaled(GAP_S / 2.0, self.scale),
                 );
                 for part in chip_parts(accelerator) {
-                    caps.append(&gtk::Label::new(Some(&part)));
+                    let key = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    key.add_css_class("gl-shortcut-key");
+                    key.set_valign(gtk::Align::Center);
+                    key.append(&gtk::Label::new(Some(&part)));
+                    caps.append(&key);
                 }
                 chip.append(&caps);
                 let remove = gtk::Button::from_icon_name("window-close-symbolic");

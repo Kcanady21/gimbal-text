@@ -18,6 +18,7 @@ use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
 use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
+use crate::preview::PreviewTile;
 use crate::quick_open::QuickOpen;
 use crate::root;
 use crate::sidebar::Sidebar;
@@ -97,7 +98,7 @@ struct Vim {
 /// One file: the buffer and everything that belongs to the file rather than
 /// to a view of it. Two [`Tab`]s may share one document, so an edit in one
 /// shows in the other and only the last view's close asks to save.
-struct Document {
+pub(crate) struct Document {
     name: RefCell<String>,
     buffer: sourceview5::Buffer,
     language: RefCell<Option<sourceview5::Language>>,
@@ -126,7 +127,7 @@ struct Document {
     view_ids: RefCell<Vec<u64>>,
 }
 
-struct Tab {
+pub(crate) struct Tab {
     /// Stable for this tab's lifetime; `--wait` follows it until the tab
     /// closes.
     id: u64,
@@ -159,6 +160,18 @@ struct RestoreView {
 }
 
 impl Document {
+    pub(crate) fn buffer(&self) -> sourceview5::Buffer {
+        self.buffer.clone()
+    }
+
+    pub(crate) fn path(&self) -> Option<PathBuf> {
+        self.path.borrow().clone()
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.name.borrow().clone()
+    }
+
     fn new(name: &str, recovery_id: String) -> Rc<Self> {
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_syntax(true);
@@ -218,6 +231,26 @@ impl std::ops::Deref for Tab {
 type SaveDone = Box<dyn FnOnce(&Rc<EditorWindow>, &Rc<Tab>)>;
 
 impl Tab {
+    /// The shared file this view shows.
+    pub(crate) fn document(&self) -> Rc<Document> {
+        self.doc.clone()
+    }
+
+    /// This view's own scroller, for the preview's scroll sync.
+    pub(crate) fn scroller(&self) -> gtk::ScrolledWindow {
+        self.scroller.clone()
+    }
+
+    /// The editor view, for the preview's top-visible-line query.
+    pub(crate) fn view(&self) -> sourceview5::View {
+        self.view.clone()
+    }
+
+    /// The language GtkSourceView guessed, for the preview command.
+    pub(crate) fn is_markdown(&self) -> bool {
+        self.language_id().as_deref() == Some("markdown")
+    }
+
     fn apply_options(&self, config: &Config) {
         let editorconfig = self.editorconfig.borrow().clone();
         let width = editorconfig
@@ -508,6 +541,7 @@ pub struct EditorWindow {
     shown_group: Cell<Option<gt_core::workspace::GroupId>>,
     workspace: RefCell<Option<gt_core::workspace::Window>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    previews: RefCell<Vec<Rc<PreviewTile>>>,
     active: Cell<usize>,
     next_untitled: Cell<u32>,
     status_language: gtk::Label,
@@ -678,6 +712,7 @@ impl EditorWindow {
             shown_group: Cell::new(None),
             workspace: RefCell::new(None),
             tabs: RefCell::new(Vec::new()),
+            previews: RefCell::new(Vec::new()),
             active: Cell::new(0),
             next_untitled: Cell::new(0),
             status_language,
@@ -1094,6 +1129,7 @@ impl EditorWindow {
     /// The scale changed: the stylesheet is regenerated once by `Look`; the
     /// blur's corner radius and the sidebar's widths are the per-window part.
     pub fn set_scale(self: &Rc<Self>, scale: f64) {
+        self.preview_style_changed();
         if let Some(view) = self.split_view.borrow().as_ref() {
             view.update_metrics();
         }
@@ -1123,6 +1159,7 @@ impl EditorWindow {
     /// reloaded by `Look`; the tab labels need their character budget again,
     /// and the sidebar must measure its pages and title at the new text size.
     pub fn ui_text_changed(self: &Rc<Self>) {
+        self.preview_style_changed();
         if let Some(view) = self.split_view.borrow().as_ref() {
             view.update_metrics();
         }
@@ -2039,10 +2076,6 @@ impl EditorWindow {
         self.tabs.borrow().len()
     }
 
-    pub fn active_index(&self) -> usize {
-        self.active.get()
-    }
-
     pub fn recent_files(&self) -> Vec<(String, PathBuf)> {
         let mut files: Vec<(glib::DateTime, String, PathBuf)> = gtk::RecentManager::default()
             .items()
@@ -2107,6 +2140,66 @@ impl EditorWindow {
             .cloned()
     }
 
+    fn preview_by_id(&self, id: TabId) -> Option<Rc<PreviewTile>> {
+        self.previews
+            .borrow()
+            .iter()
+            .find(|preview| preview.id() == id.raw())
+            .cloned()
+    }
+
+    fn preview_for_path(&self, path: &Path) -> Option<Rc<PreviewTile>> {
+        self.previews
+            .borrow()
+            .iter()
+            .find(|preview| preview.source_path() == path)
+            .cloned()
+    }
+
+    /// One tile's header state, whether it is an editor or a preview.
+    fn tab_view_for(&self, id: TabId) -> Option<TabView> {
+        if let Some(tab) = self.tab_by_id(id) {
+            return Some(TabView {
+                title: tab.name.borrow().clone(),
+                active: self
+                    .model(|window| window.focused_tab == id)
+                    .unwrap_or(false),
+                modified: tab.is_modified(),
+                admin: tab.admin.get(),
+            });
+        }
+        self.preview_by_id(id).map(|preview| TabView {
+            title: preview.title().to_string(),
+            active: self
+                .model(|window| window.focused_tab == id)
+                .unwrap_or(false),
+            modified: false,
+            admin: false,
+        })
+    }
+
+    /// One split tile's widgets and title.
+    fn tile_info_for(&self, id: TabId) -> Option<split::TileInfo> {
+        if let Some(tab) = self.tab_by_id(id) {
+            return Some(split::TileInfo {
+                id,
+                title: tab.name.borrow().clone(),
+                tooltip: tile_tooltip(&tab),
+                modified: tab.is_modified(),
+                admin: tab.admin.get(),
+                scroller: tab.scroller.clone(),
+            });
+        }
+        self.preview_by_id(id).map(|preview| split::TileInfo {
+            id,
+            title: preview.title().to_string(),
+            tooltip: preview.tooltip().to_string(),
+            modified: false,
+            admin: false,
+            scroller: preview.scroller(),
+        })
+    }
+
     /// Put the view registry in the model's display order and make the
     /// model's focused tab the active index. Every command calls this after
     /// changing the model.
@@ -2148,12 +2241,10 @@ impl EditorWindow {
                 let tabs: Vec<TabView> = group
                     .tabs
                     .iter()
-                    .filter_map(|id| self.tab_by_id(*id))
-                    .map(|tab| TabView {
-                        title: tab.name.borrow().clone(),
-                        active: tab.id == window.focused_tab.raw(),
-                        modified: tab.is_modified(),
-                        admin: tab.admin.get(),
+                    .filter_map(|id| {
+                        let mut view = self.tab_view_for(*id)?;
+                        view.active = *id == window.focused_tab;
+                        Some(view)
                     })
                     .collect();
                 // A one-tab group is a normal pill and shows the tab's title;
@@ -2188,6 +2279,16 @@ impl EditorWindow {
     }
 
     fn current_tab(&self) -> Option<Rc<Tab>> {
+        if let Some(id) = self.model(|window| window.focused_tab)
+            && let Some(preview) = self.preview_by_id(id)
+        {
+            return self
+                .tabs
+                .borrow()
+                .iter()
+                .find(|tab| tab.path.borrow().as_deref() == Some(preview.source_path()))
+                .cloned();
+        }
         let active = self.active.get();
         self.tabs.borrow().get(active).cloned()
     }
@@ -2459,7 +2560,11 @@ impl EditorWindow {
                 self.sync_order();
                 self.set_active(self.active.get());
                 self.header.refresh(self);
-                if let Some(tab) = self.current_tab() {
+                if let Some(id) = self.model(|window| window.focused_tab)
+                    && let Some(preview) = self.preview_by_id(id)
+                {
+                    preview.grab_focus();
+                } else if let Some(tab) = self.current_tab() {
                     tab.view.grab_focus();
                 }
                 crate::log!("split", "focus moved {direction:?}");
@@ -2483,6 +2588,16 @@ impl EditorWindow {
             if let Some(tab) = self.current_tab() {
                 tab.view.grab_focus();
             }
+            return;
+        }
+        if let Some(preview) = self.preview_by_id(id) {
+            self.model_mut(|window| window.focus_tab(id));
+            if let Some(view) = self.split_view.borrow().as_ref() {
+                view.set_focused(id);
+            }
+            self.header.refresh(self);
+            self.update_status();
+            preview.grab_focus();
         }
     }
 
@@ -2502,11 +2617,161 @@ impl EditorWindow {
     }
 
     pub fn close_view(self: &Rc<Self>, id: TabId) {
+        if self.preview_by_id(id).is_some() {
+            self.close_preview(id);
+            return;
+        }
         if self.tabs.borrow().iter().any(|tab| tab.id == id.raw()) {
             self.focus_view(id);
             self.state
                 .dispatch(Caller::Ui, Invocation::new("tab.close"));
         }
+    }
+
+    /// Close the focused tile, preview or editor, the way `tab.close` means
+    /// on a pane.
+    pub fn close_focused_tile(self: &Rc<Self>) {
+        let Some(id) = self.model(|window| window.focused_tab) else {
+            return;
+        };
+        if self.preview_by_id(id).is_some() {
+            self.close_preview(id);
+        } else if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id.raw()) {
+            self.close_tab(index);
+        }
+    }
+
+    /// Remove one preview tile and its model position.
+    fn close_preview(self: &Rc<Self>, id: TabId) {
+        let Some(preview) = self.preview_by_id(id) else {
+            return;
+        };
+        match self.model_mut(|window| window.tab_close(id)) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                crate::log!("preview", "cannot close {}: {error}", preview.title());
+                return;
+            }
+            None => return,
+        }
+        self.previews
+            .borrow_mut()
+            .retain(|item| item.id() != id.raw());
+        self.sync_order();
+        self.refresh_body(true);
+        self.header.refresh(self);
+        self.update_status();
+        crate::log!("preview", "closed {}", preview.title());
+    }
+
+    /// Close previews of a document that is going away. Call while the
+    /// document still holds its group, so each preview can be removed with
+    /// the normal two-tile close.
+    fn close_previews_for_path(self: &Rc<Self>, path: &Path) {
+        let ids: Vec<TabId> = self
+            .previews
+            .borrow()
+            .iter()
+            .filter(|preview| preview.source_path() == path)
+            .map(|preview| TabId::from_raw(preview.id()))
+            .collect();
+        for id in ids {
+            self.close_preview(id);
+        }
+    }
+
+    /// Is the focused tile a Markdown document, or a preview of one?
+    pub fn markdown_preview_available(&self) -> bool {
+        let Some(id) = self.model(|window| window.focused_tab) else {
+            return false;
+        };
+        if self.preview_by_id(id).is_some() {
+            return true;
+        }
+        self.tab_by_id(id).is_some_and(|tab| tab.is_markdown())
+    }
+
+    /// The preview is showing for the focused document (or the focused tile is
+    /// the preview itself).
+    pub fn markdown_preview_open(&self) -> bool {
+        let Some(id) = self.model(|window| window.focused_tab) else {
+            return false;
+        };
+        if self.preview_by_id(id).is_some() {
+            return true;
+        }
+        let Some(tab) = self.tab_by_id(id) else {
+            return false;
+        };
+        tab.path
+            .borrow()
+            .as_deref()
+            .is_some_and(|path| self.preview_for_path(path).is_some())
+    }
+
+    /// `markdown.preview`: show or hide a live preview beside the focused
+    /// Markdown view. The document keeps the focus.
+    pub fn toggle_markdown_preview(self: &Rc<Self>) {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return;
+        };
+        let focused = window.focused_tab;
+        if let Some(preview) = self.preview_by_id(focused) {
+            let id = TabId::from_raw(preview.id());
+            self.close_preview(id);
+            return;
+        }
+        let Some(tab) = self.tab_by_id(focused) else {
+            return;
+        };
+        if !tab.is_markdown() {
+            self.toast("Markdown Preview is only for Markdown files.");
+            return;
+        }
+        let Some(path) = tab.path.borrow().clone() else {
+            self.toast("Save the document before previewing it.");
+            return;
+        };
+        if let Some(preview) = self.preview_for_path(&path) {
+            let id = TabId::from_raw(preview.id());
+            self.close_preview(id);
+            return;
+        }
+        let Some(group) = window.focused_group().map(|group| group.id) else {
+            return;
+        };
+        let id = self.state.next_tab_id();
+        let weak = Rc::downgrade(self);
+        let preview = PreviewTile::new(id, &tab, self.state.look.clone(), move |path| {
+            if let Some(ui) = weak.upgrade() {
+                ui.open_path(&path);
+            }
+        });
+        self.previews.borrow_mut().push(preview);
+        let added =
+            self.model_mut(|window| window.add_tile_beside(group, TabId::from_raw(id), focused));
+        match added {
+            Some(Ok(column)) => crate::log!(
+                "preview",
+                "opened {} in a new column after column {}",
+                tab.name.borrow(),
+                column
+            ),
+            Some(Err(error)) => {
+                self.previews.borrow_mut().retain(|item| item.id() != id);
+                crate::log!("preview", "cannot open a preview: {error}");
+                return;
+            }
+            None => {
+                self.previews.borrow_mut().retain(|item| item.id() != id);
+                return;
+            }
+        }
+        self.sync_order();
+        self.refresh_pill_titles();
+        self.refresh_body(true);
+        self.update_status();
+        self.state.schedule_session_save();
     }
 
     /// A tile bar's right-click menu. Every entry focuses that tile first,
@@ -2518,7 +2783,7 @@ impl EditorWindow {
         popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
-        let entries = [
+        let mut entries = vec![
             ("Close", "tab.close"),
             ("Show in New Tile", "split.show-in-new-tile"),
             ("Open in Own Tab", "tab.open-in-own-tab"),
@@ -2528,6 +2793,20 @@ impl EditorWindow {
             ("Move Down", "split.move-tile-down"),
             ("Add Column", "split.add-column"),
         ];
+        let preview_tile = self.preview_by_id(id).is_some();
+        if preview_tile || self.tab_by_id(id).is_some_and(|tab| tab.is_markdown()) {
+            entries.insert(
+                0,
+                (
+                    if preview_tile {
+                        "Hide Markdown Preview"
+                    } else {
+                        "Markdown Preview"
+                    },
+                    "markdown.preview",
+                ),
+            );
+        }
         for (label, command) in entries {
             let button = gtk::Button::new();
             button.add_css_class("gl-menu-item");
@@ -2985,6 +3264,9 @@ impl EditorWindow {
         };
         let ids: Vec<u64> = tabs.iter().map(|tab| tab.id).collect();
         self.tabs.borrow_mut().retain(|tab| !ids.contains(&tab.id));
+        self.previews
+            .borrow_mut()
+            .retain(|preview| !closed.tabs.iter().any(|id| id.raw() == preview.id()));
         let mut reported: Vec<*const Document> = Vec::new();
         for tab in tabs {
             let pointer = Rc::as_ptr(&tab.doc);
@@ -3420,6 +3702,14 @@ impl EditorWindow {
         for tab in self.tabs.borrow().iter() {
             self.style_tab(tab);
         }
+        self.preview_style_changed();
+    }
+
+    /// Re-render every preview with the current colours, fonts and sizes.
+    pub fn preview_style_changed(&self) {
+        for preview in self.previews.borrow().iter() {
+            preview.restyle();
+        }
     }
 
     fn style_tab(&self, tab: &Tab) {
@@ -3551,6 +3841,9 @@ impl EditorWindow {
         };
         let id = TabId::from_raw(tab.id);
         let last_view = self.document_view_count(&tab.doc) == 1;
+        if last_view && let Some(path) = tab.path.borrow().clone() {
+            self.close_previews_for_path(&path);
+        }
         let close_group = self
             .model(|window| {
                 window
@@ -5037,7 +5330,7 @@ impl EditorWindow {
         let Some(view) = self.split_view.borrow().clone() else {
             return;
         };
-        let titles: Vec<(TabId, String, bool, bool, String)> = self
+        let mut titles: Vec<(TabId, String, bool, bool, String)> = self
             .tabs
             .borrow()
             .iter()
@@ -5051,6 +5344,15 @@ impl EditorWindow {
                 )
             })
             .collect();
+        titles.extend(self.previews.borrow().iter().map(|preview| {
+            (
+                TabId::from_raw(preview.id()),
+                preview.title().to_string(),
+                false,
+                false,
+                preview.tooltip().to_string(),
+            )
+        }));
         view.refresh_titles(&titles);
     }
 
@@ -5103,17 +5405,7 @@ impl EditorWindow {
         let tiles: Vec<split::TileInfo> = group
             .tabs
             .iter()
-            .filter_map(|id| {
-                let tab = self.tab_by_id(*id)?;
-                Some(split::TileInfo {
-                    id: *id,
-                    title: tab.name.borrow().clone(),
-                    tooltip: tile_tooltip(&tab),
-                    modified: tab.is_modified(),
-                    admin: tab.admin.get(),
-                    scroller: tab.scroller.clone(),
-                })
-            })
+            .filter_map(|id| self.tile_info_for(*id))
             .collect();
         if let Some(view) = existing.as_ref().filter(|view| view.group() == group.id) {
             view.sync(tiles, &group.layout);
@@ -5208,8 +5500,26 @@ impl EditorWindow {
             let tabs: Vec<gt_core::session::TabState> = group
                 .tabs
                 .iter()
-                .filter_map(|id| self.tab_by_id(*id))
-                .map(|tab| {
+                .filter_map(|id| {
+                    if let Some(preview) = self.preview_by_id(*id) {
+                        let (line, column) = self
+                            .tabs
+                            .borrow()
+                            .iter()
+                            .find(|tab| tab.path.borrow().as_deref() == Some(preview.source_path()))
+                            .map(|tab| tab.cursor_place())
+                            .unwrap_or((0, 0));
+                        return Some(gt_core::session::TabState {
+                            kind: gt_core::session::TabKind::Preview,
+                            file: Some(preview.source_path().to_path_buf()),
+                            cursor_line: line.max(0),
+                            cursor_column: column.max(0),
+                            selection: None,
+                            scroll_x: 0.0,
+                            scroll_y: 0.0,
+                        });
+                    }
+                    let tab = self.tab_by_id(*id)?;
                     // A view with its own document keeps the buffer's cursor
                     // even while another tab has focus. Only a shared document
                     // needs the per-view saved place.
@@ -5235,7 +5545,8 @@ impl EditorWindow {
                             )
                         })
                     };
-                    gt_core::session::TabState {
+                    Some(gt_core::session::TabState {
+                        kind: gt_core::session::TabKind::Editor,
                         file: tab.path.borrow().clone(),
                         cursor_line: line.max(0),
                         cursor_column: column.max(0),
@@ -5260,7 +5571,7 @@ impl EditorWindow {
                             .pending_scroll
                             .get()
                             .map_or_else(|| tab.scroller.vadjustment().value(), |(_, y)| y),
-                    }
+                    })
                 })
                 .collect();
             groups.push(gt_core::session::GroupState {
@@ -5314,10 +5625,23 @@ impl EditorWindow {
         let mut docs: HashMap<PathBuf, Rc<Document>> = HashMap::new();
         let mut loads: Vec<(Rc<Tab>, PathBuf)> = Vec::new();
         let mut tabs: Vec<Rc<Tab>> = Vec::new();
-        let mut group_ids: Vec<Vec<TabId>> = Vec::new();
-        for group in &data.groups {
-            let mut ids = Vec::new();
-            for spec in &group.tabs {
+        let mut positions: Vec<Vec<Option<TabId>>> = Vec::new();
+        let mut preview_specs: Vec<(usize, usize, PathBuf, i32)> = Vec::new();
+        for (group_index, group) in data.groups.iter().enumerate() {
+            let mut slots = Vec::with_capacity(group.tabs.len());
+            for (tab_index, spec) in group.tabs.iter().enumerate() {
+                if spec.kind == gt_core::session::TabKind::Preview {
+                    if let Some(path) = &spec.file {
+                        preview_specs.push((
+                            group_index,
+                            tab_index,
+                            path.clone(),
+                            spec.cursor_line,
+                        ));
+                    }
+                    slots.push(None);
+                    continue;
+                }
                 let tab = match &spec.file {
                     Some(path) => {
                         if let Some(doc) = docs.get(path) {
@@ -5350,11 +5674,45 @@ impl EditorWindow {
                     scroll_x: spec.scroll_x,
                     scroll_y: spec.scroll_y,
                 });
-                ids.push(TabId::from_raw(tab.id));
+                slots.push(Some(TabId::from_raw(tab.id)));
                 tabs.push(tab);
             }
-            group_ids.push(ids);
+            positions.push(slots);
         }
+        // Previews come after their documents, so the source view exists.
+        for (group_index, tab_index, path, line) in preview_specs {
+            let source = docs
+                .get(&path)
+                .and_then(|doc| tabs.iter().find(|tab| Rc::ptr_eq(&tab.doc, doc)).cloned());
+            let Some(source) = source else {
+                crate::log!(
+                    "session",
+                    "window {index}: preview {} has no open document; restoring it as an editor",
+                    path.display()
+                );
+                let tab = self.make_tab(&document::title_for_path(&path), recovery::new_id());
+                docs.insert(path.clone(), tab.doc.clone());
+                loads.push((tab.clone(), path.clone()));
+                let id = TabId::from_raw(tab.id);
+                tabs.push(tab);
+                positions[group_index][tab_index] = Some(id);
+                continue;
+            };
+            let id = self.state.next_tab_id();
+            let weak = Rc::downgrade(self);
+            let preview = PreviewTile::new(id, &source, self.state.look.clone(), move |path| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.open_path(&path);
+                }
+            });
+            preview.restore_line(line.max(0) as u32 + 1);
+            positions[group_index][tab_index] = Some(TabId::from_raw(id));
+            self.previews.borrow_mut().push(preview);
+        }
+        let mut group_ids: Vec<Vec<TabId>> = positions
+            .into_iter()
+            .map(|slots| slots.into_iter().flatten().collect())
+            .collect();
         if tabs.is_empty() {
             let number = self.next_untitled.get() + 1;
             self.next_untitled.set(number);

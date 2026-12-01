@@ -681,6 +681,14 @@ impl Header {
             menu.append(&self.menu_item(&ui, "Reload from Disk", "file.reload", &popover));
         }
         menu.append(&self.menu_item(&ui, "Close Tab", "tab.close", &popover));
+        if ui.markdown_preview_available() {
+            let label = if ui.markdown_preview_open() {
+                "Hide Markdown Preview"
+            } else {
+                "Markdown Preview"
+            };
+            menu.append(&self.menu_item(&ui, label, "markdown.preview", &popover));
+        }
 
         menu.append(&rule());
         menu.append(&heading("Project"));

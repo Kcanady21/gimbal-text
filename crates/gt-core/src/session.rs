@@ -114,9 +114,36 @@ impl Default for GroupState {
     }
 }
 
+/// What a tile shows. Older session files have no `kind` and are editors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabKind {
+    #[default]
+    Editor,
+    /// A Markdown preview of the file in `file`.
+    Preview,
+}
+
+impl TabKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Editor => "editor",
+            Self::Preview => "preview",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "preview" => Self::Preview,
+            _ => Self::Editor,
+        }
+    }
+}
+
 /// One view: its file (or an empty Untitled tab), cursor, selection and scroll.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabState {
+    /// `Editor` for an ordinary view, `Preview` for the rendered tile.
+    pub kind: TabKind,
     /// `None` is an Untitled tab. Its text is left to recovery; the tab is
     /// restored empty so the layout stays the same.
     pub file: Option<PathBuf>,
@@ -507,6 +534,11 @@ fn read_group(table: &Table, home: &Path, index: usize) -> GroupState {
 
 fn read_tab(table: &Table, _home: &Path) -> TabState {
     TabState {
+        kind: table
+            .get("kind")
+            .and_then(Item::as_str)
+            .map(TabKind::from_str)
+            .unwrap_or_default(),
         file: table
             .get("file")
             .and_then(Item::as_value)
@@ -850,6 +882,9 @@ fn group_table(group: &GroupState) -> Table {
 
 fn tab_table(tab: &TabState) -> Table {
     let mut table = Table::new();
+    if tab.kind != TabKind::Editor {
+        table.insert("kind", Item::Value(Value::from(tab.kind.as_str())));
+    }
     if let Some(file) = &tab.file {
         table.insert("file", Item::Value(path_value(file)));
     }
@@ -974,6 +1009,7 @@ mod tests {
 
     fn tab(file: Option<&str>, line: i32) -> TabState {
         TabState {
+            kind: TabKind::Editor,
             file: file.map(PathBuf::from),
             cursor_line: line,
             cursor_column: 4,
@@ -1104,6 +1140,40 @@ mod tests {
             let total: usize = window.groups.iter().map(|group| group.tabs.len()).sum();
             assert!(window.focused_tab < total);
         });
+    }
+
+    #[test]
+    fn a_preview_tile_keeps_its_kind_and_document() {
+        let temp = TempDir::new("preview");
+        let home = temp.path();
+        let file = temp.write("notes.md", "# Notes\n");
+        let mut session = Session::fresh();
+        session.windows[0].groups[0].tabs = vec![
+            tab(Some(file.to_str().unwrap()), 2),
+            TabState {
+                kind: TabKind::Preview,
+                file: Some(file.clone()),
+                cursor_line: 7,
+                cursor_column: 0,
+                selection: None,
+                scroll_x: 0.0,
+                scroll_y: 120.0,
+            },
+        ];
+        session.windows[0].groups[0].columns = vec![vec![0], vec![1]];
+        let path = temp.path().join("Default.toml");
+        save(&path, &session).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("kind = \"preview\""), "{text}");
+
+        let loaded = load(&path, home, |_| true);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let tabs = &loaded.session.windows[0].groups[0].tabs;
+        assert_eq!(tabs[0].kind, TabKind::Editor);
+        assert_eq!(tabs[1].kind, TabKind::Preview);
+        assert_eq!(tabs[1].file.as_deref(), Some(file.as_path()));
+        assert_eq!(tabs[1].cursor_line, 7);
+        assert_eq!(tabs[1].scroll_y, 120.0);
     }
 
     #[test]

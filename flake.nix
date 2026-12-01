@@ -40,6 +40,7 @@
           pkgs.libadwaita
           pkgs.gtksourceview5
           pkgs.libspelling
+          pkgs.webkitgtk_6_0
           pkgs.wayland
         ];
 

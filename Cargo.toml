@@ -21,9 +21,22 @@ gio = { version = "=0.22.11", features = ["v2_80"] }
 # sourceview5 0.11.3 is the release that matches gtk4 0.11 (its gtk features
 # stop at gtk_v4_18, which is the floor; v5_18 selects the installed 5.18).
 sourceview5 = { version = "=0.11.3", features = ["v5_18"] }
+# webkit6 0.6.1 is the gtk-rs release built for gtk4 0.11 and glib/gio
+# 0.22, the same pair as the rest of the workspace. v2_52 matches the
+# installed WebKitGTK 2.52.6 (MIT).
+webkit6 = { version = "=0.6.1", features = ["v2_52"] }
 # libspelling 0.5 is the release that wraps gtk4 0.11 and sourceview5 0.11
 # (the same pair as the rest of the workspace).
 libspelling = "=0.5.0"
+# pulldown-cmark 0.13.6 (MIT) renders CommonMark plus GFM tables,
+# strikethrough, task lists and footnotes, and reports the source offsets of
+# every event for the preview's scroll sync. `html` is its writer; getopts is
+# only its example binary.
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
+# ammonia 4.2.5 (MIT OR Apache-2.0) is an allow-list HTML sanitiser built on
+# html5ever. It keeps the preview's generated markup and drops scripts,
+# frames, forms, event handlers and style attributes before WebKit sees them.
+ammonia = "=4.2.5"
 # ec4rs 1.2 is a pure-Rust EditorConfig core: no C, no unsafe, no
 # dependencies. 2.0 is still a release candidate, so 1.2 is pinned.
 ec4rs = "=1.2.0"

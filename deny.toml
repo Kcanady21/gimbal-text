@@ -36,12 +36,12 @@ highlight = "all"
 # checks wrappers against direct parents, so each toolkit crate lists the
 # crates that sit directly above it in the graph.
 deny = [
-    { crate = "gtk4", wrappers = ["gt-ui", "libadwaita", "sourceview5", "libspelling"], reason = "only gt-ui may use GTK" },
-    { crate = "gtk4-sys", wrappers = ["gtk4", "libadwaita-sys", "sourceview5-sys", "libspelling-sys"], reason = "only gt-ui may use GTK" },
+    { crate = "gtk4", wrappers = ["gt-ui", "libadwaita", "sourceview5", "libspelling", "webkit6"], reason = "only gt-ui may use GTK" },
+    { crate = "gtk4-sys", wrappers = ["gtk4", "libadwaita-sys", "sourceview5-sys", "libspelling-sys", "webkit6-sys"], reason = "only gt-ui may use GTK" },
     { crate = "gdk4-wayland", wrappers = ["gt-ui"], reason = "only gt-ui may use GDK" },
     { crate = "gdk4-wayland-sys", wrappers = ["gdk4-wayland"], reason = "only gt-ui may use GDK" },
-    { crate = "gdk4", wrappers = ["gsk4", "gtk4", "libadwaita", "sourceview5", "gdk4-wayland"], reason = "only gt-ui may use GDK" },
-    { crate = "gdk4-sys", wrappers = ["gdk4", "gsk4-sys", "gtk4-sys", "libadwaita-sys", "sourceview5-sys"], reason = "only gt-ui may use GDK" },
+    { crate = "gdk4", wrappers = ["gsk4", "gtk4", "libadwaita", "sourceview5", "gdk4-wayland", "webkit6"], reason = "only gt-ui may use GDK" },
+    { crate = "gdk4-sys", wrappers = ["gdk4", "gsk4-sys", "gtk4-sys", "libadwaita-sys", "sourceview5-sys", "webkit6-sys"], reason = "only gt-ui may use GDK" },
     { crate = "gsk4", wrappers = ["gtk4"], reason = "only gt-ui may use GSK" },
     { crate = "gsk4-sys", wrappers = ["gsk4", "gtk4-sys"], reason = "only gt-ui may use GSK" },
     { crate = "libadwaita", wrappers = ["gt-ui"], reason = "only gt-ui may use libadwaita" },
@@ -50,6 +50,8 @@ deny = [
     { crate = "sourceview5-sys", wrappers = ["sourceview5", "libspelling-sys"], reason = "only gt-ui may use GtkSourceView" },
     { crate = "libspelling", wrappers = ["gt-ui"], reason = "only gt-ui may use libspelling" },
     { crate = "libspelling-sys", wrappers = ["libspelling"], reason = "only gt-ui may use libspelling" },
+    { crate = "webkit6", wrappers = ["gt-ui"], reason = "only gt-ui may use WebKitGTK" },
+    { crate = "webkit6-sys", wrappers = ["webkit6"], reason = "only gt-ui may use WebKitGTK" },
 ]
 
 [sources]

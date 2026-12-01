@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The Markdown preview tile: a WebKit view beside its document.
+//!
+//! The page is rendered by `gt-core::markdown`, coloured here with
+//! GtkSourceView's own tags, and reloaded after a 200 ms debounce. The app
+//! drives scroll sync through WebKit's `evaluate_javascript`; page content
+//! itself has JavaScript disabled (`enable-javascript-markup` false), which is
+//! the split WebKit documents for exactly this case.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use gtk::prelude::*;
+use sourceview5::prelude::*;
+use webkit6::prelude::*;
+
+use crate::look::Look;
+use crate::window::Document;
+use gt_core::markdown;
+
+/// The live preview beside one Markdown document.
+pub struct PreviewTile {
+    id: u64,
+    source: Weak<Document>,
+    view: Weak<crate::window::Tab>,
+    source_path: PathBuf,
+    title: String,
+    tooltip: String,
+    scroller: gtk::ScrolledWindow,
+    web: webkit6::WebView,
+    base_uri: String,
+    look: Rc<Look>,
+    highlighter: Highlighter,
+    render_timer: RefCell<Option<gtk::glib::SourceId>>,
+    scroll_timer: RefCell<Option<gtk::glib::SourceId>>,
+    buffer_handler: RefCell<Option<gtk::glib::SignalHandlerId>>,
+    scroll_handler: RefCell<Option<gtk::glib::SignalHandlerId>>,
+    pending_scroll: Rc<Cell<Option<f64>>>,
+    pending_line: Cell<Option<u32>>,
+    last_line: Cell<Option<u32>>,
+    loading: Cell<bool>,
+}
+
+impl PreviewTile {
+    pub fn new(
+        id: u64,
+        source: &Rc<crate::window::Tab>,
+        look: Rc<Look>,
+        on_open_markdown: impl Fn(PathBuf) + 'static,
+    ) -> Rc<Self> {
+        let document = source.document();
+        let source_path = document
+            .path()
+            .unwrap_or_else(|| PathBuf::from("Untitled.md"));
+        let folder = source_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let base_uri = gio::File::for_path(&folder).uri().to_string();
+        let base_uri = format!("{}/", base_uri.trim_end_matches('/'));
+        let name = source_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| document.title());
+        let title = format!("Preview: {name}");
+        let tooltip = source_path.display().to_string();
+
+        let session = webkit6::NetworkSession::new_ephemeral();
+        let settings = webkit6::Settings::new();
+        settings.set_enable_javascript(true);
+        // The app's evaluation stays available; the page's own scripts do not.
+        settings.set_enable_javascript_markup(false);
+        settings.set_enable_webgl(false);
+        settings.set_enable_media(false);
+        settings.set_enable_media_stream(false);
+        settings.set_enable_webrtc(false);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_html5_database(false);
+        settings.set_enable_html5_local_storage(false);
+        settings.set_enable_developer_extras(cfg!(debug_assertions));
+        settings.set_media_playback_requires_user_gesture(true);
+        let web = webkit6::WebView::builder()
+            .settings(&settings)
+            .network_session(&session)
+            .build();
+        web.add_css_class("gl-preview-web");
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.add_css_class("gl-preview");
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        scroller.set_hexpand(true);
+        scroller.set_vexpand(true);
+        scroller.set_child(Some(&web));
+        scroller.set_tooltip_text(Some("Markdown preview"));
+
+        let pending_scroll = Rc::new(Cell::new(None));
+        let tile = Rc::new(Self {
+            id,
+            source: Rc::downgrade(&document),
+            view: Rc::downgrade(source),
+            source_path: source_path.clone(),
+            title,
+            tooltip,
+            scroller,
+            web: web.clone(),
+            base_uri,
+            look,
+            highlighter: Highlighter::default(),
+            render_timer: RefCell::new(None),
+            scroll_timer: RefCell::new(None),
+            buffer_handler: RefCell::new(None),
+            scroll_handler: RefCell::new(None),
+            pending_scroll: pending_scroll.clone(),
+            pending_line: Cell::new(None),
+            last_line: Cell::new(None),
+            loading: Cell::new(false),
+        });
+
+        let weak = Rc::downgrade(&tile);
+        let handler = document.buffer().connect_changed(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.schedule_render(200);
+            }
+        });
+        *tile.buffer_handler.borrow_mut() = Some(handler);
+
+        let weak = Rc::downgrade(&tile);
+        let adjustment = source.scroller().vadjustment();
+        let handler = adjustment.connect_value_changed(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.schedule_scroll_sync(40);
+            }
+        });
+        *tile.scroll_handler.borrow_mut() = Some(handler);
+
+        let weak = Rc::downgrade(&tile);
+        let source_path_for_policy = source_path.clone();
+        let web_for_policy = web.clone();
+        web.connect_decide_policy(move |_, decision, kind| {
+            let Some(tile) = weak.upgrade() else {
+                decision.ignore();
+                return true;
+            };
+            if kind != webkit6::PolicyDecisionType::NavigationAction {
+                decision.ignore();
+                return true;
+            }
+            let Some(navigation) = decision
+                .downcast_ref::<webkit6::NavigationPolicyDecision>()
+                .and_then(|navigation| navigation.navigation_action())
+            else {
+                decision.ignore();
+                return true;
+            };
+            let Some(request) = navigation.request() else {
+                decision.ignore();
+                return true;
+            };
+            let uri = request.uri().map(|uri| uri.to_string()).unwrap_or_default();
+            if uri.is_empty() {
+                decision.ignore();
+                return true;
+            }
+            if tile.loading.get()
+                && (uri == tile.base_uri
+                    || uri == tile.base_uri.trim_end_matches('/')
+                    || uri.starts_with("about:")
+                    || uri.starts_with("data:"))
+            {
+                decision.use_();
+                return true;
+            }
+            if tile.allow_in_page(&uri) {
+                decision.use_();
+                return true;
+            }
+            if let Some(path) = local_markdown(&uri)
+                && path != source_path_for_policy
+            {
+                decision.ignore();
+                on_open_markdown(path);
+                return true;
+            }
+            if uri.starts_with("http://")
+                || uri.starts_with("https://")
+                || uri.starts_with("mailto:")
+            {
+                decision.ignore();
+                let launcher = gtk::UriLauncher::new(&uri);
+                launcher.launch(
+                    web_for_policy
+                        .root()
+                        .and_then(|root| root.downcast::<gtk::Window>().ok())
+                        .as_ref(),
+                    None::<&gio::Cancellable>,
+                    move |result| {
+                        if let Err(error) = result {
+                            crate::log!("preview", "cannot open {uri}: {error}");
+                        }
+                    },
+                );
+                return true;
+            }
+            decision.ignore();
+            true
+        });
+
+        let pending = pending_scroll;
+        let weak = Rc::downgrade(&tile);
+        web.connect_load_changed(move |web, event| {
+            if event != webkit6::LoadEvent::Finished {
+                return;
+            }
+            if let Some(tile) = weak.upgrade() {
+                tile.loading.set(false);
+            }
+            web.evaluate_javascript(
+                "Array.from(document.images).map((image) => { \
+const src = image.getAttribute('src'); \
+return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-only'; \
+}).join(', ')",
+                None,
+                None,
+                None::<&gio::Cancellable>,
+                move |result| {
+                    if let Ok(value) = result {
+                        crate::log!("preview", "images: {}", value.to_string());
+                    }
+                },
+            );
+            if let Some(y) = pending.take() {
+                let script = format!("window.scrollTo(0, {y:.1});");
+                web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+            }
+            if let Some(tile) = weak.upgrade() {
+                tile.resync_scroll();
+            }
+        });
+
+        tile.render_now();
+        tile
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn tooltip(&self) -> &str {
+        &self.tooltip
+    }
+
+    pub fn scroller(&self) -> gtk::ScrolledWindow {
+        self.scroller.clone()
+    }
+
+    pub fn grab_focus(&self) {
+        self.web.grab_focus();
+    }
+
+    /// Restore the preview at its document's saved line. Applying waits for
+    /// the first page load.
+    pub fn restore_line(&self, line: u32) {
+        self.pending_line.set(Some(line.max(1)));
+    }
+
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    /// Re-render after a theme, font, scale or zoom change.
+    pub fn restyle(self: &Rc<Self>) {
+        self.schedule_render(0);
+    }
+
+    fn schedule_render(self: &Rc<Self>, delay_ms: u64) {
+        if let Some(source) = self.render_timer.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let source =
+            gtk::glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                if let Some(tile) = weak.upgrade() {
+                    *tile.render_timer.borrow_mut() = None;
+                    tile.render_now();
+                }
+            });
+        *self.render_timer.borrow_mut() = Some(source);
+    }
+
+    fn render_now(&self) {
+        let Some(document) = self.source.upgrade() else {
+            return;
+        };
+        let started = Instant::now();
+        let buffer = document.buffer();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        let theme = self.look.preview_theme();
+        let scheme = self.look.style_scheme();
+        let folder = self
+            .source_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let html = markdown::render_with(&text, &folder, &theme, &|code, language| {
+            self.highlighter
+                .highlight(&self.look, scheme.as_ref(), code, language)
+        });
+        for url in markdown::remote_images(&text) {
+            crate::log!("preview", "remote image blocked: {url}");
+        }
+        let elapsed = started.elapsed();
+        crate::log!(
+            "preview",
+            "rendered {} bytes in {:.1} ms ({} lines, {} code block(s), scheme {:?})",
+            html.len(),
+            elapsed.as_secs_f64() * 1000.0,
+            text.lines().count(),
+            count_code_blocks(&html),
+            scheme.as_ref().map(|scheme| scheme.id().to_string())
+        );
+        self.reload(html);
+    }
+
+    fn reload(&self, html: String) {
+        let web = self.web.clone();
+        let pending = self.pending_scroll.clone();
+        let base = self.base_uri.clone();
+        self.loading.set(true);
+        let web_for_load = web.clone();
+        web.evaluate_javascript(
+            "window.scrollY || 0;",
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let y = result
+                    .ok()
+                    .filter(|value| value.is_number())
+                    .map(|value| value.to_double())
+                    .unwrap_or(0.0);
+                pending.set(Some(y));
+                web_for_load.load_html(&html, Some(&base));
+            },
+        );
+    }
+
+    fn schedule_scroll_sync(self: &Rc<Self>, delay_ms: u64) {
+        if let Some(source) = self.scroll_timer.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let source =
+            gtk::glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                if let Some(tile) = weak.upgrade() {
+                    *tile.scroll_timer.borrow_mut() = None;
+                    tile.sync_scroll();
+                }
+            });
+        *self.scroll_timer.borrow_mut() = Some(source);
+    }
+
+    fn sync_scroll(&self) {
+        let Some(tab) = self.view.upgrade() else {
+            return;
+        };
+        let line = if let Some(line) = self.pending_line.take() {
+            line
+        } else {
+            let value = tab.scroller().vadjustment().value();
+            let (iter, _) = tab.view().line_at_y(value.max(0.0) as i32);
+            (iter.line() + 1).max(1) as u32
+        };
+        if self.last_line.get() == Some(line) {
+            return;
+        }
+        self.last_line.set(Some(line));
+        let script = format!(
+            "(() => {{ const line = {line}; let best = null, diff = 1e9; \
+for (const el of document.querySelectorAll('[data-line]')) {{ \
+const value = parseInt(el.getAttribute('data-line'), 10); \
+if (!Number.isFinite(value)) continue; \
+const d = Math.abs(value - line); \
+if (d < diff) {{ diff = d; best = el; }} }} \
+if (best) {{ best.scrollIntoView({{ block: 'start' }}); return best.getAttribute('data-line'); }} \
+return null; }})()"
+        );
+        let web = self.web.clone();
+        web.evaluate_javascript(
+            &script,
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let target = result
+                    .ok()
+                    .filter(|value| value.is_string())
+                    .map(|value| value.to_string());
+                crate::log!(
+                    "preview",
+                    "scroll sync: editor line {line}, preview target {}",
+                    target.as_deref().unwrap_or("none")
+                );
+            },
+        );
+    }
+
+    fn resync_scroll(&self) {
+        self.last_line.set(None);
+        self.sync_scroll();
+    }
+
+    fn allow_in_page(&self, uri: &str) -> bool {
+        let Some((target, fragment)) = uri.split_once('#') else {
+            return false;
+        };
+        if fragment.is_empty() {
+            return false;
+        }
+        if target.is_empty() {
+            return true;
+        }
+        let base = self.base_uri.trim_end_matches('/');
+        if target.trim_end_matches('/') == base {
+            return true;
+        }
+        local_file_path(target)
+            .map(|path| path == self.source_path)
+            .unwrap_or(false)
+    }
+}
+
+fn local_markdown(uri: &str) -> Option<PathBuf> {
+    let target = uri.split('#').next().unwrap_or(uri);
+    let path = local_file_path(target)?;
+    let markdown = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        });
+    markdown.then_some(path)
+}
+
+fn local_file_path(uri: &str) -> Option<PathBuf> {
+    if !uri.starts_with("file:") {
+        return None;
+    }
+    gio::File::for_uri(uri).path()
+}
+
+fn count_code_blocks(html: &str) -> usize {
+    html.matches("<pre data-line=").count()
+}
+
+impl Drop for PreviewTile {
+    fn drop(&mut self) {
+        if let Some(source) = self.render_timer.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.scroll_timer.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(handler) = self.buffer_handler.borrow_mut().take()
+            && let Some(document) = self.source.upgrade()
+        {
+            document.buffer().disconnect(handler);
+        }
+        if let Some(handler) = self.scroll_handler.borrow_mut().take()
+            && let Some(tab) = self.view.upgrade()
+        {
+            tab.scroller().vadjustment().disconnect(handler);
+        }
+    }
+}
+
+/// GtkSourceView's syntax colours for one code block, cached by text, language
+/// and scheme.
+#[derive(Default)]
+struct Highlighter {
+    cache: RefCell<HashMap<(String, String, String), String>>,
+}
+
+impl Highlighter {
+    fn highlight(
+        &self,
+        look: &Look,
+        scheme: Option<&sourceview5::StyleScheme>,
+        text: &str,
+        language: Option<&str>,
+    ) -> Option<String> {
+        let language = language?;
+        let language = sourceview5::LanguageManager::default().language(language)?;
+        let scheme_id = scheme
+            .map(|scheme| scheme.id().to_string())
+            .unwrap_or_default();
+        let key = (text.to_string(), language.id().to_string(), scheme_id);
+        if let Some(html) = self.cache.borrow().get(&key) {
+            return Some(html.clone());
+        }
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_highlight_syntax(true);
+        buffer.set_language(Some(&language));
+        buffer.set_style_scheme(scheme);
+        buffer.set_text(text);
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        buffer.ensure_highlight(&start, &end);
+        let html = walk_tags(&start, &end);
+        let _ = look;
+        self.cache.borrow_mut().insert(key, html.clone());
+        Some(html)
+    }
+}
+
+fn walk_tags(start: &gtk::TextIter, end: &gtk::TextIter) -> String {
+    let mut out = String::new();
+    let mut iter = *start;
+    let mut open = false;
+    let mut current = String::new();
+    while iter.offset() < end.offset() {
+        let style = style_at(&iter);
+        if style != current {
+            if open {
+                out.push_str("</span>");
+                open = false;
+            }
+            if !style.is_empty() {
+                out.push_str("<span style=\"");
+                out.push_str(&style);
+                out.push_str("\">");
+                open = true;
+            }
+            current = style;
+        }
+        let mut bytes = [0u8; 4];
+        out.push_str(&markdown::escape_text(iter.char().encode_utf8(&mut bytes)));
+        if !iter.forward_char() {
+            break;
+        }
+    }
+    if open {
+        out.push_str("</span>");
+    }
+    out
+}
+
+fn style_at(iter: &gtk::TextIter) -> String {
+    let mut color = None;
+    let mut weight = 0;
+    let mut italic = false;
+    let mut underline = false;
+    for tag in iter.tags() {
+        if color.is_none()
+            && let Some(rgba) = tag.foreground_rgba()
+        {
+            color = Some(format!(
+                "color:#{:02x}{:02x}{:02x};",
+                (rgba.red().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgba.green().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgba.blue().clamp(0.0, 1.0) * 255.0).round() as u8
+            ));
+        }
+        weight = weight.max(tag.weight());
+        if matches!(
+            tag.style(),
+            gtk::pango::Style::Italic | gtk::pango::Style::Oblique
+        ) {
+            italic = true;
+        }
+        if tag.underline() != gtk::pango::Underline::None {
+            underline = true;
+        }
+    }
+    let mut style = color.unwrap_or_default();
+    if weight >= 700 {
+        style.push_str("font-weight:700;");
+    } else if weight >= 600 {
+        style.push_str("font-weight:600;");
+    }
+    if italic {
+        style.push_str("font-style:italic;");
+    }
+    if underline {
+        style.push_str("text-decoration:underline;");
+    }
+    style
+}

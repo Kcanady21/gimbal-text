@@ -851,6 +851,9 @@ impl State {
         }
         self.config.borrow_mut().editor_zoom = zoom;
         self.look.set_editor_zoom(zoom);
+        for window in self.window_list() {
+            window.preview_style_changed();
+        }
         crate::log!("zoom", "editor text {zoom:.2}");
         self.with_path(|path| config::write_editor_zoom(path, zoom));
     }
@@ -1029,6 +1032,9 @@ impl State {
             self.look.set_editor_font(family);
         } else {
             self.look.set_font(family);
+        }
+        for window in self.window_list() {
+            window.preview_style_changed();
         }
         crate::log!(
             "look",
@@ -1959,6 +1965,13 @@ impl State {
                     _ => {}
                 }
             }
+            "markdown.preview" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                window.toggle_markdown_preview();
+            }
             "tab.new" | "tab.close" | "tab.next" | "tab.previous" | "tab.move"
             | "view.goto-line" => {
                 let Some(window) = self.active_window() else {
@@ -1967,7 +1980,7 @@ impl State {
                 };
                 match invocation.name() {
                     "tab.new" => window.new_tab(),
-                    "tab.close" => window.close_tab(window.active_index()),
+                    "tab.close" => window.close_focused_tile(),
                     "tab.next" => window.next_tab(true),
                     "tab.previous" => window.next_tab(false),
                     "tab.move" => {

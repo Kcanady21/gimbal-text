@@ -8,6 +8,7 @@ pub mod blur;
 pub mod css;
 pub mod icons;
 pub mod motion;
+pub mod preview;
 pub mod scheme;
 pub mod theme;
 pub mod tokens;
@@ -147,6 +148,10 @@ impl Look {
         self.reload();
     }
 
+    pub fn scale(&self) -> f64 {
+        self.scale.get()
+    }
+
     pub fn set_scale(&self, scale: f64) {
         self.scale.set(scale);
         self.reload();
@@ -201,6 +206,21 @@ impl Look {
 
     pub fn editor_zoom(&self) -> f64 {
         self.editor_zoom.get()
+    }
+
+    /// The preview page's stylesheet for the current colours, fonts and sizes.
+    pub fn preview_theme(&self) -> gt_core::markdown::PageTheme {
+        preview::page_theme(self)
+    }
+
+    /// The interface family, following the config override or the desktop.
+    pub(crate) fn interface_family(&self) -> Option<String> {
+        self.font.borrow().clone().or_else(desktop_ui_family)
+    }
+
+    /// The editor's monospace family, following the config and desktop.
+    pub(crate) fn mono_family(&self) -> Option<String> {
+        self.effective_mono()
     }
 
     pub fn set_editor_zoom(&self, zoom: f64) {
@@ -422,6 +442,13 @@ pub fn style_dir() -> Option<PathBuf> {
 
 fn monospace_family(settings: &gio::Settings) -> Option<String> {
     let name = settings.string("monospace-font-name");
+    let description = gtk::pango::FontDescription::from_string(name.as_str());
+    description.family().map(|family| family.to_string())
+}
+
+fn desktop_ui_family() -> Option<String> {
+    let settings = gtk::Settings::default()?;
+    let name = settings.gtk_font_name()?;
     let description = gtk::pango::FontDescription::from_string(name.as_str());
     description.family().map(|family| family.to_string())
 }
