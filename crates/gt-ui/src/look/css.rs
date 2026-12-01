@@ -18,7 +18,7 @@ use crate::look::tokens::*;
 
 /// One rule per line, so the stylesheet can be read and diffed live.
 pub fn css(scale: f64, font: Option<&str>, opacity: f64) -> String {
-    css_impl(scale, font, None, opacity, 1.0, false)
+    css_impl(scale, font, None, opacity, 1.0, 1.0, false)
 }
 
 /// The shared stylesheet with the desktop's monospace family. `None` falls
@@ -29,8 +29,9 @@ pub fn css_with_mono(
     mono: Option<&str>,
     opacity: f64,
     editor_zoom: f64,
+    ui_text_size: f64,
 ) -> String {
-    css_impl(scale, font, mono, opacity, editor_zoom, true)
+    css_impl(scale, font, mono, opacity, editor_zoom, ui_text_size, true)
 }
 
 fn css_impl(
@@ -39,9 +40,11 @@ fn css_impl(
     mono: Option<&str>,
     opacity: f64,
     editor_zoom: f64,
+    ui_text_size: f64,
     use_mono: bool,
 ) -> String {
     let p = |token: f64| scaled(token, scale);
+    let t = |token: f64| ui_text_px(token, scale, ui_text_size);
     let font = font
         .map(|family| format!("font-family: \"{}\";", family.replace(['"', '\\', ';'], "")))
         .unwrap_or_default();
@@ -60,20 +63,32 @@ fn css_impl(
     let (hair, thin, mid) = (p(LINE_HAIR), p(LINE_THIN), p(LINE_MID));
     let (r, rp, ri) = (p(RADIUS), p(RADIUS_PILL), p(RADIUS_ICON));
     let (tt, tc, trow, tmono, tsmall) = (
-        p(TEXT_TITLE),
-        p(TEXT_CONTROL),
-        p(TEXT_ROW),
-        p(TEXT_MONO_ISH),
-        p(TEXT_SMALL),
+        t(TEXT_TITLE),
+        t(TEXT_CONTROL),
+        t(TEXT_ROW),
+        t(TEXT_MONO_ISH),
+        t(TEXT_SMALL),
     );
     let (itc, inav, ismall) = (p(ICON_TAB_CLOSE), p(ICON_NAV), p(ICON_HEADER_SMALL));
-    let (dirrow, titem, ipin) = (p(DIR_ROW_H), p(TEXT_ITEM), p(ICON_PIN));
+    let (dirrow, titem, ipin) = (
+        row_height(p(DIR_ROW_H), t(TEXT_ITEM)),
+        t(TEXT_ITEM),
+        p(ICON_PIN),
+    );
     let irow = p(ICON_NAV);
+    let trow_icon = p(TEXT_ROW);
+    let small_icon = p(TEXT_SMALL);
     let editor_size = scaled(TEXT_EDITOR * editor_zoom, scale);
     let dot = p(GAP_S);
-    let status_h = p(STATUS_H);
-    let pill_h = (p(CONTROL_H) - 2 * mid).max(1);
-    let pill_w = (p(PILL_W) - 2 * gm - 2 * mid).max(1);
+    let status_h = row_height(p(STATUS_H), tsmall);
+    let pill_h = row_height((p(CONTROL_H) - 2 * mid).max(1), tc);
+    let field_h = row_height(pill_h, tc);
+    let menu_h = row_height(ch, trow);
+    let banner_h = row_height(pill_h, trow);
+    let small_h = row_height(p(TEXT_SMALL), tsmall);
+    let toggle_h = row_height(ismall, tsmall);
+    let pill_outer = tab_pill_width(scale, ui_text_size);
+    let pill_w = (pill_outer - 2 * gm - 2 * mid).max(1);
     let close_inner = (itc - 2 * thin).max(1);
     let pitch = p(PILL_W) + p(GAP_L);
     let hover_ms = motion::ms(120);
@@ -116,7 +131,7 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill-wrap.slide-left {{ transform: translateX(-{pitch}px); }}
 .gl-pill-wrap.slide-right {{ transform: translateX({pitch}px); }}
 .gl-menu {{ padding: {gs}px; }}
-.gl-menu-item {{ all: unset; min-height: {ch}px; padding: {gs}px {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-menu-item {{ all: unset; min-height: {menu_h}px; padding: {gs}px {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
 .gl-menu-item:hover {{ background-color: {HOVER}; }}
 /* A heading borrows the row's size and padding but isn't clickable, so it
    never lights up (Kyle, Nov 30). */
@@ -125,6 +140,19 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-menu-item:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-menu-accelerator {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gxl}px; }}
 .gl-menu-note {{ padding: {gs}px {gm}px; color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
+/* A compact −/value/+ row in the ☰ menu's View section. It borrows the menu
+   row's start padding and vertical padding so its label lines up with every
+   other row; the −/value/+ group sits at the right like a shortcut hint. */
+.gl-size-row {{ min-height: {menu_h}px; padding: {gs}px {gm}px; }}
+.gl-size-group {{ margin-left: {gxl}px; }}
+.gl-size-name {{ color: {FG}; font-size: {trow}px; }}
+.gl-size-button {{ all: unset; min-width: {menu_h}px; min-height: {menu_h}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-size-button:hover {{ background-color: {HOVER}; }}
+.gl-size-button:active {{ background-color: {ACTIVE}; }}
+.gl-size-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-size-value {{ all: unset; min-height: {menu_h}px; padding: 0 {gs}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-size-value:hover {{ background-color: {HOVER}; }}
+.gl-size-value:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-title {{ font-size: {tt}px; color: {FG}; }}
 .gl-rule {{ min-height: {hair}px; background-color: {RULE}; }}
 .gl-mono, .gl-text {{ {mono_family} }}
@@ -133,9 +161,9 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > border.left, window.gimbal-look .gl-editor > border.right, window.gimbal-look .gl-editor > border.left > gutter, window.gimbal-look .gl-editor > border.right > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
 .gl-newtab {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; margin-right: {gs}px; }}
 .gl-tab-dot {{ min-width: {dot}px; min-height: {dot}px; border-radius: {rp}px; background-color: {OUTLINE}; margin-right: {gs}px; }}
-.gl-tab-shield {{ -gtk-icon-size: {trow}px; color: {FG}; margin-right: {gs}px; }}
+.gl-tab-shield {{ -gtk-icon-size: {trow_icon}px; color: {FG}; margin-right: {gs}px; }}
 .gl-pill.accordion:hover {{ background-color: {pill_selected}; }}
-.gl-field {{ min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
+.gl-field {{ min-height: {field_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-field:focus-within {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-field .gl-icon-button {{ padding: 0; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; }}
 .gl-field label {{ font-size: {tc}px; }}
@@ -144,12 +172,15 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-field entry > text > placeholder {{ color: {PLACEHOLDER}; }}
 .gl-search {{ padding: {gs}px {gm}px; }}
 .gl-search-error {{ color: {ERROR}; }}
-.gl-field-toggle {{ all: unset; min-width: {pill_h}px; min-height: {pill_h}px; border-radius: {ri}px; color: {FG}; font-size: {tc}px; }}
+.gl-field-toggle {{ all: unset; min-width: {ismall}px; min-height: {toggle_h}px; padding: 0; margin-left: {gs}px; border-radius: {ri}px; color: {FG}; font-size: {tsmall}px; }}
 .gl-field-toggle:hover {{ background-color: {HOVER}; }}
 .gl-field-toggle:checked {{ background-color: {SELECTED}; }}
+.gl-search-again {{ all: unset; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; color: {FG}; -gtk-icon-size: {ismall}px; margin-left: {gs}px; }}
+.gl-search-again:hover {{ background-color: {HOVER}; }}
+.gl-search-again:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-banner {{ padding: {gs}px {gm}px; background-color: alpha(@accent_color, 0.18); border-bottom: {hair}px solid {RULE}; }}
 .gl-banner label {{ color: {FG}; font-size: {trow}px; }}
-.gl-banner-button {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-banner-button {{ all: unset; min-height: {banner_h}px; padding: 0 {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
 .gl-banner-button:hover {{ background-color: {HOVER}; }}
 .gl-banner-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-status {{ min-height: {status_h}px; padding: 0 {gm}px; }}
@@ -168,12 +199,34 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-tree-row label {{ font-size: {titem}px; color: {FG}; }}
 .gl-tree-row image {{ -gtk-icon-size: {ipin}px; color: {FG}; }}
 .gl-tree-row.dim label, .gl-tree-row.dim image {{ color: alpha({FG}, 0.55); }}
-.gl-tree-expander {{ all: unset; min-width: {tsmall}px; min-height: {tsmall}px; -gtk-icon-size: {tsmall}px; color: alpha({FG}, 0.75); border-radius: {ri}px; }}
+.gl-tree-expander {{ all: unset; min-width: {small_icon}px; min-height: {small_icon}px; -gtk-icon-size: {small_icon}px; color: alpha({FG}, 0.75); border-radius: {ri}px; }}
 .gl-tree-expander:hover {{ background-color: {HOVER}; }}
 .gl-tree-empty {{ padding: {gm}px; font-size: {trow}px; color: alpha({FG}, 0.75); }}
-.gl-sidebar-open {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border: {thin}px solid {OUTLINE}; border-radius: {rp}px; color: {FG}; font-size: {trow}px; }}
+.gl-sidebar-open {{ all: unset; min-height: {banner_h}px; padding: 0 {gm}px; border: {thin}px solid {OUTLINE}; border-radius: {rp}px; color: {FG}; font-size: {trow}px; }}
 .gl-sidebar-open:hover {{ background-color: {HOVER}; }}
-.gl-sidebar-open:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}",
+.gl-sidebar-open:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-segments {{ border: {hair}px solid {RULE}; border-radius: {rp}px; padding: {hair}px; margin-left: {gs}px; }}
+.gl-segment {{ all: unset; min-height: {small_h}px; padding: {hair}px {gs}px; border-radius: {rp}px; color: {FG}; font-size: {tsmall}px; }}
+.gl-segment:hover {{ background-color: {HOVER}; }}
+.gl-segment:checked {{ background-color: {SELECTED}; }}
+.gl-segment:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-search-summary-row {{ margin-top: {gs}px; }}
+.gl-search-summary {{ color: {FG}; font-size: {tsmall}px; }}
+.gl-search-error {{ color: {ERROR}; font-size: {tsmall}px; margin-top: {gs}px; }}
+.gl-search-count {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gm}px; }}
+.gl-search-line {{ font-size: {trow}px; }}
+.gl-search-hit-line {{ color: alpha({FG}, 0.85); }}
+.gl-quick-backdrop {{ background-color: alpha({BG}, 0.35); }}
+.gl-quick {{ background-color: {RAISED}; border: {mid}px solid {OUTLINE}; border-radius: {r}px; padding: {gm}px; }}
+.gl-quick .gl-field {{ margin-bottom: {gs}px; }}
+.gl-quick listview, .gl-quick listview > row, .gl-quick scrolledwindow, .gl-quick viewport {{ background-color: transparent; }}
+.gl-quick listview > row {{ min-height: {dirrow}px; border-radius: {ri}px; }}
+.gl-quick listview > row:selected {{ background-color: alpha(@accent_bg_color, 0.45); }}
+.gl-quick listview > row:hover {{ background-color: {HOVER}; }}
+.gl-quick-row {{ min-height: {dirrow}px; padding: 0 {gs}px; }}
+.gl-quick-name {{ color: {FG}; font-size: {trow}px; }}
+.gl-quick-folder {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gm}px; }}
+.gl-quick-hint {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; padding: 0 0 {gs}px 0; }}",
         float_palette = FLOAT_PALETTE,
         mono_family = if use_mono {
             format!("font-family: {mono};")
@@ -186,6 +239,74 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
             String::new()
         },
     )
+}
+
+/// One tab pill's outer width. The design width grows with the interface text
+/// so a doubled font is not squeezed into the design pill, but it stops at
+/// 1.5×: past that the title ellipsizes rather than taking the whole strip.
+/// It never shrinks below the design width, so small text keeps today's pill.
+/// The horizontal padding stays a design-token size.
+pub fn tab_pill_width(scale: f64, ui_text_size: f64) -> i32 {
+    let factor = ui_text_size.clamp(1.0, 1.5);
+    ((f64::from(scaled(PILL_W, scale)) * factor).round() as i32).max(1)
+}
+
+/// The pill's content box: the outer width less its design padding and border.
+pub fn tab_pill_content_width(scale: f64, ui_text_size: f64) -> i32 {
+    (tab_pill_width(scale, ui_text_size) - 2 * scaled(GAP_M, scale) - 2 * scaled(LINE_MID, scale))
+        .max(1)
+}
+
+/// How many characters a tab title can show in one pill: the content width
+/// after the ✕ and its margin, divided by an average character width. The
+/// label ellipsizes beyond this, so a grown font never makes a pill overlap
+/// its neighbour on the fixed strip.
+pub fn tab_title_chars(scale: f64, ui_text_size: f64) -> i32 {
+    let content = (tab_pill_content_width(scale, ui_text_size)
+        - scaled(ICON_TAB_CLOSE, scale)
+        - scaled(GAP_M, scale))
+    .max(1);
+    let text = ui_text_px(TEXT_CONTROL, scale, ui_text_size).max(1);
+    ((f64::from(content) / (f64::from(text) * 0.55)).floor() as i32).clamp(4, 48)
+}
+
+/// Shorten a title to `chars` display cells, ending in `…` when it had to be
+/// cut. A title that already fits is returned unchanged. This is the visible
+/// half of `tab_title_chars`: the label's Pango ellipsis is a second guard, but
+/// this makes an 8-character name in a 7-character budget read `wrap.t…`.
+pub fn tab_title(title: &str, chars: i32) -> String {
+    let limit = chars.max(1) as usize;
+    let count = title.chars().count();
+    if count <= limit {
+        return title.to_string();
+    }
+    if limit == 1 {
+        return "…".to_string();
+    }
+    let mut shown: String = title.chars().take(limit - 1).collect();
+    shown.push('…');
+    shown
+}
+
+/// The quick-open panel's width: `QUICK_W` at the scale, clamped to the
+/// window's width minus the same `gap-m` on each side that `QuickOpen` uses.
+/// A window narrower than the panel must show the whole panel, not clip it.
+pub fn quick_panel_width(window_width: i32, scale: f64) -> i32 {
+    let wanted = scaled(QUICK_W, scale);
+    if window_width <= 0 {
+        return wanted;
+    }
+    wanted.min((window_width - 2 * scaled(GAP_M, scale)).max(1))
+}
+
+/// The whole ☰ menu's greatest height: the window minus the usual `gap-m`
+/// margins, never below one of its own scroll lists. A short window scrolls
+/// the menu instead of clipping it.
+pub fn menu_panel_height(window_height: i32, scale: f64) -> i32 {
+    if window_height <= 0 {
+        return scaled(720.0, scale);
+    }
+    (window_height - 2 * scaled(GAP_M, scale)).max(1)
 }
 
 /// Where the tab strip stretches and when the pills must collapse.
@@ -215,13 +336,20 @@ pub fn new_tab_width(scale: f64) -> i32 {
 
 /// M1a's fit rule: the ☰ button, the strip and the window buttons against the
 /// header's width. The floating pill list when they don't fit is M1b's
-/// `overflow` behaviour.
-pub fn header_fits(available: i32, pills: usize, window_buttons: usize, scale: f64) -> Fit {
+/// `overflow` behaviour. The strip's pills grow with the interface text, so
+/// `ui_text_size` is part of the fit at every width.
+pub fn header_fits(
+    available: i32,
+    pills: usize,
+    window_buttons: usize,
+    scale: f64,
+    ui_text_size: f64,
+) -> Fit {
     let p = |token: f64| scaled(token, scale);
     let strip_width = if pills == 0 {
         0
     } else {
-        pills as i32 * p(PILL_W) + (pills as i32 - 1) * p(GAP_L)
+        pills as i32 * tab_pill_width(scale, ui_text_size) + (pills as i32 - 1) * p(GAP_L)
     };
     let fixed = 2 * p(HEADER_INSET)
         + nav_button_width(scale)
@@ -334,12 +462,14 @@ mod tests {
 
     #[test]
     fn the_monospace_family_comes_from_the_shared_look() {
-        let mono = css_with_mono(1.0, None, Some("Fira Code"), PLAIN, 1.0);
+        let mono = css_with_mono(1.0, None, Some("Fira Code"), PLAIN, 1.0, 1.0);
         assert!(mono.contains(".gl-mono, .gl-text { font-family: \"Fira Code\"; }"));
         assert!(mono.contains(".gl-editor { font-family: \"Fira Code\"; font-size: 16px; }"));
         assert!(mono.contains(".gl-text { font-size: 16px; }"));
         assert!(!css(1.0, None, PLAIN).contains("font-family"));
-        assert!(css_with_mono(1.0, None, None, PLAIN, 1.0).contains("font-family: monospace;"));
+        assert!(
+            css_with_mono(1.0, None, None, PLAIN, 1.0, 1.0).contains("font-family: monospace;")
+        );
     }
 
     #[test]
@@ -362,9 +492,9 @@ mod tests {
         assert!(half.contains(
             ".gl-field { min-height: 21px; padding: 0 8px; border: 2px solid @accent_color;"
         ));
-        let zoomed = css_with_mono(1.0, None, Some("Iosevka"), PLAIN, 1.5);
+        let zoomed = css_with_mono(1.0, None, Some("Iosevka"), PLAIN, 1.5, 1.0);
         assert!(zoomed.contains(".gl-editor { font-family: \"Iosevka\"; font-size: 24px; }"));
-        let half = css_with_mono(0.5, None, Some("Iosevka"), PLAIN, 1.0);
+        let half = css_with_mono(0.5, None, Some("Iosevka"), PLAIN, 1.0, 1.0);
         assert!(half.contains(".gl-editor { font-family: \"Iosevka\"; font-size: 8px; }"));
     }
 
@@ -373,6 +503,89 @@ mod tests {
         assert!(css(1.0, None, 0.5).contains("alpha(@window_bg_color, 0.50)"));
         assert!(css(1.0, None, 1.0).contains("alpha(@window_bg_color, 1.00)"));
         assert!(css(1.0, None, 1.5).contains("alpha(@window_bg_color, 1.00)"));
+    }
+
+    #[test]
+    fn interface_text_multiplies_text_but_not_controls() {
+        let big = css_with_mono(1.0, None, None, PLAIN, 1.0, 2.0);
+        // The window's base UI size and the pill's label both double.
+        assert!(big.contains("color: @window_fg_color; font-size: 48px;"));
+        assert!(big.contains(".gl-pill label { font-size: 48px; }"));
+        // The pill's height grows past its 44 px content box, and its width
+        // grows to 1.5× so the larger label has room, but icons and padding
+        // stay at their design sizes.
+        assert!(big.contains(".gl-pill { all: unset; min-height: 65px;"));
+        assert!(big.contains(".gl-pill.tab { min-width: 367px;"));
+        assert!(big.contains("-gtk-icon-size: 24px;"));
+        // The editor keeps its own zoom.
+        assert!(big.contains(".gl-editor { font-family: monospace; font-size: 16px; }"));
+        let small = css_with_mono(0.5, None, None, PLAIN, 1.0, 0.75);
+        assert!(small.contains("font-size: 9px;"));
+        assert!(small.contains(".gl-pill { all: unset; min-height: 21px;"));
+    }
+
+    #[test]
+    fn quick_open_narrows_to_the_window_before_it_clips() {
+        assert_eq!(quick_panel_width(2560, 1.0), 720);
+        assert_eq!(quick_panel_width(2560, 2.0), 1440);
+        // A 1200 px window at 2.00 leaves 32 px of gap-m on either side.
+        assert_eq!(quick_panel_width(1200, 2.0), 1136);
+        assert_eq!(quick_panel_width(700, 1.0), 668);
+        assert_eq!(quick_panel_width(0, 1.0), 720);
+        assert!(quick_panel_width(100, 1.0) >= 1);
+    }
+
+    #[test]
+    fn the_menu_never_grows_past_the_window() {
+        assert_eq!(menu_panel_height(0, 1.0), 720);
+        assert_eq!(menu_panel_height(900, 1.0), 868);
+        assert_eq!(menu_panel_height(900, 2.0), 836);
+        assert_eq!(menu_panel_height(40, 2.0), 1);
+    }
+
+    #[test]
+    fn a_tab_title_shrinks_as_its_text_grows() {
+        assert_eq!(tab_title_chars(1.0, 1.0), 14);
+        assert_eq!(tab_title_chars(2.0, 1.0), 14);
+        assert_eq!(tab_title_chars(2.0, 2.0), 12);
+        assert_eq!(tab_title_chars(0.5, 0.75), 18);
+        assert_eq!(tab_title_chars(2.0, 0.75), 18);
+        assert_eq!(tab_title_chars(0.5, 2.0), 12);
+    }
+
+    #[test]
+    fn the_title_budget_fits_the_real_pill_at_the_four_corners() {
+        for (scale, text) in [(0.5, 0.75), (0.5, 2.0), (2.0, 0.75), (2.0, 2.0)] {
+            let chars = tab_title_chars(scale, text);
+            let text_px = ui_text_px(TEXT_CONTROL, scale, text);
+            let after_close = tab_pill_content_width(scale, text)
+                - scaled(ICON_TAB_CLOSE, scale)
+                - scaled(GAP_M, scale);
+            assert!(
+                f64::from(chars) * f64::from(text_px) * 0.55 <= f64::from(after_close),
+                "budget {chars} at {scale}/{text} does not fit {after_close} px"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_over_its_budget_ends_in_an_ellipsis() {
+        assert_eq!(tab_title("wrap.txt", 7), "wrap.t…");
+        assert_eq!(tab_title("wrap.txt", 8), "wrap.txt");
+        assert_eq!(tab_title("main.rs", 14), "main.rs");
+        assert_eq!(tab_title("unwrap.txt", 7), "unwrap…");
+        assert_eq!(tab_title("abc", 1), "…");
+    }
+
+    #[test]
+    fn the_pill_grows_with_text_up_to_one_and_a_half_times() {
+        assert_eq!(tab_pill_width(1.0, 1.0), 270);
+        assert_eq!(tab_pill_width(1.0, 2.0), 405);
+        assert_eq!(tab_pill_width(1.0, 3.0), 405);
+        // Small text keeps today's design pill; it never shrinks.
+        assert_eq!(tab_pill_width(1.0, 0.75), 270);
+        assert_eq!(tab_pill_width(2.0, 1.0), 540);
+        assert_eq!(tab_pill_width(2.0, 0.75), 540);
     }
 
     #[test]
@@ -400,7 +613,7 @@ mod tests {
 
     #[test]
     fn header_fits_counts_both_the_menu_and_the_window_buttons() {
-        let one = header_fits(2560, 1, 3, 1.0);
+        let one = header_fits(2560, 1, 3, 1.0, 1.0);
         assert!(one.fits);
         assert_eq!(one.strip_width, 270);
         let fixed = 2 * scaled(HEADER_INSET, 1.0)
@@ -410,12 +623,17 @@ mod tests {
         assert_eq!(fixed, 48 + 72 + 192 + 32);
         // The last width that still fits one pill is exactly the fixed part
         // plus the pill.
-        assert!(header_fits(fixed + 270, 1, 3, 1.0).fits);
-        assert!(!header_fits(fixed + 269, 1, 3, 1.0).fits);
+        assert!(header_fits(fixed + 270, 1, 3, 1.0, 1.0).fits);
+        assert!(!header_fits(fixed + 269, 1, 3, 1.0, 1.0).fits);
         // Each extra pill costs its width and one gap.
-        assert_eq!(header_fits(2560, 3, 3, 1.0).strip_width, 3 * 270 + 2 * 24);
+        assert_eq!(
+            header_fits(2560, 3, 3, 1.0, 1.0).strip_width,
+            3 * 270 + 2 * 24
+        );
+        // Bigger interface text widens the pill it has to fit.
+        assert_eq!(header_fits(2560, 1, 3, 1.0, 2.0).strip_width, 405);
         // Half scale halves all of it.
-        let half = header_fits(800, 1, 3, 0.5);
+        let half = header_fits(800, 1, 3, 0.5, 1.0);
         assert!(half.fits, "{half:?}");
         assert_eq!(half.strip_width, 135);
     }

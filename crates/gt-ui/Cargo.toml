@@ -24,6 +24,9 @@ gdk4-wayland.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 gt-core.workspace = true
+# The quick-open ranking thread hands its one result back through a bounded
+# channel, the same crate the gt-core walker and search use.
+async-channel.workspace = true
 
 [lints]
 workspace = true

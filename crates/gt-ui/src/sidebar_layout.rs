@@ -4,7 +4,9 @@
 //! animation frames and the toggle button's inset. The window applies the
 //! results to the paned and the panel; nothing here touches a widget.
 
-use crate::look::tokens::{GAP_2XL, GAP_M, GAP_S, ICON_NAV, LINE_MID, SIDEBAR_MIN, scaled};
+use crate::look::tokens::{
+    EDITOR_MIN_W, GAP_2XL, GAP_M, GAP_S, ICON_NAV, LINE_MID, SIDEBAR_MIN, scaled,
+};
 
 /// The left panel's inset from the window's left and bottom edges.
 pub fn inset(scale: f64) -> i32 {
@@ -64,9 +66,46 @@ pub fn outline_opacity(progress: f64) -> f64 {
     ((1.0 - progress.clamp(0.0, 1.0)) / FADE).clamp(0.0, 1.0)
 }
 
-/// The saved design width as screen pixels, never below the panel minimum.
-pub fn expanded_width(saved: u32, scale: f64) -> i32 {
-    scaled(f64::from(saved), scale).max(scaled(SIDEBAR_MIN, scale))
+/// The panel's border and `gap-m` padding on both sides. The pages are
+/// measured in their own coordinates, so this is what turns a page minimum
+/// into the panel width it needs.
+pub fn panel_insets(scale: f64) -> i32 {
+    2 * (scaled(GAP_M, scale) + scaled(LINE_MID, scale))
+}
+
+/// The panel's minimum width: `SIDEBAR_MIN` at this scale, or the widest
+/// measured page plus the panel's insets, whichever is larger. The title row
+/// (and its switch row when stacked) is measured like a page.
+pub fn panel_minimum(scale: f64, files_min: i32, search_min: i32, title_min: i32) -> i32 {
+    let widest = files_min.max(search_min).max(title_min).max(0);
+    scaled(SIDEBAR_MIN, scale).max(widest + panel_insets(scale))
+}
+
+/// The saved design width as screen pixels, never below the measured panel
+/// minimum. A saved width below the minimum is shown at the minimum; it is
+/// never rewritten here. Only a drag writes `sidebar_width`.
+pub fn expanded_width(saved: u32, scale: f64, minimum: i32) -> i32 {
+    scaled(f64::from(saved), scale).max(minimum)
+}
+
+/// Whether the title row must put the Files | Search switch on its own row.
+/// Every width is a measured pixel width; `gap` is the switch's margin.
+pub fn title_stacks(
+    available: i32,
+    name_width: i32,
+    switch_width: i32,
+    slot_width: i32,
+    gap: i32,
+) -> bool {
+    available < name_width + switch_width + slot_width + gap
+}
+
+/// The window's minimum content width: the panel at its minimum, its left
+/// inset, the editor's minimum and the right inset. It grows with the scale
+/// and with the panel's measured minimum, so a 2.00 window with large text
+/// can still show both panes and the toolbar.
+pub fn minimum_window_width(scale: f64, sidebar_minimum: i32) -> i32 {
+    left_position(sidebar_minimum, scale) + scaled(EDITOR_MIN_W, scale) + inset(scale)
 }
 
 /// A dragged screen width as a design width, within the configured bounds.
@@ -118,9 +157,37 @@ mod tests {
 
     #[test]
     fn a_saved_width_never_falls_below_the_minimum() {
-        assert_eq!(expanded_width(348, 1.0), 348);
-        assert_eq!(expanded_width(10, 1.0), 300);
+        assert_eq!(expanded_width(348, 1.0, 300), 348);
+        assert_eq!(expanded_width(10, 1.0, 300), 300);
+        assert_eq!(expanded_width(10, 1.0, 340), 340);
         assert_eq!(design_width(348, 1.0), 348);
         assert_eq!(design_width(174, 0.5), 348);
+    }
+
+    #[test]
+    fn the_panel_minimum_is_the_widest_page_plus_its_insets() {
+        // At 100 % the design minimum still wins: the search page is 232 and
+        // the insets are 2 * (16 + 3), so 270 < 300.
+        assert_eq!(panel_minimum(1.0, 98, 232, 193), 300);
+        // At 50 % scale with large text the measured search page is wider than
+        // SIDEBAR_MIN * 0.5 = 150: 182 + 2 * (8 + 2) = 202.
+        assert_eq!(panel_minimum(0.5, 80, 182, 160), 202);
+        assert!(panel_minimum(0.5, 80, 182, 160) > scaled(SIDEBAR_MIN, 0.5));
+    }
+
+    #[test]
+    fn the_title_switch_stacks_only_when_the_measured_widths_do_not_fit() {
+        assert!(!title_stacks(300, 120, 120, 48, 8));
+        assert!(title_stacks(280, 120, 120, 48, 8));
+    }
+
+    #[test]
+    fn the_minimum_window_fits_both_panes_at_every_scale() {
+        // Both panes, the panel's inset and the right inset.
+        assert_eq!(minimum_window_width(1.0, 300), 8 + 300 + 320 + 8);
+        assert_eq!(minimum_window_width(2.0, 600), 16 + 600 + 640 + 16);
+        assert_eq!(minimum_window_width(0.5, 150), 4 + 150 + 160 + 4);
+        assert!(minimum_window_width(2.0, 600) > minimum_window_width(1.0, 300));
+        assert_eq!(minimum_window_width(1.0, 360), 8 + 360 + 320 + 8);
     }
 }

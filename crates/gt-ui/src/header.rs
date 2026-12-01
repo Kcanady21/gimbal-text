@@ -19,7 +19,7 @@ use gtk::prelude::*;
 use crate::log;
 use crate::look::css;
 use crate::look::icons::{self, MockupIcon};
-use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, PILL_W, scaled};
+use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, scaled};
 use crate::platform;
 use crate::spell;
 use crate::window::{EditorWindow, TabView};
@@ -34,6 +34,62 @@ struct DragState {
     start_y: f64,
     base: f64,
     to: usize,
+}
+
+/// The three size rows in the ☰ menu's View section. Each row changes one
+/// setting and updates its own percentage without closing the menu.
+#[derive(Clone, Copy)]
+enum SizeKind {
+    Scale,
+    UiText,
+    Editor,
+}
+
+impl SizeKind {
+    fn label(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "Interface Size",
+            SizeKind::UiText => "Interface Text",
+            SizeKind::Editor => "Editor Text",
+        }
+    }
+
+    fn value(self, ui: &EditorWindow) -> f64 {
+        match self {
+            SizeKind::Scale => ui.state().scale(),
+            SizeKind::UiText => ui.state().ui_text_size(),
+            SizeKind::Editor => ui.state().look.editor_zoom(),
+        }
+    }
+
+    fn smaller(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-down",
+            SizeKind::UiText => "view.ui-text-smaller",
+            SizeKind::Editor => "view.text-zoom-out",
+        }
+    }
+
+    fn larger(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-up",
+            SizeKind::UiText => "view.ui-text-larger",
+            SizeKind::Editor => "view.text-zoom-in",
+        }
+    }
+
+    fn reset(self) -> &'static str {
+        match self {
+            SizeKind::Scale => "view.scale-reset",
+            SizeKind::UiText => "view.ui-text-reset",
+            SizeKind::Editor => "view.text-zoom-reset",
+        }
+    }
+}
+
+/// `1.0` → `100 %`.
+fn size_percent(value: f64) -> String {
+    format!("{:.0} %", value * 100.0)
 }
 
 pub struct Header {
@@ -55,6 +111,9 @@ pub struct Header {
     /// The scroller's page size: the visible width the strip has.
     available: Cell<i32>,
     scale: Cell<f64>,
+    /// The interface text multiplier, kept for the pill widths and title
+    /// budgets that do not have the window at hand.
+    ui_text: Cell<f64>,
     ui: RefCell<Weak<EditorWindow>>,
     wired: Cell<bool>,
 }
@@ -121,6 +180,7 @@ impl Header {
             drag: Cell::new(None),
             available: Cell::new(0),
             scale: Cell::new(1.0),
+            ui_text: Cell::new(1.0),
             ui: RefCell::new(Weak::new()),
             wired: Cell::new(false),
         })
@@ -183,6 +243,7 @@ impl Header {
     /// pill when `header_fits` says the pills cannot fit.
     pub fn refresh(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
         self.scale.set(ui.state().scale());
+        self.ui_text.set(ui.state().ui_text_size());
         let views = ui.tab_views();
         let collapsed = self.update_layout(ui, views.len(), ui.tab_count());
 
@@ -218,7 +279,8 @@ impl Header {
     }
 
     fn pitch(&self) -> f64 {
-        (scaled(PILL_W, self.scale.get()) + scaled(GAP_L, self.scale.get())) as f64
+        (css::tab_pill_width(self.scale.get(), self.ui_text.get())
+            + scaled(GAP_L, self.scale.get())) as f64
     }
 
     fn update_layout(&self, ui: &Rc<EditorWindow>, pills: usize, tab_count: usize) -> bool {
@@ -239,6 +301,7 @@ impl Header {
             pills,
             self.win_button_total.get(),
             scale,
+            ui.state().ui_text_size(),
         );
         !fit.fits && tab_count > 1
     }
@@ -258,7 +321,8 @@ impl Header {
         }
         pill.set_tooltip_text(Some(&view.title));
         pill.update_property(&[gtk::accessible::Property::Label(view.title.as_str())]);
-        pill.set_center_widget(Some(&tab_content(view)));
+        let chars = css::tab_title_chars(self.scale.get(), self.ui_text.get());
+        pill.set_center_widget(Some(&tab_content(view, chars)));
 
         let close = gtk::Button::new();
         close.add_css_class("gl-pill-close");
@@ -357,7 +421,7 @@ impl Header {
             let choose = gtk::Button::new();
             choose.add_css_class("gl-menu-item");
             choose.set_hexpand(true);
-            choose.set_child(Some(&tab_content(view)));
+            choose.set_child(Some(&tab_content(view, 48)));
             let weak_ui = Rc::downgrade(ui);
             let weak_popover = popover.clone();
             choose.connect_clicked(move |_| {
@@ -611,17 +675,9 @@ impl Header {
             config.show_ignored,
             &popover,
         ));
-        menu.append(&self.menu_item(&ui, "Scale Up", "view.scale-up", &popover));
-        menu.append(&self.menu_item(&ui, "Scale Down", "view.scale-down", &popover));
-        menu.append(&self.menu_item(&ui, "Reset Scale", "view.scale-reset", &popover));
-        menu.append(&note(&format!("Scale {:.0} %", ui.state().scale() * 100.0)));
-        menu.append(&self.menu_item(&ui, "Text Size Up", "view.text-zoom-in", &popover));
-        menu.append(&self.menu_item(&ui, "Text Size Down", "view.text-zoom-out", &popover));
-        menu.append(&self.menu_item(&ui, "Reset Text Size", "view.text-zoom-reset", &popover));
-        menu.append(&note(&format!(
-            "Editor text {:.0} %",
-            ui.state().look.editor_zoom() * 100.0
-        )));
+        menu.append(&self.size_row(&ui, SizeKind::Scale));
+        menu.append(&self.size_row(&ui, SizeKind::UiText));
+        menu.append(&self.size_row(&ui, SizeKind::Editor));
 
         menu.append(&rule());
         menu.append(&heading("Editor"));
@@ -661,11 +717,20 @@ impl Header {
             &popover,
         ));
         let wrap = match config.word_wrap {
-            None => "Auto",
+            None => "Automatic",
             Some(true) => "On",
             Some(false) => "Off",
         };
-        menu.append(&self.menu_toggle_hint(&ui, "Word Wrap", "view.word-wrap", wrap, &popover));
+        let wrap_hint = config
+            .accelerator("view.word-wrap")
+            .map(|accelerator| accelerator_label(&accelerator));
+        menu.append(&self.menu_invocation(
+            &ui,
+            &format!("Word Wrap: {wrap}"),
+            Invocation::new("view.word-wrap"),
+            &popover,
+            wrap_hint,
+        ));
         menu.append(&self.menu_item(&ui, "Go to Line…", "view.goto-line", &popover));
         menu.append(&self.menu_toggle(&ui, "Vim Mode", "view.vim-mode", config.vim_mode, &popover));
         drop(config);
@@ -776,9 +841,79 @@ impl Header {
         menu.append(&rule());
         menu.append(&self.menu_item(&ui, "Quit", "app.quit", &popover));
 
-        popover.set_child(Some(&menu));
+        // The whole menu scrolls inside the window: at scale 2.00 and text
+        // 2.00 its rows are far taller than a screen. The inner encoding,
+        // spelling and scheme lists keep their own shorter scroll areas.
+        let menu_scroller = gtk::ScrolledWindow::new();
+        menu_scroller.add_css_class("gl-menu-scroll");
+        menu_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        menu_scroller.set_propagate_natural_height(true);
+        menu_scroller.set_propagate_natural_width(true);
+        menu_scroller.set_max_content_height(css::menu_panel_height(
+            ui.gtk_window().height(),
+            ui.state().scale(),
+        ));
+        menu_scroller.set_child(Some(&menu));
+        popover.set_child(Some(&menu_scroller));
         popover.connect_closed(|popover| popover.unparent());
         popover.popup();
+    }
+
+    /// One −/value/+ row for the View section. The buttons dispatch the named
+    /// commands; none of them pops the menu down, so a size can be stepped
+    /// several times. The percentage resets its setting to 100 %.
+    fn size_row(self: &Rc<Self>, ui: &Rc<EditorWindow>, kind: SizeKind) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-size-row");
+
+        let name = gtk::Label::new(Some(kind.label()));
+        name.add_css_class("gl-size-name");
+        name.set_xalign(0.0);
+        row.append(&name);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        let minus = size_button("−", &format!("Smaller {}", kind.label()));
+        let value = gtk::Button::with_label(&size_percent(kind.value(ui)));
+        value.add_css_class("gl-size-value");
+        value.set_tooltip_text(Some(&format!("Reset {} to 100 %", kind.label())));
+        value.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Reset {} to 100 percent",
+            kind.label()
+        ))]);
+        let plus = size_button("+", &format!("Larger {}", kind.label()));
+        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        group.add_css_class("gl-size-group");
+        group.set_halign(gtk::Align::End);
+        group.append(&minus);
+        group.append(&value);
+        group.append(&plus);
+        row.append(&group);
+
+        for (button, command) in [(&minus, kind.smaller()), (&plus, kind.larger())] {
+            let weak = Rc::downgrade(ui);
+            let value = value.clone();
+            button.connect_clicked(move |_| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                ui.state().dispatch(Caller::Ui, Invocation::new(command));
+                value.set_label(&size_percent(kind.value(&ui)));
+            });
+        }
+        let weak = Rc::downgrade(ui);
+        let value_label = value.clone();
+        value.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.state()
+                .dispatch(Caller::Ui, Invocation::new(kind.reset()));
+            value_label.set_label(&size_percent(kind.value(&ui)));
+        });
+        row
     }
 
     fn menu_item(
@@ -900,7 +1035,13 @@ impl Header {
         hint: Option<String>,
     ) -> gtk::Button {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.append(&gtk::Label::new(Some(label)));
+        let text = gtk::Label::builder()
+            .label(label)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(24)
+            .build();
+        row.append(&text);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         row.append(&spacer);
@@ -913,6 +1054,7 @@ impl Header {
         button.add_css_class("gl-menu-item");
         button.set_child(Some(&row));
         button.set_hexpand(true);
+        button.set_tooltip_text(Some(label));
         let state = ui.state().clone();
         let popover = popover.clone();
         button.connect_clicked(move |_| {
@@ -1109,7 +1251,7 @@ impl Header {
     }
 }
 
-fn tab_content(view: &TabView) -> gtk::Box {
+fn tab_content(view: &TabView, max_chars: i32) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     content.set_valign(gtk::Align::Center);
     if view.modified {
@@ -1126,9 +1268,9 @@ fn tab_content(view: &TabView) -> gtk::Box {
         content.append(&shield);
     }
     let label = gtk::Label::builder()
-        .label(&view.title)
+        .label(css::tab_title(&view.title, max_chars))
         .ellipsize(pango::EllipsizeMode::End)
-        .max_width_chars(48)
+        .max_width_chars(max_chars)
         .build();
     content.append(&label);
     content
@@ -1166,6 +1308,15 @@ fn icon_button(icon_name: &str, extra: &str) -> gtk::Button {
     button
 }
 
+/// A compact − or + button in a menu size row.
+fn size_button(label: &str, tooltip: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("gl-size-button");
+    button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
+}
+
 fn heading(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("gl-menu-item");
@@ -1174,9 +1325,14 @@ fn heading(text: &str) -> gtk::Label {
 }
 
 fn note(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::Middle)
+        .max_width_chars(32)
+        .build();
     label.add_css_class("gl-menu-note");
-    label.set_xalign(0.0);
+    label.set_tooltip_text(Some(text));
     label
 }
 
@@ -1248,5 +1404,13 @@ mod tests {
     fn the_motion_setting_is_the_shared_one() {
         assert_eq!(crate::look::motion::ms(200), 300);
         assert_eq!(ICON_HEADER_SMALL, 24.0);
+    }
+
+    #[test]
+    fn size_percentages_read_like_the_menu() {
+        assert_eq!(size_percent(1.0), "100 %");
+        assert_eq!(size_percent(2.0), "200 %");
+        assert_eq!(size_percent(0.75), "75 %");
+        assert_eq!(size_percent(1.3), "130 %");
     }
 }

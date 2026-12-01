@@ -30,6 +30,7 @@ pub struct Look {
     /// The watcher owns its monitors; dropping this value stops them.
     _theme: theme::Watcher,
     scale: Cell<f64>,
+    ui_text_size: Cell<f64>,
     opacity: Cell<f64>,
     font: Option<String>,
     /// The config's editor font, if it overrides the desktop's monospace.
@@ -52,6 +53,7 @@ impl Look {
     /// before the first window.
     pub fn new(
         scale: f64,
+        ui_text_size: f64,
         opacity: f64,
         font: Option<String>,
         editor_font: Option<String>,
@@ -93,6 +95,7 @@ impl Look {
             provider,
             _theme: theme,
             scale: Cell::new(scale),
+            ui_text_size: Cell::new(ui_text_size),
             opacity: Cell::new(opacity),
             font,
             editor_font,
@@ -110,6 +113,7 @@ impl Look {
         look.watch_dark();
         look.reload();
         look.reload_scheme();
+        look.log_sizes();
         look
     }
 
@@ -122,6 +126,7 @@ impl Look {
             mono.as_deref(),
             self.opacity.get(),
             self.editor_zoom.get(),
+            self.ui_text_size.get(),
         );
         self.provider.load_from_string(&css);
     }
@@ -129,6 +134,34 @@ impl Look {
     pub fn set_scale(&self, scale: f64) {
         self.scale.set(scale);
         self.reload();
+        self.log_sizes();
+    }
+
+    pub fn ui_text_size(&self) -> f64 {
+        self.ui_text_size.get()
+    }
+
+    pub fn set_ui_text_size(&self, size: f64) {
+        if (size - self.ui_text_size.get()).abs() < f64::EPSILON {
+            return;
+        }
+        self.ui_text_size.set(size);
+        self.reload();
+        self.log_sizes();
+    }
+
+    /// The sizes a live check can read back from the log: one row's item text
+    /// and its grown height at the current scale and text multiplier.
+    pub fn log_sizes(&self) {
+        use tokens::{DIR_ROW_H, TEXT_ITEM, row_height, scaled, ui_text_px};
+        let scale = self.scale.get();
+        let text = self.ui_text_size.get();
+        let item = ui_text_px(TEXT_ITEM, scale, text);
+        let row = row_height(scaled(DIR_ROW_H, scale), item);
+        crate::log!(
+            "look",
+            "scale {scale:.2}, ui text {text:.2} → item {item} px, row {row} px"
+        );
     }
 
     pub fn opacity(&self) -> f64 {

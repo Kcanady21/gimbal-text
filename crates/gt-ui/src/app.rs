@@ -13,7 +13,10 @@ use crate::look::Look;
 use crate::window::EditorWindow;
 use gt_core::cli::OpenRequest;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
-use gt_core::config::{self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MIN_EDITOR_ZOOM, MIN_SCALE};
+use gt_core::config::{
+    self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MAX_UI_TEXT_SIZE, MIN_EDITOR_ZOOM, MIN_SCALE,
+    MIN_UI_TEXT_SIZE,
+};
 use gt_core::paths;
 
 /// One step of `view.scale-up`/`down`, in the same hundredths the config
@@ -21,6 +24,8 @@ use gt_core::paths;
 pub const SCALE_STEP: f64 = 0.05;
 /// One step of `view.text-zoom-*`.
 pub const EDITOR_ZOOM_STEP: f64 = 0.10;
+/// One step of `view.ui-text-*`.
+pub const UI_TEXT_STEP: f64 = 0.05;
 
 /// Keys that Vim mode owns. While Vim mode is on these are not application
 /// accelerators, so GtkSourceView's Vim context receives them; the ☰ menu
@@ -75,6 +80,7 @@ impl State {
         }
         let look = Look::new(
             config.scale,
+            config.ui_text_size,
             config.opacity,
             config.font.clone(),
             config.editor_font.clone(),
@@ -124,8 +130,9 @@ impl State {
         let config = state.config.borrow();
         crate::log!(
             "config",
-            "scale {:.2}, opacity {:.2}, editor zoom {:.2}, font {:?}, editor font {:?}, scheme {:?}, {} shortcut(s)",
+            "scale {:.2}, ui text {:.2}, opacity {:.2}, editor zoom {:.2}, font {:?}, editor font {:?}, scheme {:?}, {} shortcut(s)",
             config.scale,
+            config.ui_text_size,
             config.opacity,
             config.editor_zoom,
             config.font,
@@ -209,6 +216,24 @@ impl State {
         }
         crate::log!("scale", "{scale:.2}");
         self.with_path(|path| config::write_scale(path, scale));
+    }
+
+    pub fn ui_text_size(&self) -> f64 {
+        self.look.ui_text_size()
+    }
+
+    pub fn set_ui_text_size(&self, size: f64) {
+        let size = (size.clamp(MIN_UI_TEXT_SIZE, MAX_UI_TEXT_SIZE) * 100.0).round() / 100.0;
+        if (size - self.look.ui_text_size()).abs() < f64::EPSILON {
+            return;
+        }
+        self.config.borrow_mut().ui_text_size = size;
+        self.look.set_ui_text_size(size);
+        for window in self.window_list() {
+            window.ui_text_changed();
+        }
+        crate::log!("scale", "ui text {size:.2}");
+        self.with_path(|path| config::write_ui_text_size(path, size));
     }
 
     pub fn set_editor_zoom(&self, zoom: f64) {
@@ -714,6 +739,9 @@ impl State {
             "view.scale-up" => self.set_scale(self.scale.get() + SCALE_STEP),
             "view.scale-down" => self.set_scale(self.scale.get() - SCALE_STEP),
             "view.scale-reset" => self.set_scale(1.0),
+            "view.ui-text-larger" => self.set_ui_text_size(self.ui_text_size() + UI_TEXT_STEP),
+            "view.ui-text-smaller" => self.set_ui_text_size(self.ui_text_size() - UI_TEXT_STEP),
+            "view.ui-text-reset" => self.set_ui_text_size(1.0),
             "view.text-zoom-in" => self.set_editor_zoom(self.look.editor_zoom() + EDITOR_ZOOM_STEP),
             "view.text-zoom-out" => {
                 self.set_editor_zoom(self.look.editor_zoom() - EDITOR_ZOOM_STEP)
@@ -841,6 +869,22 @@ impl State {
                         }
                     }
                     "view.goto-line" => window.open_goto_line(),
+                    _ => {}
+                }
+            }
+            "search.quick-open"
+            | "search.find-in-files"
+            | "search.next-result"
+            | "search.previous-result" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "search.quick-open" => window.quick_open(),
+                    "search.find-in-files" => window.find_in_files(),
+                    "search.next-result" => window.search_step(true),
+                    "search.previous-result" => window.search_step(false),
                     _ => {}
                 }
             }

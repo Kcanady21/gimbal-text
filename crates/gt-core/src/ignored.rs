@@ -43,6 +43,13 @@ impl Ignorer {
         }
     }
 
+    /// A matcher with a chosen global file, for crate tests that must not read
+    /// the developer's own `~/.config/git/ignore`.
+    #[cfg(test)]
+    pub(crate) fn with_global_for_test(root: &Path, global: Gitignore) -> Self {
+        Self::with_global(root, global)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

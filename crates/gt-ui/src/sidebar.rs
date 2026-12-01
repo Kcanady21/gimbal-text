@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gio, glib, pango};
@@ -22,9 +22,37 @@ use crate::window::EditorWindow;
 use gt_core::command::{Caller, Invocation};
 use gt_core::ignored::Ignorer;
 use gt_core::project::{self, compare_entries};
+use gt_core::search::{self, FileMatches, SearchEvent, SearchOptions, SearchReport};
 
 const ATTRIBUTES: &str =
     "standard::name,standard::display-name,standard::type,standard::content-type";
+
+/// Which page the sidebar shows. Files is the project tree; Search is find in
+/// files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Files,
+    Search,
+}
+
+/// One row of the Search page's tree.
+#[derive(Clone, Debug)]
+enum SearchRow {
+    File {
+        path: PathBuf,
+        relative: String,
+        count: usize,
+    },
+    Match {
+        path: PathBuf,
+        /// The file's path as the sidebar shows it, for the bind log.
+        relative: String,
+        line: u32,
+        text: String,
+        start: u32,
+        end: u32,
+    },
+}
 
 /// One row's data. Kept small: the tree model owns one per entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,8 +100,19 @@ pub struct Sidebar {
     root: gtk::Box,
     toggle: gtk::Button,
     title: gtk::Label,
+    title_row: gtk::Box,
+    title_slot: gtk::Box,
+    switch: gtk::Box,
+    /// Holds the Files | Search switch when the title row has no room for it.
+    switch_row: gtk::Box,
+    title_stacked: Cell<bool>,
+    files_tab: gtk::ToggleButton,
+    search_tab: gtk::ToggleButton,
+    page: Cell<Page>,
     pages: gtk::Stack,
     empty: gtk::Box,
+    tree_page: gtk::Box,
+    search_page: gtk::Box,
     list: gtk::ListView,
     selection: gtk::SingleSelection,
     tree_model: gtk::TreeListModel,
@@ -92,8 +131,49 @@ pub struct Sidebar {
     ignorer: RefCell<Option<Rc<Ignorer>>>,
     show_ignored: Cell<bool>,
     scale: Cell<f64>,
+    /// The measured panel minimum in screen pixels: `SIDEBAR_MIN` at the
+    /// scale, or the widest page plus the panel's insets.
+    minimum: Cell<i32>,
+    /// Whether the panel is in its collapsed strip right now.
+    collapsed: Cell<bool>,
+    /// One page measurement is queued; repeated requests share it.
+    measure_scheduled: Cell<bool>,
+    /// The minimum most recently handed to the window, so a panel that has
+    /// not been allocated yet does not queue the same request again.
+    requested_minimum: Cell<i32>,
     next_generation: Cell<u64>,
+    // ----- Search page -----
+    search_pages: gtk::Stack,
+    search_entry: gtk::Entry,
+    search_case: gtk::ToggleButton,
+    search_word: gtk::ToggleButton,
+    search_regex: gtk::ToggleButton,
+    search_summary: gtk::Label,
+    search_error: gtk::Label,
+    search_list: gtk::ListView,
+    search_selection: gtk::SingleSelection,
+    search_model: gtk::TreeListModel,
+    search_root_store: gio::ListStore,
+    /// Each matching file's child store, keyed by its absolute path.
+    search_stores: RefCell<HashMap<PathBuf, gio::ListStore>>,
+    search_hits: RefCell<Vec<SearchHit>>,
+    search_current: Cell<Option<usize>>,
+    search_generation: Cell<u64>,
+    search_handle: RefCell<Option<search::Search>>,
+    search_debounce: RefCell<Option<glib::SourceId>>,
+    search_options: Cell<SearchOptions>,
     ui: RefCell<Weak<EditorWindow>>,
+}
+
+/// One match in the flat order next/previous result steps through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchHit {
+    path: PathBuf,
+    relative: String,
+    line: u32,
+    text: String,
+    start: u32,
+    end: u32,
 }
 
 impl Sidebar {
@@ -116,9 +196,28 @@ impl Sidebar {
         title.set_hexpand(true);
         title.set_xalign(0.0);
         title.set_ellipsize(pango::EllipsizeMode::End);
+        let switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        switch.add_css_class("gl-segments");
+        let files_tab = gtk::ToggleButton::with_label("Files");
+        files_tab.add_css_class("gl-segment");
+        files_tab.set_tooltip_text(Some("Show the project tree"));
+        let search_tab = gtk::ToggleButton::with_label("Search");
+        search_tab.add_css_class("gl-segment");
+        search_tab.set_group(Some(&files_tab));
+        search_tab.set_tooltip_text(Some("Find in files"));
+        files_tab.set_active(true);
+        switch.append(&files_tab);
+        switch.append(&search_tab);
         title_row.append(&title);
+        title_row.append(&switch);
         title_row.append(&title_slot);
         root.append(&title_row);
+        // Empty while the switch is in the title row; it gets the switch when
+        // the measured title row cannot hold the name, the switch and the
+        // collapse slot together.
+        let switch_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        switch_row.add_css_class("gl-switch-row");
+        root.append(&switch_row);
 
         let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         rule.add_css_class("gl-rule");
@@ -126,6 +225,10 @@ impl Sidebar {
 
         let pages = gtk::Stack::new();
         pages.set_vexpand(true);
+        // Each page sizes itself: the hidden page must not make the panel as
+        // wide as the widest one.
+        pages.set_hhomogeneous(false);
+        pages.set_interpolate_size(true);
         pages.set_transition_type(gtk::StackTransitionType::Crossfade);
         pages.set_transition_duration(crate::look::motion::ms(120));
         root.append(&pages);
@@ -171,6 +274,102 @@ impl Sidebar {
         tree_page.append(&tree_scroller);
         pages.add_named(&tree_page, Some("tree"));
 
+        // ----- Search page -----
+        let search_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        search_page.add_css_class("gl-search-page");
+        search_page.set_vexpand(true);
+
+        let search_head = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        search_head.add_css_class("gl-search");
+        let search_field = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        search_field.add_css_class("gl-field");
+        let search_entry = gtk::Entry::new();
+        search_entry.set_placeholder_text(Some("Search in files"));
+        search_entry.set_hexpand(true);
+        // The entry shrinks before anything is clipped; hexpand still gives it
+        // the room left over in a wider panel.
+        search_entry.set_width_chars(4);
+        search_entry.set_max_width_chars(10);
+        search_entry.set_tooltip_text(Some(
+            "Rust regular expressions. Lookaround is not supported here; the find bar uses PCRE2.",
+        ));
+        let search_case = search_toggle("Aa", "Match case");
+        let search_word = search_toggle("ab", "Whole word");
+        let search_regex = search_toggle(".*", "Regular expression (Rust syntax)");
+        search_field.append(&search_entry);
+        search_field.append(&search_case);
+        search_field.append(&search_word);
+        search_field.append(&search_regex);
+        search_head.append(&search_field);
+
+        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        summary_row.add_css_class("gl-search-summary-row");
+        let search_summary = gtk::Label::new(None);
+        search_summary.add_css_class("gl-search-summary");
+        search_summary.set_xalign(0.0);
+        search_summary.set_hexpand(true);
+        search_summary.set_ellipsize(pango::EllipsizeMode::End);
+        summary_row.append(&search_summary);
+        let again = gtk::Button::from_icon_name("view-refresh-symbolic");
+        again.add_css_class("gl-search-again");
+        again.set_tooltip_text(Some("Search again (or press Enter in the field)"));
+        again.update_property(&[gtk::accessible::Property::Label("Search again")]);
+        again.set_valign(gtk::Align::Center);
+        summary_row.append(&again);
+        search_head.append(&summary_row);
+
+        let search_error = gtk::Label::new(None);
+        search_error.add_css_class("gl-search-error");
+        search_error.set_xalign(0.0);
+        search_error.set_wrap(true);
+        search_error.set_visible(false);
+        search_head.append(&search_error);
+        search_page.append(&search_head);
+
+        let search_pages = gtk::Stack::new();
+        search_pages.set_vexpand(true);
+        search_pages.set_hhomogeneous(false);
+        search_pages.set_interpolate_size(true);
+        let results = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        results.add_css_class("gl-tree");
+        results.set_vexpand(true);
+        let search_scroller = gtk::ScrolledWindow::new();
+        search_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        search_scroller.set_vexpand(true);
+        let search_root_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let search_slot = sidebar_slot.clone();
+        let search_model =
+            gtk::TreeListModel::new(search_root_store.clone(), false, true, move |object| {
+                let SearchRow::File { path, .. } = search_row_of(object)? else {
+                    return None;
+                };
+                let sidebar = search_slot.borrow().upgrade()?;
+                Some(sidebar.search_store(&path).upcast())
+            });
+        let search_selection = gtk::SingleSelection::new(Some(search_model.clone()));
+        search_selection.set_autoselect(false);
+        search_selection.set_can_unselect(true);
+        let search_list =
+            gtk::ListView::new(Some(search_selection.clone()), None::<gtk::ListItemFactory>);
+        search_list.set_single_click_activate(true);
+        search_list.add_css_class("gl-tree-list");
+        search_scroller.set_child(Some(&search_list));
+        results.append(&search_scroller);
+        search_pages.add_named(&results, Some("results"));
+
+        let no_project = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        no_project.add_css_class("gl-tree-empty");
+        let no_project_label = gtk::Label::new(Some("Open a folder to search it."));
+        no_project_label.set_xalign(0.0);
+        no_project.append(&no_project_label);
+        let open_folder = gtk::Button::with_label("Open Folder…");
+        open_folder.add_css_class("gl-sidebar-open");
+        open_folder.set_halign(gtk::Align::Start);
+        no_project.append(&open_folder);
+        search_pages.add_named(&no_project, Some("noproject"));
+        search_page.append(&search_pages);
+        pages.add_named(&search_page, Some("search"));
+
         let outline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         outline.add_css_class("gl-panel-outline");
         outline.set_hexpand(true);
@@ -200,8 +399,18 @@ impl Sidebar {
             root,
             toggle,
             title,
+            title_row,
+            title_slot,
+            switch,
+            switch_row,
+            title_stacked: Cell::new(false),
+            files_tab,
+            search_tab,
+            page: Cell::new(Page::Files),
             pages,
             empty,
+            tree_page,
+            search_page,
             list,
             selection,
             tree_model,
@@ -216,12 +425,43 @@ impl Sidebar {
             ignorer: RefCell::new(None),
             show_ignored: Cell::new(false),
             scale: Cell::new(1.0),
+            minimum: Cell::new(0),
+            collapsed: Cell::new(false),
+            measure_scheduled: Cell::new(false),
+            requested_minimum: Cell::new(0),
             next_generation: Cell::new(0),
+            search_pages,
+            search_entry,
+            search_case,
+            search_word,
+            search_regex,
+            search_summary,
+            search_error,
+            search_list,
+            search_selection,
+            search_model,
+            search_root_store,
+            search_stores: RefCell::new(HashMap::new()),
+            search_hits: RefCell::new(Vec::new()),
+            search_current: Cell::new(None),
+            search_generation: Cell::new(0),
+            search_handle: RefCell::new(None),
+            search_debounce: RefCell::new(None),
+            search_options: Cell::new(SearchOptions::default()),
             ui: RefCell::new(Weak::new()),
         });
         *sidebar_slot.borrow_mut() = Rc::downgrade(&sidebar);
         sidebar.build_factory();
-        sidebar.wire_buttons(&open);
+        sidebar.build_search_factory();
+        let weak = Rc::downgrade(&sidebar);
+        sidebar
+            .host
+            .connect_notify_local(Some("width"), move |_, _| {
+                if let Some(sidebar) = weak.upgrade() {
+                    sidebar.schedule_title_layout();
+                }
+            });
+        sidebar.wire_buttons(&open, &again, &open_folder);
         sidebar
     }
 
@@ -246,19 +486,117 @@ impl Sidebar {
                 sidebar.activate(position);
             }
         });
+        let weak = Rc::downgrade(self);
+        self.search_list.connect_activate(move |_, position| {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.activate_search(position);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let key = gtk::EventControllerKey::new();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            let Some(sidebar) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if keyval == gtk::gdk::Key::Escape
+                && let Some(ui) = sidebar.ui.borrow().upgrade()
+            {
+                ui.focus_editor();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.search_list.add_controller(key);
+        self.wire_search();
         self.install_keys();
     }
 
-    fn wire_buttons(self: &Rc<Self>, open: &gtk::Button) {
+    fn wire_buttons(
+        self: &Rc<Self>,
+        open: &gtk::Button,
+        again: &gtk::Button,
+        open_folder: &gtk::Button,
+    ) {
+        for button in [open, open_folder] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(sidebar) = weak.upgrade()
+                    && let Some(ui) = sidebar.ui.borrow().upgrade()
+                {
+                    ui.state()
+                        .dispatch(Caller::Ui, Invocation::new("project.open-dialog"));
+                }
+            });
+        }
         let weak = Rc::downgrade(self);
-        open.connect_clicked(move |_| {
+        again.connect_clicked(move |_| {
             if let Some(sidebar) = weak.upgrade()
                 && let Some(ui) = sidebar.ui.borrow().upgrade()
             {
                 ui.state()
-                    .dispatch(Caller::Ui, Invocation::new("project.open-dialog"));
+                    .dispatch(Caller::Ui, Invocation::new("search.find-in-files"));
             }
         });
+        for (button, page) in [
+            (self.files_tab.clone(), Page::Files),
+            (self.search_tab.clone(), Page::Search),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                if button.is_active()
+                    && let Some(sidebar) = weak.upgrade()
+                    && sidebar.page.get() != page
+                {
+                    sidebar.set_page(page);
+                }
+            });
+        }
+    }
+
+    fn wire_search(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.search_entry.connect_changed(move |_| {
+            if let Some(sidebar) = weak.upgrade()
+                && sidebar.page.get() == Page::Search
+            {
+                sidebar.schedule_search();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.search_entry.connect_activate(move |_| {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.run_search();
+            }
+        });
+        for (button, set) in [
+            (
+                self.search_case.clone(),
+                (|options: &mut SearchOptions| &mut options.case_sensitive)
+                    as fn(&mut SearchOptions) -> &mut bool,
+            ),
+            (
+                self.search_word.clone(),
+                (|options: &mut SearchOptions| &mut options.whole_word)
+                    as fn(&mut SearchOptions) -> &mut bool,
+            ),
+            (
+                self.search_regex.clone(),
+                (|options: &mut SearchOptions| &mut options.regex)
+                    as fn(&mut SearchOptions) -> &mut bool,
+            ),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                if let Some(sidebar) = weak.upgrade() {
+                    let mut current = sidebar.search_options.get();
+                    *set(&mut current) = button.is_active();
+                    sidebar.search_options.set(current);
+                    if sidebar.page.get() == Page::Search {
+                        sidebar.schedule_search();
+                    }
+                }
+            });
+        }
     }
 
     pub fn set_scale(self: &Rc<Self>, scale: f64) {
@@ -273,8 +611,167 @@ impl Sidebar {
         self.host
             .set_width_request(sidebar_layout::strip_width(scale));
         self.empty.set_margin_top(scaled(GAP_M, scale));
-        self.root
-            .set_width_request(scaled(crate::look::tokens::SIDEBAR_MIN, scale));
+        // The static minimum until the next layout measures the pages. Keep a
+        // measured minimum that is already larger; the next measurement
+        // replaces it with the value for this scale.
+        let fallback = scaled(crate::look::tokens::SIDEBAR_MIN, scale);
+        self.minimum.set(self.minimum.get().max(fallback));
+        self.root.set_width_request(if self.collapsed.get() {
+            sidebar_layout::strip_width(scale)
+        } else {
+            self.minimum.get()
+        });
+        self.log_page_widths();
+    }
+
+    /// The panel minimum the window should respect. It is `SIDEBAR_MIN` at the
+    /// scale until the first measurement, then includes the widest page.
+    pub fn minimum_width(&self) -> i32 {
+        self.minimum.get()
+    }
+
+    /// Measure after the next layout, not now: the allocation changes the
+    /// available width. This runs after every scale or `ui_text_size` change
+    /// and after a page or project change.
+    pub(crate) fn log_page_widths(self: &Rc<Self>) {
+        if self.measure_scheduled.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.measure_scheduled.set(false);
+                sidebar.measure_pages();
+            }
+        });
+    }
+
+    /// Decide the title row's shape after the next layout, without measuring
+    /// the pages again.
+    fn schedule_title_layout(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.update_title_layout();
+            }
+        });
+    }
+
+    /// Whether the title row must move the switch to its own row. Every width
+    /// is measured: the first eight characters of the name (or the whole name
+    /// when shorter), the switch, the collapse slot and the switch's `gap-s`
+    /// margin. The panel's own content box is the room available.
+    fn should_stack_title(&self, panel: i32) -> bool {
+        let scale = self.scale.get();
+        let content = panel - sidebar_layout::panel_insets(scale);
+        let text = self.title.text();
+        let sample: String = text.chars().take(8).collect();
+        let name = if sample.is_empty() {
+            0
+        } else {
+            self.title.create_pango_layout(Some(&sample)).pixel_size().0
+        };
+        let (switch, _, _, _) = self.switch.measure(gtk::Orientation::Horizontal, -1);
+        let (slot, _, _, _) = self.title_slot.measure(gtk::Orientation::Horizontal, -1);
+        sidebar_layout::title_stacks(content, name, switch, slot, scaled(GAP_S, scale))
+    }
+
+    fn update_title_layout(self: &Rc<Self>) {
+        let panel = self.host.width();
+        if panel <= 0 {
+            return;
+        }
+        let stacked = self.should_stack_title(panel);
+        if stacked == self.title_stacked.get() {
+            return;
+        }
+        self.title_stacked.set(stacked);
+        if stacked {
+            self.title_row.remove(&self.switch);
+            self.switch_row.append(&self.switch);
+            self.switch_row
+                .set_margin_top(scaled(GAP_S, self.scale.get()));
+        } else {
+            self.switch_row.remove(&self.switch);
+            self.title_row
+                .insert_child_after(&self.switch, Some(&self.title));
+            self.switch_row.set_margin_top(0);
+        }
+        crate::log_verbose!(
+            "sidebar",
+            "title {} (panel {panel}, scale {:.2})",
+            if stacked { "stacked" } else { "inline" },
+            self.scale.get()
+        );
+        // The row's minimum changed; measure the panel again.
+        self.log_page_widths();
+    }
+
+    fn measure_pages(self: &Rc<Self>) {
+        // `root.width()` is its content box; the panel's full width is the
+        // overlay's. That is the width the page must fit inside.
+        let panel = self.host.width();
+        if panel <= 0 {
+            return;
+        }
+        self.update_title_layout();
+        let scale = self.scale.get();
+        let (title_min, _, _, _) = self.title_row.measure(gtk::Orientation::Horizontal, -1);
+        let (switch_min, _, _, _) = self.switch_row.measure(gtk::Orientation::Horizontal, -1);
+        let title_min = title_min.max(switch_min);
+        let (files_min, _, _, _) = self.tree_page.measure(gtk::Orientation::Horizontal, -1);
+        let (search_min, _, _, _) = self.search_page.measure(gtk::Orientation::Horizontal, -1);
+        let minimum = sidebar_layout::panel_minimum(scale, files_min, search_min, title_min);
+        let changed = self.minimum.replace(minimum) != minimum;
+        self.root.set_width_request(if self.collapsed.get() {
+            sidebar_layout::strip_width(scale)
+        } else {
+            minimum
+        });
+        crate::log_verbose!(
+            "sidebar",
+            "minimum {minimum} (pages files {files_min}, search {search_min}, title {title_min})"
+        );
+        // A first measurement can arrive before the window is wired, so the
+        // panel may still be narrower than the minimum. Ask once per minimum;
+        // the paned moves synchronously and the next idle sees the new width.
+        if changed || (panel < minimum && self.requested_minimum.get() != minimum) {
+            if let Some(ui) = self.ui.borrow().upgrade() {
+                self.requested_minimum.set(minimum);
+                ui.sidebar_minimum_changed();
+            }
+        } else if panel >= minimum {
+            self.requested_minimum.set(0);
+        }
+        // Log the allocated panel one idle later, after the paned has moved.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.log_page_widths_once();
+            }
+        });
+    }
+
+    fn log_page_widths_once(&self) {
+        let panel = self.host.width();
+        if panel <= 0 {
+            return;
+        }
+        let scale = self.scale.get();
+        let (title_min, title_nat, _, _) = self.title_row.measure(gtk::Orientation::Horizontal, -1);
+        let (switch_min, _, _, _) = self.switch_row.measure(gtk::Orientation::Horizontal, -1);
+        let title_min = title_min.max(switch_min);
+        crate::log_verbose!(
+            "sidebar",
+            "title min {title_min} nat {title_nat} (panel {panel}, scale {scale:.2})"
+        );
+        for (name, page) in [("files", &self.tree_page), ("search", &self.search_page)] {
+            let (minimum, natural, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
+            crate::log_verbose!(
+                "sidebar",
+                "page {name} min {minimum} nat {natural} (panel {panel}, scale {scale:.2})"
+            );
+        }
     }
 
     /// Put `root` in the panel, or clear it. The project model has already
@@ -305,7 +802,6 @@ impl Sidebar {
                     });
                 self.title.set_text(&name);
                 self.title.set_tooltip_text(Some(&root.to_string_lossy()));
-                self.pages.set_visible_child_name("tree");
                 self.stores
                     .borrow_mut()
                     .insert(root.clone(), self.root_store.clone());
@@ -315,7 +811,526 @@ impl Sidebar {
             None => {
                 self.title.set_text("");
                 self.title.set_tooltip_text(None);
-                self.pages.set_visible_child_name("empty");
+            }
+        }
+        self.clear_search();
+        self.apply_page();
+        self.log_page_widths();
+        #[cfg(debug_assertions)]
+        self.schedule_test_query();
+    }
+
+    /// A debug-only way to put text in the Search page without input
+    /// injection. Release builds do not contain this code at all.
+    #[cfg(debug_assertions)]
+    fn schedule_test_query(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            let Some(sidebar) = weak.upgrade() else {
+                return;
+            };
+            let Ok(query) = std::env::var("GIMBAL_TEXT_TEST_QUERY") else {
+                return;
+            };
+            if query.trim().is_empty() {
+                return;
+            }
+            sidebar.set_page(Page::Search);
+            sidebar.search_entry.set_text(&query);
+            sidebar.run_search();
+        });
+    }
+
+    /// Which page the title row's switch asks for.
+    fn apply_page(&self) {
+        let name = match (self.page.get(), self.project.borrow().is_some()) {
+            (Page::Files, true) => "tree",
+            (Page::Files, false) => "empty",
+            (Page::Search, _) => "search",
+        };
+        self.pages.set_visible_child_name(name);
+        if self.page.get() == Page::Search {
+            let inner = if self.project.borrow().is_some() {
+                "results"
+            } else {
+                "noproject"
+            };
+            self.search_pages.set_visible_child_name(inner);
+        }
+    }
+
+    fn set_page(self: &Rc<Self>, page: Page) {
+        self.page.set(page);
+        if self.files_tab.is_active() != (page == Page::Files) {
+            self.files_tab.set_active(page == Page::Files);
+        }
+        if self.search_tab.is_active() != (page == Page::Search) {
+            self.search_tab.set_active(page == Page::Search);
+        }
+        self.apply_page();
+        self.log_page_widths();
+        if page == Page::Search {
+            self.search_entry.grab_focus();
+        }
+        crate::log!(
+            "sidebar",
+            "page {}",
+            if page == Page::Search {
+                "search"
+            } else {
+                "files"
+            }
+        );
+    }
+
+    // ----- find in files -------------------------------------------------
+
+    /// The `search.find-in-files` entry point: show the page, fill the field
+    /// from the selection, and run.
+    pub fn find_in_files(self: &Rc<Self>) {
+        self.set_page(Page::Search);
+        if let Some(ui) = self.ui.borrow().upgrade()
+            && let Some(text) = ui.selection_text()
+        {
+            self.search_entry.set_text(&text);
+        }
+        self.search_entry.select_region(0, -1);
+        if self.project.borrow().is_none() {
+            self.apply_page();
+            return;
+        }
+        if !self.search_entry.text().trim().is_empty() {
+            self.run_search();
+        }
+    }
+
+    fn schedule_search(self: &Rc<Self>) {
+        if let Some(source) = self.search_debounce.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            if let Some(sidebar) = weak.upgrade() {
+                *sidebar.search_debounce.borrow_mut() = None;
+                if sidebar.page.get() == Page::Search {
+                    sidebar.run_search();
+                }
+            }
+        });
+        *self.search_debounce.borrow_mut() = Some(id);
+    }
+
+    fn run_search(self: &Rc<Self>) {
+        if let Some(source) = self.search_debounce.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(handle) = self.search_handle.borrow_mut().take() {
+            handle.cancel();
+        }
+        self.clear_results();
+        let Some(root) = self.project.borrow().clone() else {
+            self.apply_page();
+            return;
+        };
+        let query = self.search_entry.text().to_string();
+        if query.trim().is_empty() {
+            return;
+        }
+        let Some(ui) = self.ui.borrow().upgrade() else {
+            return;
+        };
+        let mut options = self.search_options.get();
+        options.show_ignored = ui.state().config().show_ignored;
+        let overrides = ui.modified_buffers();
+        self.search_summary.set_text("Searching…");
+        let generation = self.search_generation.get() + 1;
+        self.search_generation.set(generation);
+        let search = search::spawn(&root, &query, options, overrides);
+        let receiver = search.receiver().clone();
+        *self.search_handle.borrow_mut() = Some(search);
+        let started = Instant::now();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while let Ok(event) = receiver.recv().await {
+                let Some(sidebar) = weak.upgrade() else {
+                    return;
+                };
+                if sidebar.search_generation.get() != generation {
+                    return;
+                }
+                match event {
+                    SearchEvent::File(file) => sidebar.add_file_matches(file),
+                    SearchEvent::Failed(message) => {
+                        sidebar.show_search_error(&message);
+                        sidebar.search_summary.set_text("Search failed");
+                    }
+                    SearchEvent::Done(report) => {
+                        sidebar.finish_search(report, started.elapsed(), &query);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn clear_results(&self) {
+        self.search_root_store.remove_all();
+        self.search_stores.borrow_mut().clear();
+        self.search_hits.borrow_mut().clear();
+        self.search_current.set(None);
+        self.search_summary.set_text("");
+        self.show_search_error("");
+    }
+
+    fn clear_search(self: &Rc<Self>) {
+        if let Some(source) = self.search_debounce.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(handle) = self.search_handle.borrow_mut().take() {
+            handle.cancel();
+        }
+        self.search_generation.set(self.search_generation.get() + 1);
+        self.clear_results();
+    }
+
+    fn show_search_error(&self, message: &str) {
+        self.search_error.set_text(message);
+        self.search_error.set_visible(!message.is_empty());
+    }
+
+    fn add_file_matches(&self, file: FileMatches) {
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let mut hits = self.search_hits.borrow_mut();
+        for found in &file.matches {
+            let shown = search::shown_line(&found.text, found.start, found.end);
+            let prefix = format!("{}: ", found.line);
+            let prefix_chars = prefix.chars().count() as u32;
+            let full = format!("{prefix}{}", shown.text);
+            let (byte_start, byte_end) = search::char_range_to_bytes(
+                &full,
+                prefix_chars + shown.start,
+                prefix_chars + shown.end,
+            );
+            crate::log_verbose!(
+                "search",
+                "row {}:{} chars {}..{} bytes {}..{} shown {:?}",
+                file.relative,
+                found.line,
+                found.start,
+                found.end,
+                byte_start,
+                byte_end,
+                shown.text
+            );
+            store.append(&glib::BoxedAnyObject::new(SearchRow::Match {
+                path: file.path.clone(),
+                relative: file.relative.clone(),
+                line: found.line,
+                text: found.text.clone(),
+                start: found.start,
+                end: found.end,
+            }));
+            hits.push(SearchHit {
+                path: file.path.clone(),
+                relative: file.relative.clone(),
+                line: found.line,
+                text: found.text.clone(),
+                start: found.start,
+                end: found.end,
+            });
+        }
+        drop(hits);
+        let count = file.matches.len();
+        self.search_stores
+            .borrow_mut()
+            .insert(file.path.clone(), store);
+        self.search_root_store
+            .append(&glib::BoxedAnyObject::new(SearchRow::File {
+                path: file.path,
+                relative: file.relative,
+                count,
+            }));
+    }
+
+    fn finish_search(&self, report: SearchReport, elapsed: Duration, query: &str) {
+        *self.search_handle.borrow_mut() = None;
+        let mut summary = if report.cancelled {
+            "Search cancelled".to_string()
+        } else if report.matches == 0 {
+            format!("No matches for “{query}”")
+        } else {
+            format!(
+                "{} match{} in {} file{}",
+                report.matches,
+                if report.matches == 1 { "" } else { "es" },
+                report.files,
+                if report.files == 1 { "" } else { "s" }
+            )
+        };
+        if report.truncated {
+            summary.push_str(" · stopped at 10,000 matches");
+        }
+        if report.walk_truncated {
+            summary.push_str(" · stopped after 200,000 files");
+        }
+        let skipped = [
+            (report.skipped_binary, "binary"),
+            (report.skipped_large, "over 16 MiB"),
+            (report.skipped_unreadable, "unreadable"),
+        ];
+        let skipped: Vec<String> = skipped
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect();
+        if !skipped.is_empty() {
+            summary.push_str(&format!(" · skipped {}", skipped.join(", ")));
+        }
+        self.search_summary.set_text(&summary);
+        crate::log!(
+            "search",
+            "{} matches in {} files in {} ms{}",
+            report.matches,
+            report.files,
+            elapsed.as_millis(),
+            if report.truncated {
+                " (cut short at 10,000)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    fn search_store(self: &Rc<Self>, path: &Path) -> gio::ListStore {
+        if let Some(store) = self.search_stores.borrow().get(path) {
+            return store.clone();
+        }
+        gio::ListStore::new::<glib::BoxedAnyObject>()
+    }
+
+    fn build_search_factory(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let setup_weak = weak.clone();
+        let bind_weak = Rc::downgrade(self);
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, list_item| {
+            let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("gl-tree-row");
+            let text = gtk::Label::new(None);
+            text.add_css_class("gl-search-line");
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            text.set_ellipsize(pango::EllipsizeMode::End);
+            let count = gtk::Label::new(None);
+            count.add_css_class("gl-search-count");
+            row.append(&text);
+            row.append(&count);
+            list_item.set_child(Some(&row));
+            list_item.set_activatable(true);
+            list_item.set_selectable(true);
+
+            let weak_item = list_item.downgrade();
+            let weak = setup_weak.clone();
+            let click = gtk::GestureClick::new();
+            click.set_button(3);
+            click.connect_pressed(move |gesture, _, _, _| {
+                let (Some(sidebar), Some(list_item)) = (weak.upgrade(), weak_item.upgrade()) else {
+                    return;
+                };
+                // `search_list`'s model is a `TreeListModel` with passthrough
+                // off, so the list item is a `TreeListRow`; its `item()` is the
+                // `BoxedAnyObject` holding the `SearchRow`.
+                let Some(tree_row) = list_item
+                    .item()
+                    .and_then(|item| item.downcast::<gtk::TreeListRow>().ok())
+                else {
+                    return;
+                };
+                let Some(SearchRow::File { path, .. }) =
+                    tree_row.item().and_then(|item| search_row_of(&item))
+                else {
+                    return;
+                };
+                let Some(widget) = gesture.widget() else {
+                    return;
+                };
+                sidebar.search_context_menu(&path, &widget);
+            });
+            row.add_controller(click);
+        });
+        factory.connect_bind(move |_, list_item| {
+            let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(tree_row) = list_item
+                .item()
+                .and_then(|item| item.downcast::<gtk::TreeListRow>().ok())
+            else {
+                return;
+            };
+            let Some(row) = tree_row.item().and_then(|item| search_row_of(&item)) else {
+                return;
+            };
+            let Some(child) = list_item.child() else {
+                return;
+            };
+            let Some(boxed) = child.downcast_ref::<gtk::Box>() else {
+                return;
+            };
+            // A match row sits under its file row, indented like the tree's
+            // own children.
+            let scale = bind_weak
+                .upgrade()
+                .map(|sidebar| sidebar.scale.get())
+                .unwrap_or(1.0);
+            let indent = f64::from(tree_row.depth()) as i32 * scaled(GAP_M, scale);
+            boxed.set_margin_start(indent);
+            let mut text_label = None;
+            let mut count_label = None;
+            let mut index = 0;
+            let mut widget = boxed.first_child();
+            while let Some(current) = widget {
+                let next = current.next_sibling();
+                match index {
+                    0 => text_label = current.downcast::<gtk::Label>().ok(),
+                    1 => count_label = current.downcast::<gtk::Label>().ok(),
+                    _ => {}
+                }
+                index += 1;
+                widget = next;
+            }
+            match row {
+                SearchRow::File {
+                    relative, count, ..
+                } => {
+                    crate::log_verbose!("search", "bound {relative}");
+                    if let Some(label) = &text_label {
+                        label.set_text(&relative);
+                        label.set_attributes(None);
+                        label.set_tooltip_text(None);
+                        label.remove_css_class("gl-search-hit-line");
+                    }
+                    if let Some(label) = &count_label {
+                        label.set_text(&count.to_string());
+                        label.set_visible(true);
+                    }
+                }
+                SearchRow::Match {
+                    relative,
+                    line,
+                    text,
+                    start,
+                    end,
+                    ..
+                } => {
+                    let prefix = format!("{line}: ");
+                    let shown = search::shown_line(&text, start, end);
+                    crate::log_verbose!("search", "bound {relative}:{line} {:?}", shown.text);
+                    if let Some(label) = &text_label {
+                        let full = format!("{prefix}{}", shown.text);
+                        let prefix_chars = prefix.chars().count() as u32;
+                        label.set_text(&full);
+                        label.set_attributes(
+                            match_attributes(
+                                label,
+                                &full,
+                                prefix_chars + shown.start,
+                                prefix_chars + shown.end,
+                            )
+                            .as_ref(),
+                        );
+                        label.set_tooltip_text(Some(&search::tooltip_line(&text)));
+                        label.add_css_class("gl-search-hit-line");
+                    }
+                    if let Some(label) = &count_label {
+                        label.set_visible(false);
+                    }
+                }
+            }
+        });
+        self.search_list.set_factory(Some(&factory));
+    }
+
+    fn activate_search(self: &Rc<Self>, position: u32) {
+        let Some(tree_row) = self.search_model.row(position) else {
+            return;
+        };
+        let Some(row) = tree_row.item().and_then(|item| search_row_of(&item)) else {
+            return;
+        };
+        match row {
+            SearchRow::File { .. } => {
+                tree_row.set_expanded(!tree_row.is_expanded());
+            }
+            SearchRow::Match {
+                path,
+                line,
+                start,
+                end,
+                ..
+            } => {
+                if let Some(ui) = self.ui.borrow().upgrade() {
+                    ui.open_match_at(&path, line, start, end);
+                }
+            }
+        }
+    }
+
+    /// F8 / Shift+F8: step through matches in search order, wrapping.
+    pub fn search_step(self: &Rc<Self>, forward: bool) {
+        let hits = self.search_hits.borrow();
+        if hits.is_empty() {
+            return;
+        }
+        let count = hits.len();
+        let next = match self.search_current.get() {
+            Some(current) => {
+                if forward {
+                    (current + 1) % count
+                } else {
+                    (current + count - 1) % count
+                }
+            }
+            None if forward => 0,
+            None => count - 1,
+        };
+        let hit = hits[next].clone();
+        drop(hits);
+        self.search_current.set(Some(next));
+        if let Some(ui) = self.ui.borrow().upgrade() {
+            ui.open_match_at(&hit.path, hit.line, hit.start, hit.end);
+        }
+        self.select_search_hit(&hit);
+        crate::log_verbose!(
+            "search",
+            "result {} of {}: {}:{}",
+            next + 1,
+            count,
+            hit.relative,
+            hit.line
+        );
+    }
+
+    fn select_search_hit(&self, hit: &SearchHit) {
+        let count = self.search_model.n_items();
+        for index in 0..count {
+            let Some(row) = self.search_model.row(index) else {
+                continue;
+            };
+            let Some(SearchRow::Match {
+                path, line, start, ..
+            }) = row.item().and_then(|item| search_row_of(&item))
+            else {
+                continue;
+            };
+            if path == hit.path && line == hit.line && start == hit.start {
+                self.search_selection.set_selected(index);
+                self.search_list
+                    .scroll_to(index, gtk::ListScrollFlags::FOCUS, None);
+                return;
             }
         }
     }
@@ -475,6 +1490,7 @@ impl Sidebar {
     /// The panel's rest state: contents hidden in the strip, no outline, and
     /// the button at its expanded or strip inset.
     pub fn set_rest(self: &Rc<Self>, collapsed: bool) {
+        self.collapsed.set(collapsed);
         self.root.remove_css_class("gl-anim");
         self.clip.set_visible(!collapsed);
         self.outline.set_visible(false);
@@ -497,7 +1513,7 @@ impl Sidebar {
         self.root.set_width_request(if collapsed {
             sidebar_layout::strip_width(scale)
         } else {
-            scaled(crate::look::tokens::SIDEBAR_MIN, scale)
+            self.minimum.get()
         });
     }
 
@@ -574,6 +1590,9 @@ impl Sidebar {
             if !row.is_expanded() {
                 row.set_expanded(true);
             }
+            // A row that is not bound gets no `notify::expanded`, so do the
+            // bookkeeping here too. It is safe to call twice.
+            self.set_folder_expanded(&ancestors[index], true);
             if index + 1 < ancestors.len() && self.visible_row(&ancestors[index + 1]).is_none() {
                 self.retry_reveal(target, ancestors, index, tries);
                 return;
@@ -813,27 +1832,15 @@ impl Sidebar {
                     });
                 }
                 if row.is_expanded() {
-                    sidebar.expanded.borrow_mut().insert(path.clone());
-                    sidebar.monitor_dir(&path);
-                    // `child_store` already started the first read.
-                    if !sidebar.fresh.borrow_mut().remove(&path) {
-                        sidebar.refresh_dir(&path);
-                    }
+                    sidebar.set_folder_expanded(&path, true);
                 } else {
-                    sidebar.expanded.borrow_mut().remove(&path);
-                    sidebar.drop_monitor(&path);
+                    sidebar.set_folder_expanded(&path, false);
                 }
             });
             *expanded_slot.borrow_mut() = Some(handler);
 
             if entry.is_dir {
-                if row.is_expanded() {
-                    sidebar.expanded.borrow_mut().insert(entry.path.clone());
-                    sidebar.monitor_dir(&entry.path);
-                } else {
-                    sidebar.expanded.borrow_mut().remove(&entry.path);
-                    sidebar.drop_monitor(&entry.path);
-                }
+                sidebar.set_folder_expanded(&entry.path, row.is_expanded());
             }
         });
 
@@ -1068,6 +2075,44 @@ impl Sidebar {
         popover.popup();
     }
 
+    /// The Search page's file-row menu: Open, Copy Path and Show in Files,
+    /// using the same `tree.*` commands as the project tree.
+    fn search_context_menu(self: &Rc<Self>, path: &Path, anchor: &gtk::Widget) {
+        let Some(ui) = self.ui.borrow().upgrade() else {
+            return;
+        };
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+        let path = path.to_string_lossy().into_owned();
+        menu.append(&sidebar_menu_item(
+            &ui,
+            &popover,
+            "Open",
+            Invocation::new("tree.open").arg("path", path.clone()),
+            None,
+        ));
+        menu.append(&sidebar_menu_item(
+            &ui,
+            &popover,
+            "Copy Path",
+            Invocation::new("tree.copy-path").arg("path", path.clone()),
+            None,
+        ));
+        menu.append(&sidebar_menu_item(
+            &ui,
+            &popover,
+            "Show in Files",
+            Invocation::new("tree.show-in-files").arg("path", path),
+            None,
+        ));
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
     fn child_store(self: &Rc<Self>, path: &Path) -> gio::ListStore {
         if let Some(store) = self.stores.borrow().get(path) {
             return store.clone();
@@ -1155,6 +2200,38 @@ impl Sidebar {
         }
     }
 
+    /// One place for expand and collapse bookkeeping. The row's handler, the
+    /// bind, and reveal all call it, and calling it twice is harmless.
+    ///
+    /// Collapsing a folder drops the monitors of every expanded folder below
+    /// it and forgets them, but keeps their stores: re-expanding is then a
+    /// cheap merge.
+    fn set_folder_expanded(self: &Rc<Self>, path: &Path, expanded: bool) {
+        if expanded {
+            if self.expanded.borrow().contains(path) {
+                return;
+            }
+            self.expanded.borrow_mut().insert(path.to_path_buf());
+            self.monitor_dir(path);
+            // `child_store` already started the first read.
+            if !self.fresh.borrow_mut().remove(path) {
+                self.refresh_dir(path);
+            }
+            return;
+        }
+        let below: Vec<PathBuf> = self
+            .expanded
+            .borrow()
+            .iter()
+            .filter(|key| key.as_path() == path || key.starts_with(path))
+            .cloned()
+            .collect();
+        for key in below {
+            self.expanded.borrow_mut().remove(&key);
+            self.drop_monitor(&key);
+        }
+    }
+
     fn monitor_dir(self: &Rc<Self>, directory: &Path) {
         if self.monitors.borrow().contains_key(directory) {
             return;
@@ -1178,6 +2255,9 @@ impl Sidebar {
             };
             let file_path = file.path();
             let other_path = other_file.and_then(|file| file.path());
+            if let Some(ui) = sidebar.ui.borrow().upgrade() {
+                ui.files_changed();
+            }
             let changed = [file_path.as_deref(), other_path.as_deref()]
                 .into_iter()
                 .flatten()
@@ -1266,6 +2346,78 @@ fn entry_of(object: &glib::Object) -> Option<Entry> {
         .downcast_ref::<glib::BoxedAnyObject>()
         .and_then(|boxed| boxed.try_borrow::<Entry>().ok())
         .map(|entry| entry.clone())
+}
+
+fn search_row_of(object: &glib::Object) -> Option<SearchRow> {
+    object
+        .downcast_ref::<glib::BoxedAnyObject>()
+        .and_then(|boxed| boxed.try_borrow::<SearchRow>().ok())
+        .map(|row| row.clone())
+}
+
+fn search_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::with_label(label);
+    button.add_css_class("gl-field-toggle");
+    button.set_tooltip_text(Some(tooltip));
+    button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+    button
+}
+
+/// Bold and accent the match's character range inside `{line}: {text}`. The
+/// accent is the theme's, looked up now; a stylesheet change is picked up on
+/// the next bind, like the rest of the list.
+///
+/// `start` and `end` are character offsets into `text`; Pango's attribute
+/// indices are byte offsets, so the builder converts them.
+///
+/// `style_context`/`lookup_color` are deprecated since GTK 4.10 but remain the
+/// only way to read a named theme colour in code; Pango attributes cannot name
+/// a CSS colour. The next bind after a theme change uses the new value.
+#[allow(deprecated)]
+fn match_attributes(
+    label: &gtk::Label,
+    text: &str,
+    start: u32,
+    end: u32,
+) -> Option<pango::AttrList> {
+    let accent = label
+        .style_context()
+        .lookup_color("accent_color")
+        .map(|accent| {
+            let channel = |value: f32| (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            (
+                channel(accent.red()),
+                channel(accent.green()),
+                channel(accent.blue()),
+            )
+        });
+    match_attributes_with(text, start, end, accent)
+}
+
+/// The widget-free half of [`match_attributes`], so the byte conversion can
+/// be tested without a GTK label.
+fn match_attributes_with(
+    text: &str,
+    start: u32,
+    end: u32,
+    accent: Option<(u16, u16, u16)>,
+) -> Option<pango::AttrList> {
+    let (start, end) = search::char_range_to_bytes(text, start, end);
+    if end <= start {
+        return None;
+    }
+    let list = pango::AttrList::new();
+    let mut weight = pango::AttrInt::new_weight(pango::Weight::Bold);
+    weight.set_start_index(start);
+    weight.set_end_index(end);
+    list.insert(weight);
+    if let Some((red, green, blue)) = accent {
+        let mut color = pango::AttrColor::new_foreground(red, green, blue);
+        color.set_start_index(start);
+        color.set_end_index(end);
+        list.insert(color);
+    }
+    Some(list)
 }
 
 /// What a folder reload must change. Rows present in both lists with the same
@@ -1555,5 +2707,124 @@ mod tests {
                 entry: entry("/p/thing", false, false)
             }]
         );
+    }
+
+    #[test]
+    fn match_attributes_use_byte_offsets_after_a_non_ascii_prefix() {
+        let full = "12: café needle";
+        let prefix = "12: ".chars().count() as u32;
+        let start = prefix + "café ".chars().count() as u32;
+        let end = start + "needle".chars().count() as u32;
+        let list = match_attributes_with(full, start, end, None).expect("attributes");
+        let attributes: Vec<pango::Attribute> = list
+            .iterator()
+            .into_iter()
+            .flat_map(|run| run.into_iter())
+            .collect();
+        let ints: Vec<&pango::AttrInt> = attributes
+            .iter()
+            .filter_map(|attribute| attribute.downcast_ref::<pango::AttrInt>())
+            .collect();
+        assert_eq!(ints.len(), 1);
+        // "12: " is four bytes; "café " is six bytes for five characters.
+        assert_eq!((ints[0].start_index(), ints[0].end_index()), (10, 16));
+    }
+
+    /// Every label below `root` with `class`, in widget-tree order. The list's
+    /// bound rows appear here only if the factory really ran.
+    fn labels_with_class(root: &impl IsA<gtk::Widget>, class: &str) -> Vec<gtk::Label> {
+        fn walk(widget: &gtk::Widget, class: &str, out: &mut Vec<gtk::Label>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                && label.has_css_class(class)
+                && !label.label().is_empty()
+            {
+                out.push(label.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                let next = current.next_sibling();
+                walk(&current, class, out);
+                child = next;
+            }
+        }
+        let mut out = Vec::new();
+        let root = root.clone().upcast::<gtk::Widget>();
+        walk(&root, class, &mut out);
+        out
+    }
+
+    /// Run the main loop until `done` or a short deadline, so a realised
+    /// `ListView` can allocate and bind its visible rows.
+    fn settle(done: impl Fn() -> bool) {
+        let context = glib::MainContext::ref_thread_default();
+        let deadline = Instant::now() + Duration::from_millis(2_000);
+        loop {
+            while context.pending() {
+                let _ = context.iteration(false);
+            }
+            if done() || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[gtk::test]
+    fn search_rows_bind_their_labels_and_match_attributes() {
+        let sidebar = Sidebar::new();
+        sidebar.set_scale(1.0);
+        sidebar.add_file_matches(FileMatches {
+            path: PathBuf::from("/p/src/notes.md"),
+            relative: "src/notes.md".to_string(),
+            matches: vec![gt_core::search::Match {
+                line: 1,
+                text: "café needle".to_string(),
+                start: 5,
+                end: 11,
+            }],
+        });
+        sidebar.add_file_matches(FileMatches {
+            path: PathBuf::from("/p/a.txt"),
+            relative: "a.txt".to_string(),
+            matches: vec![gt_core::search::Match {
+                line: 2,
+                text: "needle".to_string(),
+                start: 0,
+                end: 6,
+            }],
+        });
+        // The results page is hidden in a fresh sidebar; show it without a
+        // project so the list is allocated.
+        sidebar.pages.set_visible_child_name("search");
+        sidebar.search_pages.set_visible_child_name("results");
+
+        let window = gtk::Window::new();
+        window.set_default_size(600, 400);
+        window.set_child(Some(sidebar.widget()));
+        window.present();
+        settle(|| labels_with_class(sidebar.widget(), "gl-search-line").len() >= 4);
+
+        let labels = labels_with_class(sidebar.widget(), "gl-search-line");
+        assert_eq!(labels.len(), 4, "every row must be bound");
+        assert_eq!(labels[0].label(), "src/notes.md");
+        assert_eq!(labels[1].label(), "1: café needle");
+        assert_eq!(labels[2].label(), "a.txt");
+        assert_eq!(labels[3].label(), "2: needle");
+
+        let attributes: Vec<pango::Attribute> = labels[1]
+            .attributes()
+            .expect("the match is highlighted")
+            .iterator()
+            .into_iter()
+            .flat_map(|run| run.into_iter())
+            .collect();
+        let int = attributes
+            .iter()
+            .find_map(|attribute| attribute.downcast_ref::<pango::AttrInt>())
+            .expect("a weight attribute");
+        // Into "1: café needle", the match starts after "1: " (3 bytes) and
+        // "café " (6 bytes for five characters).
+        assert_eq!((int.start_index(), int.end_index()), (9, 15));
+        window.destroy();
     }
 }

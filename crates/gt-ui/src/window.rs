@@ -3,6 +3,7 @@
 //! the find bar, the file banner and the status bar.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -16,7 +17,8 @@ use crate::app::State;
 use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
-use crate::look::tokens::{DEFAULT_H, DEFAULT_W, SIDEBAR_MIN, scaled};
+use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
+use crate::quick_open::QuickOpen;
 use crate::root;
 use crate::sidebar::Sidebar;
 use crate::sidebar_layout;
@@ -85,6 +87,8 @@ struct Tab {
     snapshot: RefCell<Option<glib::SourceId>>,
     loading: Cell<bool>,
     suppress_monitor: Cell<bool>,
+    /// A selection to make once the file has loaded (a find-in-files row).
+    pending_match: RefCell<Option<(u32, u32, u32)>>,
     notice: Cell<Notice>,
     /// The file's contents have arrived; an unreadable or still-loading path
     /// must never be saved as an empty buffer.
@@ -196,6 +200,26 @@ impl Tab {
         // line 1 then sits a few pixels under the header. Scroll once more as
         // soon as the view is mapped and laid out.
         scroll_to_cursor_when_mapped(&self.view, &self.buffer);
+    }
+
+    /// Select a find-in-files match. `start` and `end` are character offsets
+    /// on the 1-based `line`, the same coordinates `gt-core`'s search reports.
+    fn select_match(&self, line: u32, start: u32, end: u32) {
+        let line = line.saturating_sub(1) as i32;
+        let start_iter = self
+            .buffer
+            .iter_at_line_offset(line, start as i32)
+            .or_else(|| self.buffer.iter_at_line(line));
+        let end_iter = self
+            .buffer
+            .iter_at_line_offset(line, end as i32)
+            .or_else(|| self.buffer.iter_at_line(line));
+        let (Some(mut start_iter), Some(end_iter)) = (start_iter, end_iter) else {
+            return;
+        };
+        self.buffer.select_range(&start_iter, &end_iter);
+        self.view
+            .scroll_to_iter(&mut start_iter, 0.2, true, 0.0, 0.3);
     }
 }
 
@@ -318,6 +342,7 @@ pub struct EditorWindow {
     state: Rc<State>,
     header: Rc<Header>,
     sidebar: Rc<Sidebar>,
+    quick: Rc<QuickOpen>,
     paned: gtk::Paned,
     project: RefCell<ProjectSlot>,
     sidebar_collapsed: Cell<bool>,
@@ -382,6 +407,10 @@ impl EditorWindow {
 
         let sidebar = Sidebar::new();
         sidebar.set_scale(scale);
+        window.set_size_request(
+            sidebar_layout::minimum_window_width(scale, sidebar.minimum_width()),
+            -1,
+        );
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.add_css_class("gl-body-paned");
         paned.set_resize_start_child(false);
@@ -391,10 +420,16 @@ impl EditorWindow {
         paned.set_start_child(Some(sidebar.widget()));
         paned.set_end_child(Some(&stack));
 
+        let quick = QuickOpen::new(scale);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&paned));
+        overlay.add_overlay(quick.backdrop());
+        overlay.add_overlay(quick.widget());
+
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("gl-body");
         body.set_vexpand(true);
-        body.append(&paned);
+        body.append(&overlay);
         root.append(&body);
 
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -446,6 +481,7 @@ impl EditorWindow {
             state: state.clone(),
             header: header.clone(),
             sidebar,
+            quick,
             paned,
             project: RefCell::new(ProjectSlot::default()),
             sidebar_collapsed: Cell::new(sidebar_collapsed),
@@ -523,6 +559,7 @@ impl EditorWindow {
         find.wire(&ui);
         banner.wire(&ui);
         ui.sidebar.wire(&ui);
+        ui.quick.wire(&ui);
         ui.sidebar.set_show_ignored(ui.state.config().show_ignored);
         ui.apply_sidebar_layout();
         let weak = Rc::downgrade(&ui);
@@ -552,6 +589,13 @@ impl EditorWindow {
             glib::Propagation::Proceed
         });
         ui.paned.add_controller(release);
+        let weak = Rc::downgrade(&ui);
+        ui.window
+            .connect_notify_local(Some("width"), move |window, _| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.quick.set_window_width(window.width());
+                }
+            });
 
         let recovered = state.take_recovery();
         if recovered.is_empty() {
@@ -739,11 +783,39 @@ impl EditorWindow {
     /// The scale changed: the stylesheet is regenerated once by `Look`; the
     /// blur's corner radius and the sidebar's widths are the per-window part.
     pub fn set_scale(self: &Rc<Self>, scale: f64) {
-        self.blur.borrow_mut().set_scale(scale);
         self.sidebar.set_scale(scale);
+        self.window.set_size_request(
+            sidebar_layout::minimum_window_width(scale, self.sidebar.minimum_width()),
+            -1,
+        );
+        self.blur.borrow_mut().set_scale(scale);
+        self.quick.set_scale(scale);
+        self.header.refresh(self);
         if self.sidebar_anim.borrow().is_some() {
             self.start_sidebar_animation();
         } else {
+            self.apply_sidebar_layout();
+        }
+    }
+
+    /// The interface text multiplier changed. The stylesheet is already
+    /// reloaded by `Look`; the tab labels need their character budget again,
+    /// and the sidebar must measure its pages and title at the new text size.
+    pub fn ui_text_changed(self: &Rc<Self>) {
+        self.header.refresh(self);
+        self.sidebar.log_page_widths();
+        self.quick.invalidate();
+    }
+
+    /// The sidebar measured a new minimum width. Apply it to the window's own
+    /// minimum and to the paned edge, without writing the saved width.
+    pub fn sidebar_minimum_changed(self: &Rc<Self>) {
+        let scale = self.state.scale();
+        self.window.set_size_request(
+            sidebar_layout::minimum_window_width(scale, self.sidebar.minimum_width()),
+            -1,
+        );
+        if self.sidebar_anim.borrow().is_none() {
             self.apply_sidebar_layout();
         }
     }
@@ -824,6 +896,7 @@ impl EditorWindow {
         }
         let show_ignored = self.state.config().show_ignored;
         self.sidebar.set_project(Some(root.clone()), show_ignored);
+        self.quick.set_project(Some(root.clone()));
         self.add_recent(&Some(root));
         self.apply_sidebar_layout();
     }
@@ -832,6 +905,7 @@ impl EditorWindow {
         let closed = self.project.borrow_mut().close();
         let show_ignored = self.state.config().show_ignored;
         self.sidebar.set_project(None, show_ignored);
+        self.quick.set_project(None);
         if let Some(project) = closed {
             crate::log!("project", "closed {}", project.root().display());
         }
@@ -874,7 +948,7 @@ impl EditorWindow {
 
     fn expanded_sidebar_px(&self) -> i32 {
         let design = self.sidebar_width.get().round().max(0.0) as u32;
-        sidebar_layout::expanded_width(design, self.state.scale())
+        sidebar_layout::expanded_width(design, self.state.scale(), self.sidebar.minimum_width())
     }
 
     fn start_sidebar_animation(self: &Rc<Self>) {
@@ -969,7 +1043,7 @@ impl EditorWindow {
         if position <= 0 {
             return;
         }
-        let minimum = scaled(SIDEBAR_MIN, scale);
+        let minimum = self.sidebar.minimum_width();
         if screen < minimum {
             self.applying_layout.set(true);
             self.paned
@@ -1015,9 +1089,33 @@ impl EditorWindow {
         }
     }
 
-    pub fn show_ignored_changed(&self) {
+    pub fn show_ignored_changed(self: &Rc<Self>) {
         self.sidebar
             .set_show_ignored(self.state.config().show_ignored);
+        self.quick.invalidate();
+    }
+
+    /// A tree monitor saw a create, delete or rename: the quick-open list may
+    /// no longer match the folder.
+    pub fn files_changed(self: &Rc<Self>) {
+        self.quick.invalidate();
+    }
+
+    pub fn quick_open(self: &Rc<Self>) {
+        self.quick.toggle();
+    }
+
+    /// Ctrl+Shift+F: expand the sidebar if needed, show Search, and fill the
+    /// field from the selection.
+    pub fn find_in_files(self: &Rc<Self>) {
+        if self.sidebar_collapsed.get() {
+            self.toggle_sidebar(true);
+        }
+        self.sidebar.find_in_files();
+    }
+
+    pub fn search_step(self: &Rc<Self>, forward: bool) {
+        self.sidebar.search_step(forward);
     }
 
     pub fn tree_open(self: &Rc<Self>, path: &Path) {
@@ -1389,6 +1487,36 @@ impl EditorWindow {
         self.tabs.borrow().get(active).cloned()
     }
 
+    /// Every open tab's path, in tab order. Untitled tabs have none.
+    pub fn tab_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| tab.path.borrow().clone())
+            .collect()
+    }
+
+    /// The text of every modified tab that has a path, for find in files:
+    /// unsaved edits are searched as the tab shows them, not as the disk has
+    /// them.
+    pub fn modified_buffers(&self) -> HashMap<PathBuf, String> {
+        let mut buffers = HashMap::new();
+        for tab in self.tabs.borrow().iter() {
+            if !tab.is_modified() {
+                continue;
+            }
+            let Some(path) = tab.path.borrow().clone() else {
+                continue;
+            };
+            let text = tab
+                .buffer
+                .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+                .to_string();
+            buffers.insert(path, text);
+        }
+        buffers
+    }
+
     pub fn current_language_id(&self) -> Option<String> {
         self.current_tab().and_then(|tab| tab.language_id())
     }
@@ -1434,6 +1562,32 @@ impl EditorWindow {
         line: Option<u32>,
         column: Option<u32>,
     ) -> Option<u64> {
+        let (tab, _) = self.open_tab_at(path, line, column)?;
+        Some(tab.id)
+    }
+
+    /// Open a find-in-files match: raise or load the file, then select the
+    /// match's character range on its 1-based line.
+    pub fn open_match_at(self: &Rc<Self>, path: &Path, line: u32, start: u32, end: u32) {
+        let Some((tab, created)) = self.open_tab_at(path, Some(line), None) else {
+            return;
+        };
+        if created {
+            // `load_file` is asynchronous; the completion applies this.
+            *tab.pending_match.borrow_mut() = Some((line, start, end));
+        } else {
+            tab.select_match(line, start, end);
+        }
+    }
+
+    /// The tab for `path`, loading it if needed. `created` says whether this
+    /// call made it (so the loader has not finished yet).
+    fn open_tab_at(
+        self: &Rc<Self>,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+    ) -> Option<(Rc<Tab>, bool)> {
         if let Some(index) = self
             .tabs
             .borrow()
@@ -1443,7 +1597,7 @@ impl EditorWindow {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
             tab.put_position(line, column);
-            return Some(tab.id);
+            return Some((tab, false));
         }
         let tab = match self.pristine_untitled() {
             Some(tab) => tab,
@@ -1459,7 +1613,7 @@ impl EditorWindow {
             None,
             position(line, column),
         );
-        Some(tab.id)
+        Some((tab, true))
     }
 
     /// Open an `admin://` path: normally when the user can read it, through
@@ -1524,17 +1678,21 @@ impl EditorWindow {
 
     /// A brand-new window has one empty untitled tab. The first file opened
     /// from the command line takes its place instead of leaving a blank tab.
+    /// A tab that is still loading, or has a load pending, is not pristine: a
+    /// second command-line file must not reuse the tab the first one took.
     fn pristine_untitled(&self) -> Option<Rc<Tab>> {
         let tabs = self.tabs.borrow();
         if tabs.len() != 1 {
             return None;
         }
         let tab = &tabs[0];
-        if tab.path.borrow().is_some()
-            || tab.loaded.get()
-            || tab.buffer.is_modified()
-            || tab.buffer.char_count() != 0
-        {
+        if !untitled_is_pristine(
+            tab.path.borrow().is_some(),
+            tab.loading.get(),
+            tab.loaded.get(),
+            tab.buffer.is_modified(),
+            tab.buffer.char_count(),
+        ) {
             return None;
         }
         Some(tab.clone())
@@ -2254,6 +2412,7 @@ impl EditorWindow {
             snapshot: RefCell::new(None),
             loading: Cell::new(false),
             suppress_monitor: Cell::new(false),
+            pending_match: RefCell::new(None),
             notice: Cell::new(Notice::None),
             loaded: Cell::new(false),
             generated: Cell::new(false),
@@ -2365,6 +2524,9 @@ impl EditorWindow {
             crate::log_verbose!("file", "ignored a concurrent load of {}", file.uri());
             return;
         }
+        // A match selection belongs to the load that asked for it; a fresh
+        // load of this tab must not apply an old one.
+        tab.pending_match.borrow_mut().take();
         if let Some(charset) = encoding {
             if let Some(path) = file.path() {
                 self.load_with_encoding(tab, &path, charset, restore.unwrap_or((0, 0)));
@@ -2556,6 +2718,9 @@ impl EditorWindow {
         } else {
             tab.put_cursor(0, 0);
         }
+        if let Some((line, start, end)) = tab.pending_match.borrow_mut().take() {
+            tab.select_match(line, start, end);
+        }
         crate::log!(
             "admin",
             "loaded {} ({}, {}) through the helper",
@@ -2641,6 +2806,9 @@ impl EditorWindow {
         self.sync_vim();
         if let Some((line, column)) = restore {
             tab.put_cursor(line, column);
+        }
+        if let Some((line, start, end)) = tab.pending_match.borrow_mut().take() {
+            tab.select_match(line, start, end);
         }
         let current = self.current_path();
         self.sidebar.highlight_path(current.as_deref());
@@ -3372,6 +3540,19 @@ fn banner_button(label: &str) -> gtk::Button {
 
 /// A 1-based command-line position as the buffer's 0-based line and column.
 /// A line alone starts at the beginning of that line.
+/// Whether one empty untitled tab may be reused for the next file. A tab with
+/// a load in flight is not pristine: `gimbal-text a.txt b.txt` must make two
+/// tabs, not send both opens to the same one.
+fn untitled_is_pristine(
+    has_path: bool,
+    loading: bool,
+    loaded: bool,
+    modified: bool,
+    char_count: i32,
+) -> bool {
+    !has_path && !loading && !loaded && !modified && char_count == 0
+}
+
 fn position(line: Option<u32>, column: Option<u32>) -> Option<(i32, i32)> {
     let line = i32::try_from(line?.saturating_sub(1)).unwrap_or(i32::MAX);
     let column = column.map_or(0, |column| {
@@ -3429,6 +3610,16 @@ fn language_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_with_a_load_in_flight_is_not_pristine() {
+        assert!(untitled_is_pristine(false, false, false, false, 0));
+        assert!(!untitled_is_pristine(false, true, false, false, 0));
+        assert!(!untitled_is_pristine(false, false, true, false, 0));
+        assert!(!untitled_is_pristine(true, false, false, false, 0));
+        assert!(!untitled_is_pristine(false, false, false, true, 0));
+        assert!(!untitled_is_pristine(false, false, false, false, 3));
+    }
 
     #[test]
     fn a_command_line_position_becomes_a_zero_based_line_and_column() {

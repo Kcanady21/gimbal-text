@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
 
 pub const MIN_SCALE: f64 = 0.50;
-pub const MAX_SCALE: f64 = 1.00;
+/// The same cap as Gimbal Files' `MAX_SCALE_HUNDREDTHS = 200`.
+pub const MAX_SCALE: f64 = 2.00;
 pub const DEFAULT_SCALE: f64 = 1.00;
 pub const MIN_OPACITY: f64 = 0.50;
 pub const MAX_OPACITY: f64 = 1.00;
@@ -20,6 +21,12 @@ pub const DEFAULT_OPACITY: f64 = 0.85;
 pub const MIN_EDITOR_ZOOM: f64 = 0.50;
 pub const MAX_EDITOR_ZOOM: f64 = 4.00;
 pub const DEFAULT_EDITOR_ZOOM: f64 = 1.00;
+
+/// The interface's text multiplier, separate from the interface scale. It
+/// changes UI text only, never the editor's own zoom or the non-text sizes.
+pub const MIN_UI_TEXT_SIZE: f64 = 0.75;
+pub const MAX_UI_TEXT_SIZE: f64 = 2.00;
+pub const DEFAULT_UI_TEXT_SIZE: f64 = 1.00;
 
 pub const DEFAULT_TAB_WIDTH: u32 = 4;
 pub const MAX_TAB_WIDTH: u32 = 16;
@@ -59,9 +66,14 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("edit.replace", &["<Control>h"]),
     ("edit.find-next", &["<Control>g"]),
     ("edit.find-previous", &["<Control><Shift>g"]),
+    ("search.quick-open", &["<Control>p"]),
+    ("search.find-in-files", &["<Control><Shift>f"]),
+    ("search.next-result", &["F8"]),
+    ("search.previous-result", &["<Shift>F8"]),
     ("view.goto-line", &["<Control>i"]),
     ("view.sidebar", &["F9"]),
     ("view.focus-sidebar", &["<Control><Shift>e"]),
+    ("view.word-wrap", &["<Alt>z"]),
     (
         "view.text-zoom-in",
         &["<Control>equal", "<Control>plus", "<Control>KP_Add"],
@@ -75,8 +87,11 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// The interface scale, 0.50–1.00.
+    /// The interface scale, 0.50–2.00.
     pub scale: f64,
+    /// The interface text multiplier, 0.75–2.00. It multiplies the UI text
+    /// tokens after the scale and leaves the editor's own zoom alone.
+    pub ui_text_size: f64,
     /// The window opacity, 0.50–1.00.
     pub opacity: f64,
     /// A UI font override; `None` follows the desktop.
@@ -121,6 +136,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scale: DEFAULT_SCALE,
+            ui_text_size: DEFAULT_UI_TEXT_SIZE,
             opacity: DEFAULT_OPACITY,
             font: None,
             editor_font: None,
@@ -269,6 +285,16 @@ pub fn parse(text: &str) -> Loaded {
                     MIN_SCALE,
                     MAX_SCALE,
                     DEFAULT_SCALE,
+                    &mut loaded.warnings,
+                );
+            }
+            "ui_text_size" => {
+                loaded.config.ui_text_size = number(
+                    key,
+                    item,
+                    MIN_UI_TEXT_SIZE,
+                    MAX_UI_TEXT_SIZE,
+                    DEFAULT_UI_TEXT_SIZE,
                     &mut loaded.warnings,
                 );
             }
@@ -646,6 +672,10 @@ pub fn write_scale(path: &Path, scale: f64) -> std::io::Result<()> {
     write_key(path, "scale", toml_edit::value(scale))
 }
 
+pub fn write_ui_text_size(path: &Path, size: f64) -> std::io::Result<()> {
+    write_key(path, "ui_text_size", toml_edit::value(size))
+}
+
 pub fn write_editor_zoom(path: &Path, zoom: f64) -> std::io::Result<()> {
     write_key(path, "editor_zoom", toml_edit::value(zoom))
 }
@@ -683,6 +713,7 @@ mod tests {
     fn the_defaults_are_the_briefs_values() {
         let config = Config::default();
         assert_eq!(config.scale, 1.00);
+        assert_eq!(config.ui_text_size, 1.00);
         assert_eq!(config.opacity, 0.85);
         assert!(config.font.is_none());
         assert!(config.editor_font.is_none());
@@ -758,6 +789,14 @@ mod tests {
         }
         assert_eq!(owner.get("f9"), Some(&"view.sidebar"));
         assert_eq!(owner.get("<control><shift>e"), Some(&"view.focus-sidebar"));
+        assert_eq!(owner.get("<control>p"), Some(&"search.quick-open"));
+        assert_eq!(
+            owner.get("<control><shift>f"),
+            Some(&"search.find-in-files")
+        );
+        assert_eq!(owner.get("f8"), Some(&"search.next-result"));
+        assert_eq!(owner.get("<shift>f8"), Some(&"search.previous-result"));
+        assert_eq!(owner.get("<alt>z"), Some(&"view.word-wrap"));
     }
 
     #[test]
@@ -794,6 +833,7 @@ mod tests {
         let loaded = parse(
             r#"
             scale = 0.8
+            ui_text_size = 1.25
             opacity = 0.6
             font = "Fira Sans"
             editor_font = "Iosevka"
@@ -823,6 +863,7 @@ mod tests {
         );
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.config.scale, 0.8);
+        assert_eq!(loaded.config.ui_text_size, 1.25);
         assert_eq!(loaded.config.opacity, 0.6);
         assert_eq!(loaded.config.font.as_deref(), Some("Fira Sans"));
         assert_eq!(loaded.config.editor_font.as_deref(), Some("Iosevka"));
@@ -870,20 +911,27 @@ mod tests {
 
     #[test]
     fn integers_are_numbers_and_the_bounds_are_inclusive() {
-        let loaded = parse("scale = 1\nopacity = 1\n");
+        let loaded = parse("scale = 1\nopacity = 1\nui_text_size = 1\n");
         assert_eq!(loaded.config.scale, 1.0);
         assert_eq!(loaded.config.opacity, 1.0);
-        let loaded = parse("scale = 0.5\nopacity = 0.5\n");
+        assert_eq!(loaded.config.ui_text_size, 1.0);
+        let loaded = parse("scale = 0.5\nopacity = 0.5\nui_text_size = 0.75\n");
         assert_eq!(loaded.config.scale, 0.5);
         assert_eq!(loaded.config.opacity, 0.5);
+        assert_eq!(loaded.config.ui_text_size, 0.75);
+        let loaded = parse("scale = 2\nui_text_size = 2\n");
+        assert_eq!(loaded.config.scale, 2.0);
+        assert_eq!(loaded.config.ui_text_size, 2.0);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
 
     #[test]
     fn out_of_range_values_fall_back_and_warn() {
         for (text, key) in [
-            ("scale = 1.5", "scale"),
+            ("scale = 2.5", "scale"),
             ("scale = 0.2", "scale"),
+            ("ui_text_size = 2.5", "ui_text_size"),
+            ("ui_text_size = 0.5", "ui_text_size"),
             ("opacity = 2", "opacity"),
             ("opacity = 0.1", "opacity"),
             ("editor_zoom = 0.1", "editor_zoom"),
@@ -899,6 +947,7 @@ mod tests {
             let defaults = Config::default();
             assert_eq!(loaded.config.scale, defaults.scale);
             assert_eq!(loaded.config.opacity, defaults.opacity);
+            assert_eq!(loaded.config.ui_text_size, defaults.ui_text_size);
             assert_eq!(loaded.config.editor_zoom, defaults.editor_zoom);
             assert_eq!(loaded.config.tab_width, defaults.tab_width);
             assert_eq!(loaded.config.sidebar_width, defaults.sidebar_width);
@@ -1001,6 +1050,7 @@ mod tests {
         )
         .unwrap();
         write_scale(&path, 0.8).unwrap();
+        write_ui_text_size(&path, 1.3).unwrap();
         write_editor_zoom(&path, 1.2).unwrap();
         write_bool(&path, "vim_mode", true).unwrap();
         write_string(&path, "color_scheme", "Adwaita").unwrap();
@@ -1015,6 +1065,7 @@ mod tests {
         );
         let loaded = load(Some(&path));
         assert_eq!(loaded.config.scale, 0.8);
+        assert_eq!(loaded.config.ui_text_size, 1.3);
         assert_eq!(loaded.config.editor_zoom, 1.2);
         assert!(loaded.config.vim_mode);
         assert_eq!(loaded.config.color_scheme, "Adwaita");

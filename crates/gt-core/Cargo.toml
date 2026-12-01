@@ -13,6 +13,11 @@ toml_edit.workspace = true
 ec4rs.workspace = true
 rustix.workspace = true
 ignore.workspace = true
+async-channel.workspace = true
+nucleo-matcher.workspace = true
+grep-searcher.workspace = true
+grep-regex.workspace = true
+grep-matcher.workspace = true
 
 [lints]
 workspace = true

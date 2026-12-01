@@ -20,4 +20,7 @@ pub mod format;
 pub mod ignored;
 pub mod paths;
 pub mod project;
+pub mod quick_open;
 pub mod recovery;
+pub mod search;
+pub mod walk;

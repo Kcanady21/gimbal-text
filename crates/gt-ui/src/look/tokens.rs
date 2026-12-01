@@ -29,11 +29,20 @@ pub const RADIUS_ICON: f64 = 4.0;
 pub const DIR_ROW_H: f64 = 32.0;
 pub const SIDEBAR_W: f64 = 348.0;
 pub const SIDEBAR_MIN: f64 = 300.0;
+/// The editor keeps at least this much design width beside the sidebar, so
+/// the window's minimum size never leaves a pane with nothing to show.
+pub const EDITOR_MIN_W: f64 = 320.0;
 
 // The header's controls.
 pub const PILL_W: f64 = 270.0;
 pub const DEFAULT_W: i32 = 2560;
 pub const DEFAULT_H: i32 = 1440;
+
+/// The quick-open panel's width, in design pixels. Wide enough for a deep
+/// path, narrow enough to leave the window visible around it.
+pub const QUICK_W: f64 = 720.0;
+/// The tallest the quick-open result list grows before it scrolls.
+pub const QUICK_MAX_H: f64 = 320.0;
 
 // Type.
 pub const TEXT_TITLE: f64 = 32.0;
@@ -84,6 +93,27 @@ pub fn scaled(token: f64, scale: f64) -> i32 {
     if token > 0.0 { value.max(1) } else { value }
 }
 
+/// One `TEXT_*` token's final pixel size: token × scale × `ui_text_size`.
+/// `TEXT_EDITOR` never goes through this function; the editor keeps its own
+/// `editor_zoom`.
+pub fn ui_text_px(token: f64, scale: f64, ui_text_size: f64) -> i32 {
+    scaled(token * ui_text_size, scale)
+}
+
+/// The height a line of `text_px` needs, including ascenders and descenders.
+/// Pango's line box is font-dependent; 1.35 em is a safe fit for the desktop's
+/// sans family and is only ever used as a minimum, so a taller face grows
+/// naturally.
+pub fn text_line(text_px: i32) -> i32 {
+    ((f64::from(text_px) * 1.35).ceil() as i32).max(text_px)
+}
+
+/// A row, pill or button's minimum height: its design height at this scale,
+/// or one line of its grown text, whichever is taller.
+pub fn row_height(design_px: i32, text_px: i32) -> i32 {
+    design_px.max(text_line(text_px))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +124,20 @@ mod tests {
         assert_eq!(scaled(LINE_HAIR, 0.5), 1);
         assert_eq!(scaled(GAP_2XL, 1.0), 40);
         assert_eq!(scaled(0.0, 1.0), 0);
+    }
+
+    #[test]
+    fn ui_text_is_token_times_scale_times_its_own_size() {
+        assert_eq!(ui_text_px(TEXT_ROW, 1.0, 1.0), 20);
+        assert_eq!(ui_text_px(TEXT_ROW, 1.0, 2.0), 40);
+        assert_eq!(ui_text_px(TEXT_ROW, 2.0, 1.0), 40);
+        assert_eq!(ui_text_px(TEXT_ROW, 0.5, 0.75), 8);
+        // The editor's token is not part of the UI multiplier's arithmetic.
+        assert_eq!(ui_text_px(TEXT_EDITOR, 1.0, 2.0), 32);
+        assert_eq!(text_line(20), 27);
+        assert_eq!(row_height(32, 20), 32);
+        assert_eq!(row_height(32, 40), 54);
+        assert!(row_height(32, 40) > 40, "descenders must not be cut off");
     }
 
     #[test]

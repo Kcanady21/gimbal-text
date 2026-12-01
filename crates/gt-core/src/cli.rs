@@ -167,7 +167,10 @@ fn plus_line(value: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-fn split_position(
+/// Split `FILE[:LINE[:COL]]` into its path and 1-based position, using `exists`
+/// to leave a real name that contains a colon whole. The command line and
+/// quick open share these rules.
+pub fn split_position(
     argument: &OsStr,
     exists: &impl Fn(&Path) -> bool,
 ) -> Result<(PathBuf, Option<u32>, Option<u32>), Error> {

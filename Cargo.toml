@@ -31,6 +31,21 @@ ec4rs = "=1.2.0"
 # same matching rules git uses for .gitignore files, including nested ones and
 # negations; writing a partial matcher by hand would get those wrong.
 ignore = "=0.4.33"
+# async-channel 2.5.0 (MIT/Apache-2.0) wakes the GTK main loop from the walker,
+# search and ranking threads. glib 0.22 no longer has MainContext::channel.
+async-channel = "=2.5.0"
+# nucleo-matcher 0.3.1 is Helix's fuzzy matcher (MPL-2.0). M2b's quick open
+# needs its scoring and matched positions; a hand-written matcher would be
+# slower and worse. MPL-2.0 is file-level copyleft and GPL-compatible.
+nucleo-matcher = "=0.3.1"
+# grep-searcher 0.1.17 and grep-regex 0.1.14 (MIT/Unlicense) are ripgrep's
+# line searcher and its regex matcher, the same family as `ignore`. They bring
+# binary detection, submatch offsets and memory-mapped reads for free.
+grep-searcher = "=0.1.17"
+grep-regex = "=0.1.14"
+# grep-matcher 0.1.9 is the Matcher trait those two speak. 0.1.10 needs Rust
+# 1.96 and this workspace is on 1.95; both accept ^0.1.8, so 0.1.9 pins.
+grep-matcher = "=0.1.9"
 gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }

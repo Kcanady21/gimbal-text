@@ -7,6 +7,7 @@ mod header;
 mod log;
 mod look;
 mod platform;
+mod quick_open;
 mod root;
 mod sidebar;
 mod sidebar_layout;

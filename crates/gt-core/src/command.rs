@@ -314,6 +314,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.ui-text-larger",
+        summary: "Increase the interface's text size by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.ui-text-smaller",
+        summary: "Decrease the interface's text size by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.ui-text-reset",
+        summary: "Reset the interface's text size to 1.00.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.text-zoom-in",
         summary: "Increase the editor's text size.",
         args: &[],
@@ -375,6 +390,26 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "view.vim-mode",
         summary: "Toggle Vim mode.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.quick-open",
+        summary: "Find a project file by name and open it.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.find-in-files",
+        summary: "Search every file in the project.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.next-result",
+        summary: "Open the next find-in-files result.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.previous-result",
+        summary: "Open the previous find-in-files result.",
         args: &[],
     },
     CommandSpec {
@@ -801,6 +836,18 @@ mod tests {
         ] {
             validate(&Invocation::new(name).arg("path", "/tmp/work/a.txt"))
                 .unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+
+    #[test]
+    fn the_project_search_commands_validate() {
+        for name in [
+            "search.quick-open",
+            "search.find-in-files",
+            "search.next-result",
+            "search.previous-result",
+        ] {
+            validate(&Invocation::new(name)).unwrap_or_else(|error| panic!("{error}"));
         }
     }
 
