@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Template for scripts/build-deb.sh. @MAINTAINER@ and @HOMEPAGE@ are filled in
+# from the environment and the workspace manifest; dpkg-gencontrol adds the
+# version, the shlibdeps Depends and Installed-Size.
+Source: gimbal-text
+Section: editors
+Priority: optional
+Maintainer: @MAINTAINER@
+Homepage: @HOMEPAGE@
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: gimbal-text
+Section: editors
+Priority: optional
+Architecture: amd64
+# pkexec is a program, not a shared library, so dpkg-shlibdeps cannot see it.
+# The polkit action is in /usr/share/polkit-1/actions and binds the helper in
+# /usr/libexec/gimbal-text-save-root.
+Depends: ${shlibs:Depends}, pkexec
+Description: text and code editor for Wayland
+ Gimbal Text is a GTK 4, libadwaita and GtkSourceView text and code editor
+ for Wayland. It has tabs, crash recovery, syntax highlighting, search and
+ replace, spell check and a command registry. Root-owned files are saved
+ through a small pkexec helper after a polkit prompt.

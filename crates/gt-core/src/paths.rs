@@ -18,9 +18,20 @@ use rustix::fs::{Access, access};
 /// The store NixOS generates files into.
 pub const NIX_STORE: &str = "/nix/store";
 
-/// Where the installed root-save helper lives. `packaging/` installs it here
-/// and the polkit action's `exec.path` annotation names the same path.
-pub const SAVE_ROOT_PATH: &str = "/usr/libexec/gimbal-text-save-root";
+/// The path the `.deb` installs the root-save helper at, and the path the
+/// shipped polkit action binds through `org.freedesktop.policykit.exec.path`.
+pub const SAVE_ROOT_DEFAULT: &str = "/usr/libexec/gimbal-text-save-root";
+
+/// Where this build looks for the installed root-save helper.
+///
+/// A Nix build sets `GIMBAL_TEXT_SAVE_ROOT_PATH` to the helper's store path
+/// (`flake.nix`); every other build uses [`SAVE_ROOT_DEFAULT`]. `gt-ui` reads
+/// this value, never the environment, so a release build cannot be pointed at
+/// a user-writable helper.
+pub const SAVE_ROOT_PATH: &str = match option_env!("GIMBAL_TEXT_SAVE_ROOT_PATH") {
+    Some(path) => path,
+    None => SAVE_ROOT_DEFAULT,
+};
 
 /// Gimbal OS keeps the user's Nix configuration here. When it exists, the
 /// generated-file banner points at it.
@@ -373,6 +384,22 @@ mod tests {
             path.as_os_str().as_encoded_bytes(),
             b"/tmp/nonutf8-\xff.txt"
         );
+    }
+
+    #[test]
+    fn the_shipped_policy_binds_the_default_helper_path() {
+        const POLICY: &str =
+            include_str!("../../../packaging/io.github.kcanady21.GimbalText.policy");
+        let marker = "<annotate key=\"org.freedesktop.policykit.exec.path\">";
+        let start = POLICY.find(marker).expect("the policy has an exec.path") + marker.len();
+        let end = start
+            + POLICY[start..]
+                .find("</annotate>")
+                .expect("the exec.path annotation is closed");
+        assert_eq!(&POLICY[start..end], SAVE_ROOT_DEFAULT);
+        if option_env!("GIMBAL_TEXT_SAVE_ROOT_PATH").is_none() {
+            assert_eq!(SAVE_ROOT_PATH, SAVE_ROOT_DEFAULT);
+        }
     }
 
     #[test]

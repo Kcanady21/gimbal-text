@@ -1,0 +1,54 @@
+Apply after the first Gimbal Text release that carries this flake (the tag is
+written as v0.1.0 below; replace it with the real M1 tag). Then run
+
+  nix flake update gimbal-text
+
+and include the regenerated flake.lock. The patch is against gimbal-nix main
+at the M1f handoff (Nov 30).
+
+gimbal-nix does not install GNOME Text Editor today: Mango + Noctalia has no
+GNOME desktop module. The patch still adds the exclusion so a future GNOME
+module cannot bring it back, and makes Gimbal Text the default for its MIME
+types through the flake's NixOS module. The module uses lib.mkDefault, so the
+explicit mappings in desktop/files.nix (for example text/html -> zen) win.
+
+--- a/flake.nix
++++ b/flake.nix
+@@ -27,12 +27,19 @@
+     url = "github:Kcanady21/gimbal-files/v0.2.0";
+     inputs.nixpkgs.follows = "nixpkgs";
+   };
++  # Gimbal Text is built from source too. Replace v0.1.0 with the first
++  # release tag that carries flake.nix, then run
++  # `nix flake update gimbal-text` and deploy.
++  inputs.gimbal-text = {
++    url = "github:Kcanady21/gimbal-text/v0.1.0";
++    inputs.nixpkgs.follows = "nixpkgs";
++  };
+   # Handoff 07 L7: Framework 13 hardware profiles.
+   inputs.nixos-hardware = {
+     url = "github:NixOS/nixos-hardware";
+     inputs.nixpkgs.follows = "nixpkgs";
+   };
+-  outputs = { self, nixpkgs, nixpkgs-unstable, home-manager, mango, gimbal-session, gimbal-files, nixos-hardware, ... }:
++  outputs = { self, nixpkgs, nixpkgs-unstable, home-manager, mango, gimbal-session, gimbal-files, gimbal-text, nixos-hardware, ... }:
+     let
+       system = "x86_64-linux";
+       rollingPkgs = nixpkgs-unstable.legacyPackages.${system};
+@@ -84,6 +91,16 @@
+         (import ./desktop/files.nix {
+           gimbalFiles = gimbal-files.packages.${system}.gimbal-files;
+         })
++        # Gimbal Text replaces GNOME Text Editor. The module installs the
++        # package, enables its polkit action and makes it the default for its
++        # MIME types (text/plain, Markdown, Nix and the source/config types in
++        # packaging/io.github.kcanady21.GimbalText.desktop).
++        gimbal-text.nixosModules.default
++        { programs.gimbal-text.enable = true; }
++        # The GNOME desktop module in nixpkgs includes GNOME Text Editor; it
++        # is not installed today, but keep it out if a future module pulls it
++        # in.
++        ({ pkgs, ... }: { environment.gnome.excludePackages = [ pkgs.gnome-text-editor ]; })
+         ./storage.nix
+         ./swap.nix
+         ./laptop.nix

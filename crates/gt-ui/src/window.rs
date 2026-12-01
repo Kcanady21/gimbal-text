@@ -540,6 +540,8 @@ impl EditorWindow {
             ("discard", "Discard All"),
             ("save", "Save All"),
         ]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("save"));
         dialog.set_close_response("cancel");
         let weak = Rc::downgrade(self);
