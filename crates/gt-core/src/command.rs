@@ -701,6 +701,70 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.problems",
+        summary: "Show the Problems sidebar page.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.next-diagnostic",
+        summary: "Move to the next diagnostic in the focused file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.previous-diagnostic",
+        summary: "Move to the previous diagnostic in the focused file.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.restart",
+        summary: "Restart the focused document's server and reset its crash count.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.restart-language",
+        summary: "Restart every server of one language from Settings.",
+        args: &[ArgSpec {
+            name: "language",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "lsp.stop",
+        summary: "Stop the focused document's server.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.stop-language",
+        summary: "Stop every server of one language.",
+        args: &[ArgSpec {
+            name: "language",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "lsp.show-log",
+        summary: "Open the log at the language server's lines.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.set-enabled",
+        summary: "Turn one language's server on or off and write it to config.toml.",
+        args: &[
+            ArgSpec {
+                name: "language",
+                kind: ArgKind::Text,
+                required: true,
+            },
+            ArgSpec {
+                name: "enabled",
+                kind: ArgKind::Bool,
+                required: true,
+            },
+        ],
+    },
+    CommandSpec {
         name: "view.color-scheme",
         summary: "Choose the syntax colour scheme.",
         args: &[ArgSpec {

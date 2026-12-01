@@ -20,6 +20,8 @@ grep-regex.workspace = true
 grep-matcher.workspace = true
 pulldown-cmark.workspace = true
 ammonia.workspace = true
+lsp-types.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

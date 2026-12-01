@@ -799,6 +799,20 @@ impl Header {
         menu.append(&self.menu_item(&ui, "Find Previous", "edit.find-previous", &popover));
 
         menu.append(&rule());
+        menu.append(&heading("Language Servers"));
+        menu.append(&self.menu_item(&ui, "Problems", "view.problems", &popover));
+        menu.append(&self.menu_item(&ui, "Next Diagnostic", "lsp.next-diagnostic", &popover));
+        menu.append(&self.menu_item(
+            &ui,
+            "Previous Diagnostic",
+            "lsp.previous-diagnostic",
+            &popover,
+        ));
+        menu.append(&self.menu_item(&ui, "Restart Language Server", "lsp.restart", &popover));
+        menu.append(&self.menu_item(&ui, "Stop Language Server", "lsp.stop", &popover));
+        menu.append(&self.menu_item(&ui, "Show Language-Server Log", "lsp.show-log", &popover));
+
+        menu.append(&rule());
         menu.append(&heading("Line Endings"));
         let current_newline = ui.current_newline();
         for ending in LineEnding::ALL {

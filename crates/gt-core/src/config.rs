@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value as Json;
 use toml_edit::{DocumentMut, Item};
 
 pub const MIN_SCALE: f64 = 0.50;
@@ -212,6 +213,23 @@ pub struct Config {
     pub trim_trailing_spaces: bool,
     /// Make every saved file end in a newline. `None` follows the file.
     pub final_newline: Option<bool>,
+    /// Language id → the `[lsp.<language>]` overrides. An absent entry uses
+    /// the built-in command, or nothing when the built-in program is not on
+    /// `PATH`.
+    pub lsp: BTreeMap<String, LspOverride>,
+}
+
+/// The part of `[lsp.<language>]` a user may write. Every field is optional so
+/// one entry can change only `enabled` and leave the built-in command alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LspOverride {
+    /// `command = ["…", "…"]`; `None` keeps the built-in command.
+    pub command: Option<Vec<String>>,
+    /// `enabled = false` turns this language's server off.
+    pub enabled: Option<bool>,
+    /// `settings = { … }`: sent as `initializationOptions` and returned for
+    /// `workspace/configuration`.
+    pub settings: Option<Json>,
 }
 
 impl Default for Config {
@@ -246,6 +264,7 @@ impl Default for Config {
             restore_session: true,
             trim_trailing_spaces: DEFAULT_TRIM_TRAILING_SPACES,
             final_newline: None,
+            lsp: BTreeMap::new(),
         }
     }
 }
@@ -513,6 +532,7 @@ pub fn parse(text: &str) -> Loaded {
             "final_newline" => {
                 loaded.config.final_newline = tri_state(key, item, &mut loaded.warnings);
             }
+            "lsp" => lsp_table(item, &mut loaded.config.lsp, &mut loaded.warnings),
             other => loaded
                 .warnings
                 .push(format!("{other}: unknown key, ignored")),
@@ -799,6 +819,110 @@ fn collect_shortcuts(
     }
 }
 
+/// Read `[lsp]`. Each language is a table; a bad entry warns and is skipped,
+/// so one typo does not lose another language's settings.
+fn lsp_table(item: &Item, out: &mut BTreeMap<String, LspOverride>, warnings: &mut Vec<String>) {
+    let Some(table) = item.as_table() else {
+        warnings.push("lsp: expected a table, ignoring".to_string());
+        return;
+    };
+    for (language, item) in table.iter() {
+        let Some(spec) = item.as_table() else {
+            warnings.push(format!("lsp.{language}: expected a table, ignoring"));
+            continue;
+        };
+        let mut entry = LspOverride::default();
+        let mut good = true;
+        for (key, value) in spec.iter() {
+            match key {
+                "command" => match value.as_array() {
+                    Some(array) => {
+                        let command: Vec<String> = array
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect();
+                        if command.is_empty() || command.len() != array.len() {
+                            warnings.push(format!(
+                                "lsp.{language}.command: expected a non-empty array of strings, ignoring this language"
+                            ));
+                            good = false;
+                        } else {
+                            entry.command = Some(command);
+                        }
+                    }
+                    None => {
+                        warnings.push(format!(
+                            "lsp.{language}.command: expected an array of strings, ignoring this language"
+                        ));
+                        good = false;
+                    }
+                },
+                "enabled" => match value.as_bool() {
+                    Some(enabled) => entry.enabled = Some(enabled),
+                    None => warnings.push(format!(
+                        "lsp.{language}.enabled: expected true or false, using the default"
+                    )),
+                },
+                "settings" => match json_value(value) {
+                    Some(settings) => entry.settings = Some(settings),
+                    None => warnings.push(format!(
+                        "lsp.{language}.settings: expected a table or value, ignoring"
+                    )),
+                },
+                other => warnings.push(format!("lsp.{language}.{other}: unknown key, ignored")),
+            }
+        }
+        if good {
+            out.insert(language.to_string(), entry);
+        }
+    }
+}
+
+fn json_value(item: &Item) -> Option<Json> {
+    if let Some(value) = item.as_value() {
+        return json_from_value(value);
+    }
+    let table = item.as_table()?;
+    let mut object = serde_json::Map::new();
+    for (key, item) in table.iter() {
+        object.insert(key.to_string(), json_value(item)?);
+    }
+    Some(Json::Object(object))
+}
+
+fn json_from_value(value: &toml_edit::Value) -> Option<Json> {
+    if let Some(text) = value.as_str() {
+        return Some(Json::String(text.to_string()));
+    }
+    if let Some(number) = value.as_integer() {
+        return Some(Json::Number(number.into()));
+    }
+    if let Some(number) = value.as_float() {
+        return serde_json::Number::from_f64(number).map(Json::Number);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Some(Json::Bool(flag));
+    }
+    if let Some(date) = value.as_datetime() {
+        return Some(Json::String(date.to_string()));
+    }
+    if let Some(array) = value.as_array() {
+        let mut items = Vec::with_capacity(array.len());
+        for value in array.iter() {
+            items.push(json_from_value(value)?);
+        }
+        return Some(Json::Array(items));
+    }
+    if let Some(table) = value.as_inline_table() {
+        let mut object = serde_json::Map::new();
+        for (key, value) in table.iter() {
+            object.insert(key.to_string(), json_from_value(value)?);
+        }
+        return Some(Json::Object(object));
+    }
+    None
+}
+
 /// Write one value back, keeping everything else in the file (including the
 /// user's comments). The temporary file and rename keep a torn write from
 /// ever being read as config.
@@ -827,6 +951,31 @@ pub fn write_spelling_file(path: &Path, language_id: &str, value: &str) -> std::
         )
     })?;
     table.insert(language_id, toml_edit::value(value));
+    write_document(path, &document)
+}
+
+/// Set one language's `enabled` in `[lsp.<language>]`, keeping every comment
+/// and every other key in the file. A language with no entry gets one with
+/// only `enabled`, so the built-in command stays in force.
+pub fn write_lsp_enabled(path: &Path, language: &str, enabled: bool) -> std::io::Result<()> {
+    let mut document = read_document(path)?;
+    let lsp = document
+        .as_table_mut()
+        .entry("lsp")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let lsp = lsp.as_table_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "lsp is not a table")
+    })?;
+    let entry = lsp
+        .entry(language)
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let entry = entry.as_table_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("lsp.{language} is not a table"),
+        )
+    })?;
+    entry.insert("enabled", toml_edit::value(enabled));
     write_document(path, &document)
 }
 
@@ -1860,6 +2009,85 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, original);
         assert!(!dir.join("config.toml.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_lsp_table_reads_commands_enabled_and_inline_settings() {
+        let loaded = parse(
+            r#"
+[lsp.rust]
+command = ["/tmp/my-rust-analyzer", "--stdio"]
+enabled = false
+settings = { check = { command = "clippy" }, count = 3, on = true }
+"#,
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let entry = loaded.config.lsp.get("rust").expect("the Rust entry");
+        assert_eq!(
+            entry.command.as_deref(),
+            Some(["/tmp/my-rust-analyzer".to_string(), "--stdio".to_string()].as_slice())
+        );
+        assert_eq!(entry.enabled, Some(false));
+        assert_eq!(
+            entry.settings,
+            Some(serde_json::json!({
+                "check": { "command": "clippy" },
+                "count": 3,
+                "on": true,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_bad_lsp_entry_warns_without_losing_the_others() {
+        let loaded = parse(
+            r#"
+[lsp.rust]
+command = "not-an-array"
+[lsp.nix]
+enabled = true
+settings = { nixpkgs = { expr = "import <nixpkgs> {}" } }
+"#,
+        );
+        assert!(!loaded.config.lsp.contains_key("rust"));
+        let nix = loaded.config.lsp.get("nix").expect("the Nix entry");
+        assert_eq!(nix.enabled, Some(true));
+        assert!(nix.settings.is_some());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("lsp.rust.command")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn writing_enabled_keeps_the_files_comments_and_the_other_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-lsp-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# Keep me\n[lsp.rust]\n# the server I chose\ncommand = [\"rust-analyzer\", \"--stdio\"]\nsettings = { a = 1 }\n",
+        )
+        .unwrap();
+        write_lsp_enabled(&path, "rust", false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Keep me"));
+        assert!(text.contains("# the server I chose"));
+        assert!(text.contains("enabled = false"));
+        assert!(text.contains("command = [\"rust-analyzer\", \"--stdio\"]"));
+        assert!(text.contains("settings = { a = 1 }"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

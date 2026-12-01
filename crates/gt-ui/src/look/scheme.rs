@@ -80,7 +80,7 @@ impl Reading {
         self != Self::Theme
     }
 
-    fn base(self) -> Option<(Rgb, Rgb)> {
+    pub(crate) fn base(self) -> Option<(Rgb, Rgb)> {
         match self {
             Self::Theme => None,
             Self::Gray => Some((
@@ -326,6 +326,7 @@ pub struct Theme {
     pub accent: Rgb,
     pub accent_bg: Rgb,
     pub error_bg: Rgb,
+    pub warning_bg: Rgb,
 }
 
 /// The built-in Adwaita roles, used when Noctalia's file is missing (or a
@@ -339,6 +340,7 @@ pub fn fallback(dark: bool) -> Theme {
             accent: Rgb::new(0.471, 0.682, 0.929),
             accent_bg: Rgb::new(0.208, 0.518, 0.894),
             error_bg: Rgb::new(0.753, 0.110, 0.157),
+            warning_bg: Rgb::new(0.898, 0.647, 0.039),
         }
     } else {
         Theme {
@@ -347,6 +349,7 @@ pub fn fallback(dark: bool) -> Theme {
             accent: Rgb::new(0.110, 0.443, 0.847),
             accent_bg: Rgb::new(0.208, 0.518, 0.894),
             error_bg: Rgb::new(0.878, 0.106, 0.141),
+            warning_bg: Rgb::new(0.898, 0.647, 0.039),
         }
     }
 }
@@ -494,6 +497,10 @@ pub fn read_theme(path: &Path, dark: bool) -> Option<Theme> {
             .resolve("accent_bg_color")
             .unwrap_or(fallback.accent_bg),
         error_bg: table.resolve("error_bg_color").unwrap_or(fallback.error_bg),
+        warning_bg: table
+            .resolve("warning_bg_color")
+            .or_else(|| table.resolve("warning_color"))
+            .unwrap_or(fallback.warning_bg),
     })
 }
 
@@ -765,7 +772,7 @@ fn render_impl(theme: &Theme, dark: bool, reading: Reading) -> String {
 
 /// WCAG AA is 4.5:1. The reading schemes aim slightly above it so that
 /// rounding to 8-bit hex cannot leave a colour just under the threshold.
-const AA_CONTRAST: f64 = 4.6;
+pub(crate) const AA_CONTRAST: f64 = 4.6;
 
 /// A blend of `tint` into `background` at `amount`, reduced if necessary so
 /// `fg` keeps at least 4.5:1 against it. The reading schemes use this for the

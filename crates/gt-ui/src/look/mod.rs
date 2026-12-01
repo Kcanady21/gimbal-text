@@ -248,6 +248,29 @@ impl Look {
         scheme::Reading::from_config(&self.reading_colors.borrow())
     }
 
+    /// The error, warning and accent colours for diagnostics, moved to WCAG
+    /// AA against the editor's own background. In a reading scheme that is
+    /// the fixed gray or paper base; otherwise it is the theme's background.
+    pub fn diagnostic_palette(&self) -> (scheme::Rgb, scheme::Rgb, scheme::Rgb) {
+        let dark = adw::StyleManager::default().is_dark();
+        let theme = scheme::read_theme(&theme::noctalia_path(), dark)
+            .unwrap_or_else(|| scheme::fallback(dark));
+        let background = self
+            .reading()
+            .base()
+            .map(|(background, _)| background)
+            .unwrap_or(theme.bg);
+        (
+            theme
+                .error_bg
+                .with_contrast(background, scheme::AA_CONTRAST),
+            theme
+                .warning_bg
+                .with_contrast(background, scheme::AA_CONTRAST),
+            theme.accent.with_contrast(background, scheme::AA_CONTRAST),
+        )
+    }
+
     /// Switch between theme colours and the fixed reading schemes. `theme`
     /// restores `color_scheme`; `gray` and `paper` ignore it until then.
     pub fn set_reading_colors(&self, value: &str) {

@@ -120,6 +120,11 @@ pub fn show_on(ui: &Rc<EditorWindow>, start: Option<&str>) -> adw::Dialog {
         "view.trim-trailing-spaces",
     ));
     editor.box_.append(&final_newline_row(ui));
+    editor.box_.append(&section_label("Language Servers"));
+    editor.box_.append(&lsp_rows(ui, scale));
+    editor.box_.append(&note(
+        "Edit a server's command or settings in config.toml; Restart applies an edit.",
+    ));
 
     let files = page(scale);
     files.box_.append(&switch_row(
@@ -606,6 +611,85 @@ fn spell_language_row(ui: &Rc<EditorWindow>) -> gtk::Box {
         }
     });
     row("Spelling Language", &dropdown)
+}
+
+fn lsp_rows(ui: &Rc<EditorWindow>, scale: f64) -> gtk::Box {
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_S, scale));
+    let path_env = gt_core::lsp::client::default_path_env();
+    let config = ui.state().config();
+    for entry in gt_core::lsp::servers::BUILTINS {
+        let over = config.lsp.get(entry.language);
+        let enabled = over.and_then(|over| over.enabled).unwrap_or(true);
+        let command =
+            gt_core::lsp::servers::configured_command(entry.language, &config).unwrap_or_default();
+        let found = command.first().is_some_and(|program| {
+            gt_core::lsp::servers::program_on_path(program, path_env.as_deref())
+        });
+        let command_text = if command.is_empty() {
+            "no command".to_string()
+        } else {
+            command.join(" ")
+        };
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-settings-row");
+        let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        names.set_hexpand(true);
+        let name = gtk::Label::new(Some(&format!(
+            "{} — {}",
+            entry.label,
+            if found { "found" } else { "not found on PATH" }
+        )));
+        name.set_xalign(0.0);
+        name.add_css_class("gl-settings-name");
+        let command_label = gtk::Label::new(Some(&command_text));
+        command_label.set_xalign(0.0);
+        command_label.add_css_class("dim-label");
+        command_label.set_ellipsize(pango::EllipsizeMode::Middle);
+        names.append(&name);
+        names.append(&command_label);
+        row.append(&names);
+
+        let switch = gtk::Switch::new();
+        switch.set_active(enabled);
+        switch.set_valign(gtk::Align::Center);
+        switch.set_tooltip_text(Some(&format!("Enable {}", entry.label)));
+        {
+            let state = ui.state().clone();
+            let language = entry.language;
+            switch.connect_active_notify(move |switch| {
+                state.dispatch(
+                    Caller::Ui,
+                    Invocation::new("lsp.set-enabled")
+                        .arg("language", language)
+                        .arg("enabled", switch.is_active()),
+                );
+            });
+        }
+        row.append(&switch);
+
+        let restart = gtk::Button::with_label("Restart");
+        restart.add_css_class("flat");
+        restart.set_valign(gtk::Align::Center);
+        restart.set_tooltip_text(Some(&format!(
+            "Restart {} servers and reset the crash count",
+            entry.label
+        )));
+        {
+            let state = ui.state().clone();
+            let language = entry.language;
+            restart.connect_clicked(move |_| {
+                state.dispatch(
+                    Caller::Ui,
+                    Invocation::new("lsp.restart-language").arg("language", language),
+                );
+            });
+        }
+        row.append(&restart);
+        box_.append(&row);
+    }
+    drop(config);
+    box_
 }
 
 fn title_bar_page(ui: &Rc<EditorWindow>) -> gtk::Box {

@@ -18,6 +18,7 @@ pub mod document;
 pub mod editorconfig;
 pub mod format;
 pub mod ignored;
+pub mod lsp;
 pub mod markdown;
 pub mod paths;
 pub mod project;

@@ -14,6 +14,7 @@ use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
 use crate::app::State;
+use crate::diagnostics::{self, ProblemFile, ProblemFilter, Severity, UiDiagnostic};
 use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
@@ -34,6 +35,9 @@ use gt_core::config::Config;
 use gt_core::document;
 use gt_core::editorconfig::EditorSettings;
 use gt_core::format::LineEnding;
+use gt_core::lsp::{
+    self, ClientId, ClientState, ServerEvent, ServerKey, ServerSpec, SyncKind, TextEdit,
+};
 use gt_core::paths;
 use gt_core::project::{Project, ProjectSlot, moved_path};
 use gt_core::recovery::{self, Meta, Recovered};
@@ -95,6 +99,54 @@ struct Vim {
     controller: gtk::EventControllerKey,
 }
 
+/// One document's language-server state. The UI's edit signals append to
+/// `pending`; a short debounce turns them into one `didChange`.
+struct LspDoc {
+    /// The server that would serve this file, once the table has resolved it.
+    key: Option<ServerKey>,
+    uri: Option<String>,
+    language: Option<String>,
+    client: Option<ClientId>,
+    state: ClientState,
+    server_name: String,
+    /// The last version sent in `didOpen`/`didChange`.
+    version: i32,
+    open: bool,
+    sync: SyncKind,
+    include_text: bool,
+    diagnostics: Vec<UiDiagnostic>,
+    tags: Vec<gtk::TextTag>,
+    tooltips: HashMap<String, String>,
+    pending: Vec<TextEdit>,
+    timer: Option<glib::SourceId>,
+    /// Set once the two buffer signals are connected, so a second view of the
+    /// same document does not send every edit twice.
+    wired: bool,
+}
+
+impl Default for LspDoc {
+    fn default() -> Self {
+        Self {
+            key: None,
+            uri: None,
+            language: None,
+            client: None,
+            state: ClientState::Stopped,
+            server_name: String::new(),
+            version: 0,
+            open: false,
+            sync: SyncKind::None,
+            include_text: false,
+            diagnostics: Vec::new(),
+            tags: Vec::new(),
+            tooltips: HashMap::new(),
+            pending: Vec::new(),
+            timer: None,
+            wired: false,
+        }
+    }
+}
+
 /// One file: the buffer and everything that belongs to the file rather than
 /// to a view of it. Two [`Tab`]s may share one document, so an edit in one
 /// shows in the other and only the last view's close asks to save.
@@ -125,6 +177,8 @@ pub(crate) struct Document {
     /// Every view id that has shown this document, so `--wait` returns when
     /// the document's last view closes, not its first.
     view_ids: RefCell<Vec<u64>>,
+    /// The language-server client and this file's diagnostics.
+    lsp: RefCell<LspDoc>,
 }
 
 pub(crate) struct Tab {
@@ -196,6 +250,7 @@ impl Document {
             generated: Cell::new(false),
             admin: Cell::new(false),
             view_ids: RefCell::new(Vec::new()),
+            lsp: RefCell::new(LspDoc::default()),
         })
     }
 }
@@ -548,6 +603,10 @@ pub struct EditorWindow {
     status_encoding: gtk::Label,
     status_eol: gtk::Label,
     status_cursor: gtk::Label,
+    /// The window's error and warning count; clicking opens Problems.
+    status_problems: gtk::Button,
+    /// The focused document's server state, with its name in the tooltip.
+    status_server: gtk::Label,
     vim_command: gtk::Label,
     vim_command_bar: gtk::Label,
     toast: adw::ToastOverlay,
@@ -653,6 +712,13 @@ impl EditorWindow {
         status_left.append(&status_encoding);
         status_left.append(&status_separator());
         status_left.append(&status_eol);
+        status_left.append(&status_separator());
+        let status_problems = gtk::Button::new();
+        status_problems.add_css_class("gl-status-problems");
+        status_problems.set_label("✕ 0 ⚠ 0");
+        status_problems.set_tooltip_text(Some("Show Problems"));
+        status_problems.update_property(&[gtk::accessible::Property::Label("Show Problems")]);
+        status_left.append(&status_problems);
         status_bar.append(&status_left);
 
         let vim_command = gtk::Label::new(None);
@@ -673,6 +739,10 @@ impl EditorWindow {
         let status_cursor = status_label();
         status_cursor.set_xalign(1.0);
         status_cursor.set_margin_start(scaled(16.0, scale));
+        let status_server = status_label();
+        status_server.set_xalign(1.0);
+        status_server.set_margin_start(scaled(16.0, scale));
+        status_bar.append(&status_server);
         status_bar.append(&status_cursor);
         root.append(&status_bar);
 
@@ -719,6 +789,8 @@ impl EditorWindow {
             status_encoding,
             status_eol,
             status_cursor,
+            status_problems: status_problems.clone(),
+            status_server,
             vim_command,
             vim_command_bar,
             toast,
@@ -737,12 +809,14 @@ impl EditorWindow {
             if ui.closing.get() || state.session_ending() {
                 // The decision was made already, or the session is ending:
                 // silent, and recovery keeps the edits (M1c).
+                ui.shutdown_lsp_for_close();
                 ui.note_tabs_closed();
                 state.unregister_window(window);
                 return glib::Propagation::Proceed;
             }
             let modified = ui.modified_tabs();
             if modified.is_empty() {
+                ui.shutdown_lsp_for_close();
                 ui.note_tabs_closed();
                 state.unregister_window(window);
                 return glib::Propagation::Proceed;
@@ -779,6 +853,15 @@ impl EditorWindow {
         ui.quick.wire(&ui);
         ui.sidebar.set_show_ignored(ui.state.config().show_ignored);
         ui.apply_sidebar_layout();
+        {
+            let weak = Rc::downgrade(&ui);
+            ui.status_problems.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.state
+                        .dispatch(Caller::Ui, Invocation::new("view.problems"));
+                }
+            });
+        }
         let weak = Rc::downgrade(&ui);
         ui.paned
             .connect_notify_local(Some("position"), move |paned, _| {
@@ -1024,6 +1107,7 @@ impl EditorWindow {
             return;
         }
         crate::log!("window", "closing the window");
+        self.shutdown_lsp_for_close();
         self.window.close();
     }
 
@@ -1269,6 +1353,7 @@ impl EditorWindow {
     }
 
     fn install_project(self: &Rc<Self>, project: Project) {
+        self.close_all_lsp_documents();
         let root = project.root().to_path_buf();
         let opened = self.project.borrow_mut().open(project);
         match &opened {
@@ -1289,9 +1374,12 @@ impl EditorWindow {
         self.add_recent(&Some(root));
         self.apply_sidebar_layout();
         self.state.schedule_session_save();
+        self.reattach_all_lsp();
+        self.sidebar.refresh_problems();
     }
 
     pub fn close_project(self: &Rc<Self>) {
+        self.close_all_lsp_documents();
         let closed = self.project.borrow_mut().close();
         let show_ignored = self.state.config().show_ignored;
         self.sidebar.set_project(None, show_ignored);
@@ -1300,6 +1388,8 @@ impl EditorWindow {
             crate::log!("project", "closed {}", project.root().display());
         }
         self.state.schedule_session_save();
+        self.reattach_all_lsp();
+        self.sidebar.refresh_problems();
     }
 
     pub fn toggle_sidebar(self: &Rc<Self>, animate: bool) {
@@ -3272,6 +3362,7 @@ impl EditorWindow {
             let pointer = Rc::as_ptr(&tab.doc);
             if self.document_view_count(&tab.doc) == 0 && !reported.contains(&pointer) {
                 reported.push(pointer);
+                self.close_lsp_document(&tab.doc);
                 forget_recovery(tab);
                 for id in tab.doc.view_ids.borrow_mut().drain(..) {
                     self.state.tab_closed(id);
@@ -3282,6 +3373,8 @@ impl EditorWindow {
         self.set_active(self.active.get());
         self.refresh_body(true);
         self.header.refresh(self);
+        self.update_status();
+        self.sidebar.refresh_problems();
         crate::log!("split", "closed a group of {} tabs", closed.tabs.len());
     }
 
@@ -3871,6 +3964,7 @@ impl EditorWindow {
             .borrow_mut()
             .retain(|candidate| !closed.contains(&TabId::from_raw(candidate.id)));
         if last_view {
+            self.close_lsp_document(&tab.doc);
             forget_recovery(&tab);
             for id in tab.doc.view_ids.borrow_mut().drain(..) {
                 self.state.tab_closed(id);
@@ -3885,6 +3979,7 @@ impl EditorWindow {
         self.refresh_body(true);
         self.header.refresh(self);
         self.update_status();
+        self.sidebar.refresh_problems();
         crate::log!(
             "tab",
             "closed {} ({} views, {} pills)",
@@ -4213,6 +4308,74 @@ impl EditorWindow {
         view.set_hexpand(true);
         view.set_vexpand(true);
         view.set_editable(!doc.generated.get());
+        // Without this the mark categories and their source marks exist but
+        // GtkSourceView never draws the gutter's mark column.
+        view.set_show_line_marks(true);
+
+        let palette = self.state.look.diagnostic_palette();
+        let icon_size =
+            diagnostics::mark_icon_px(self.state.scale(), self.state.look.editor_zoom());
+        for severity in Severity::all() {
+            let color = match severity {
+                Severity::Error => palette.0.to_hex(),
+                Severity::Warning => palette.1.to_hex(),
+                Severity::Info | Severity::Hint => palette.2.to_hex(),
+            };
+            let attributes = sourceview5::MarkAttributes::new();
+            if let Some(pixbuf) = diagnostics::severity_pixbuf(severity, &color, icon_size) {
+                attributes.set_pixbuf(&pixbuf);
+            } else {
+                attributes.set_icon_name(match severity {
+                    Severity::Error => "dialog-error-symbolic",
+                    Severity::Warning => "dialog-warning-symbolic",
+                    Severity::Info | Severity::Hint => "dialog-information-symbolic",
+                });
+            }
+            // The gutter mark's tooltip is the squiggle's: the mark's name is
+            // the key `draw_lsp_diagnostics` puts in the document's map.
+            let weak_doc = Rc::downgrade(&doc);
+            attributes.connect_query_tooltip_text(move |_, mark| {
+                let Some(doc) = weak_doc.upgrade() else {
+                    return String::new();
+                };
+                if let Some(name) = mark.name() {
+                    let lsp = doc.lsp.borrow();
+                    if let Some(text) = lsp.tooltips.get(name.as_str()) {
+                        return text.clone();
+                    }
+                }
+                String::new()
+            });
+            view.set_mark_attributes(severity.category(), &attributes, 10);
+        }
+
+        // The squiggle's tooltip: the tag under the pointer names the
+        // diagnostic whose message it carries.
+        view.set_has_tooltip(true);
+        {
+            let weak_doc = Rc::downgrade(&doc);
+            let weak_view = view.downgrade();
+            view.connect_query_tooltip(move |_, x, y, _, tooltip| {
+                let (Some(doc), Some(view)) = (weak_doc.upgrade(), weak_view.upgrade()) else {
+                    return false;
+                };
+                let (x, y) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x, y);
+                let Some(iter) = view.iter_at_location(x, y) else {
+                    return false;
+                };
+                let lsp = doc.lsp.borrow();
+                for tag in iter.tags() {
+                    let Some(name) = tag.name() else {
+                        continue;
+                    };
+                    if let Some(text) = lsp.tooltips.get(name.as_str()) {
+                        tooltip.set_text(Some(text));
+                        return true;
+                    }
+                }
+                false
+            });
+        }
 
         let scroller = gtk::ScrolledWindow::new();
         scroller.add_css_class("gl-editor-scroll");
@@ -4268,6 +4431,60 @@ impl EditorWindow {
             };
             ui.schedule_recovery(&tab);
         });
+
+        // One pair of edit signals per document, however many tiles show it.
+        // They are emitted before GTK changes the text, so their iterators name
+        // the pre-edit positions LSP ranges use.
+        if !tab.doc.lsp.borrow().wired {
+            tab.doc.lsp.borrow_mut().wired = true;
+            let weak = Rc::downgrade(self);
+            let weak_doc = Rc::downgrade(&tab.doc);
+            tab.doc
+                .buffer
+                .connect_insert_text(move |buffer, location, text| {
+                    let (Some(ui), Some(doc)) = (weak.upgrade(), weak_doc.upgrade()) else {
+                        return;
+                    };
+                    let line = location.line().max(0) as u32;
+                    let Some(line_start) = buffer.iter_at_line(location.line()) else {
+                        return;
+                    };
+                    let prefix = buffer.text(&line_start, location, false);
+                    let column = prefix.encode_utf16().count() as u32;
+                    ui.record_lsp_edit(
+                        &doc,
+                        TextEdit::new(line, column, line, column, text.to_string()),
+                    );
+                });
+            let weak = Rc::downgrade(self);
+            let weak_doc = Rc::downgrade(&tab.doc);
+            tab.doc
+                .buffer
+                .connect_delete_range(move |buffer, start, end| {
+                    let (Some(ui), Some(doc)) = (weak.upgrade(), weak_doc.upgrade()) else {
+                        return;
+                    };
+                    let start_line = start.line().max(0) as u32;
+                    let end_line = end.line().max(0) as u32;
+                    let Some(line_start) = buffer.iter_at_line(start.line()) else {
+                        return;
+                    };
+                    let start_prefix = buffer.text(&line_start, start, false);
+                    let start_column = start_prefix.encode_utf16().count() as u32;
+                    let Some(end_line_start) = buffer.iter_at_line(end.line()) else {
+                        return;
+                    };
+                    let end_prefix = buffer.text(&end_line_start, end, false);
+                    let end_column = end_prefix.encode_utf16().count() as u32;
+                    // A deletion's range carries no replacement text. The
+                    // signal fires before GTK removes the text, so reading it
+                    // would turn the deletion into a no-op replacement.
+                    ui.record_lsp_edit(
+                        &doc,
+                        TextEdit::new(start_line, start_column, end_line, end_column, ""),
+                    );
+                });
+        }
 
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
@@ -4498,6 +4715,32 @@ impl EditorWindow {
         crate::log!("split", "debug hook selected {count} pills and split them");
     }
 
+    /// Debug only: a live run cannot type (CLAUDE.md), so this inserts one
+    /// string into the focused file's second line after the server has had
+    /// time to finish `didOpen`. It produces the incremental `didChange` the
+    /// Broadway log quotes.
+    #[cfg(debug_assertions)]
+    fn maybe_test_lsp_edit(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let Ok(text) = std::env::var("GIMBAL_TEXT_TEST_LSP_EDIT") else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if USED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let buffer = tab.buffer.clone();
+        glib::timeout_add_local_once(Duration::from_millis(1_200), move || {
+            let line = 1.min((buffer.line_count() - 1).max(0));
+            if let Some(mut iter) = buffer.iter_at_line_offset(line, 0) {
+                buffer.insert(&mut iter, &text);
+                crate::log!("lsp", "debug hook inserted {:?} on line {}", text, line + 1);
+            }
+        });
+    }
+
     fn load_file(
         self: &Rc<Self>,
         tab: &Rc<Tab>,
@@ -4698,6 +4941,7 @@ impl EditorWindow {
         self.refresh_pill_titles();
         self.update_title();
         self.update_status();
+        self.attach_lsp(&tab.doc);
         self.sync_banner();
         self.sync_vim();
         if let Some((line, column)) = restore {
@@ -4799,6 +5043,9 @@ impl EditorWindow {
         self.refresh_pill_titles();
         self.update_title();
         self.update_status();
+        self.attach_lsp(&tab.doc);
+        #[cfg(debug_assertions)]
+        self.maybe_test_lsp_edit(tab);
         self.sync_banner();
         self.sync_vim();
         if let Some((line, column)) = restore {
@@ -4997,6 +5244,8 @@ impl EditorWindow {
         self.update_title();
         self.update_status();
         self.sync_banner();
+        self.attach_lsp(&tab.doc);
+        self.save_lsp_document(&tab.doc);
         crate::log!("admin", "saved {} as administrator", path.display());
         self.toast(&format!("Saved “{}” as administrator.", tab.name.borrow()));
         done(self, tab);
@@ -5089,6 +5338,8 @@ impl EditorWindow {
         self.update_title();
         self.update_status();
         self.sync_banner();
+        self.attach_lsp(&tab.doc);
+        self.save_lsp_document(&tab.doc);
         crate::log!(
             "file",
             "saved {} ({} tabs)",
@@ -5860,6 +6111,9 @@ impl EditorWindow {
             self.status_encoding.set_text("");
             self.status_eol.set_text("");
             self.status_cursor.set_text("");
+            self.status_problems.set_label("✕ 0 ⚠ 0");
+            self.status_server.set_text("");
+            self.status_server.set_tooltip_text(None);
             return;
         };
         self.status_language.set_text(&tab.language_name());
@@ -5868,6 +6122,773 @@ impl EditorWindow {
         let (line, column) = tab.cursor_place();
         self.status_cursor
             .set_text(&format!("Ln {}, Col {}", line + 1, column + 1));
+
+        let (errors, warnings) = self.problem_counts();
+        self.status_problems
+            .set_label(&format!("✕ {errors} ⚠ {warnings}"));
+        self.status_problems.set_tooltip_text(Some(&format!(
+            "{errors} error(s), {warnings} warning(s); show Problems"
+        )));
+
+        let lsp = tab.doc.lsp.borrow();
+        if lsp.client.is_some() {
+            self.status_server
+                .set_text(&format!("LS: {}", lsp.state.label()));
+            let name = if lsp.server_name.is_empty() {
+                "language server"
+            } else {
+                &lsp.server_name
+            };
+            self.status_server.set_tooltip_text(Some(name));
+        } else {
+            self.status_server.set_text("");
+            self.status_server.set_tooltip_text(None);
+        }
+    }
+
+    /// Every document once, however many tiles show it.
+    fn unique_documents(&self) -> Vec<Rc<Document>> {
+        let mut documents: Vec<Rc<Document>> = Vec::new();
+        let mut seen: Vec<*const Document> = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            let pointer = Rc::as_ptr(&tab.doc);
+            if !seen.contains(&pointer) {
+                seen.push(pointer);
+                documents.push(tab.doc.clone());
+            }
+        }
+        documents
+    }
+
+    fn document_for_uri(&self, uri: &str) -> Option<Rc<Document>> {
+        self.unique_documents()
+            .into_iter()
+            .find(|doc| doc.lsp.borrow().uri.as_deref() == Some(uri))
+    }
+
+    /// Append one buffer edit and start the short debounce. The signals fire
+    /// before GtkTextBuffer changes the text, so the edit's range is already in
+    /// the pre-edit coordinates LSP wants.
+    fn record_lsp_edit(self: &Rc<Self>, doc: &Rc<Document>, edit: TextEdit) {
+        {
+            let mut lsp = doc.lsp.borrow_mut();
+            if !lsp.open || doc.generated.get() {
+                return;
+            }
+            lsp.pending.push(edit);
+        }
+        self.schedule_lsp_flush(doc);
+    }
+
+    fn schedule_lsp_flush(self: &Rc<Self>, doc: &Rc<Document>) {
+        let delay = if doc.lsp.borrow().sync == SyncKind::Full {
+            150
+        } else {
+            30
+        };
+        {
+            let mut lsp = doc.lsp.borrow_mut();
+            if let Some(timer) = lsp.timer.take() {
+                timer.remove();
+            }
+            let weak_ui = Rc::downgrade(self);
+            let weak_doc = Rc::downgrade(doc);
+            let timer = glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                if let Some(doc) = weak_doc.upgrade() {
+                    doc.lsp.borrow_mut().timer = None;
+                }
+                if let (Some(ui), Some(doc)) = (weak_ui.upgrade(), weak_doc.upgrade()) {
+                    ui.flush_lsp_changes(&doc);
+                }
+            });
+            lsp.timer = Some(timer);
+        }
+    }
+
+    fn flush_lsp_changes(self: &Rc<Self>, doc: &Rc<Document>) {
+        let buffer = doc.buffer();
+        let (client, uri, version, sync, edits, full_text) = {
+            let mut lsp = doc.lsp.borrow_mut();
+            if !lsp.open || doc.generated.get() {
+                lsp.pending.clear();
+                return;
+            }
+            let Some(client) = lsp.client else {
+                lsp.pending.clear();
+                return;
+            };
+            let Some(uri) = lsp.uri.clone() else {
+                lsp.pending.clear();
+                return;
+            };
+            let sync = lsp.sync;
+            if sync == SyncKind::None {
+                lsp.pending.clear();
+                return;
+            }
+            lsp.version += 1;
+            let version = lsp.version;
+            if sync == SyncKind::Full {
+                lsp.pending.clear();
+                let text = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                (client, uri, version, sync, Vec::new(), Some(text))
+            } else {
+                let edits = std::mem::take(&mut lsp.pending);
+                if edits.is_empty() {
+                    return;
+                }
+                (client, uri, version, sync, edits, None)
+            }
+        };
+        if sync == SyncKind::Full {
+            let Some(text) = full_text else {
+                return;
+            };
+            self.state
+                .lsp
+                .borrow()
+                .did_change_full(client, &uri, version, &text);
+            crate::log_verbose!("lsp", "{uri} didChange v{version} (full {})", text.len());
+        } else {
+            self.state
+                .lsp
+                .borrow()
+                .did_change_incremental(client, &uri, version, &edits);
+            crate::log_verbose!(
+                "lsp",
+                "{uri} didChange v{version} ({} incremental edit(s))",
+                edits.len()
+            );
+        }
+    }
+
+    /// Resolve this document's server, start it if needed, and record the key.
+    /// Called after a load and whenever the project or a setting changes.
+    fn attach_lsp(self: &Rc<Self>, doc: &Rc<Document>) {
+        let Some(path) = doc.path() else {
+            return;
+        };
+        let Some(language) = doc
+            .language
+            .borrow()
+            .as_ref()
+            .map(|language| language.id().to_string())
+            .map(|id| id.to_string())
+        else {
+            return;
+        };
+        let project = self.project.borrow().root().map(Path::to_path_buf);
+        let Some(resolved) = self
+            .state
+            .lsp_server_for(&language, &path, project.as_deref())
+        else {
+            let mut lsp = doc.lsp.borrow_mut();
+            lsp.key = None;
+            lsp.client = None;
+            lsp.open = false;
+            lsp.state = ClientState::Stopped;
+            lsp.server_name.clear();
+            return;
+        };
+        let key = ServerKey {
+            language: resolved.language.clone(),
+            root: resolved.root.clone(),
+        };
+        let spec = ServerSpec {
+            key: key.clone(),
+            command: resolved.command,
+            settings: resolved.settings,
+        };
+        let client = self.state.lsp.borrow_mut().ensure(spec);
+        let (state, name, negotiated) = {
+            let manager = self.state.lsp.borrow();
+            (
+                manager.state(client),
+                manager
+                    .name(client)
+                    .unwrap_or("language server")
+                    .to_string(),
+                manager.negotiated(client),
+            )
+        };
+        {
+            let mut lsp = doc.lsp.borrow_mut();
+            if lsp.key.as_ref() == Some(&key) && lsp.client == Some(client) && lsp.open {
+                return;
+            }
+            lsp.key = Some(key);
+            lsp.uri = Some(lsp::file_uri(&path));
+            lsp.language = Some(language);
+            lsp.client = Some(client);
+            lsp.state = state;
+            lsp.server_name = name;
+            lsp.version = 0;
+            lsp.open = false;
+            lsp.sync = negotiated.map(|(sync, _)| sync).unwrap_or(SyncKind::None);
+            lsp.include_text = negotiated.map(|(_, include)| include).unwrap_or(false);
+        }
+        if let Some((sync, include_text)) = negotiated {
+            self.lsp_ready_doc(doc, sync, include_text);
+        }
+        self.update_status();
+    }
+
+    fn lsp_ready_doc(self: &Rc<Self>, doc: &Rc<Document>, sync: SyncKind, include_text: bool) {
+        {
+            let mut lsp = doc.lsp.borrow_mut();
+            lsp.state = ClientState::Ready;
+            lsp.sync = sync;
+            lsp.include_text = include_text;
+            lsp.open = false;
+            lsp.pending.clear();
+        }
+        self.open_lsp_doc(doc);
+        self.update_status();
+    }
+
+    fn open_lsp_doc(self: &Rc<Self>, doc: &Rc<Document>) {
+        let buffer = doc.buffer();
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        if text.len() > 8 * 1024 * 1024 {
+            crate::log!(
+                "lsp",
+                "{} is over 8 MiB; not sending it to a server",
+                doc.path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+            return;
+        }
+        let (client, uri, language) = {
+            let mut lsp = doc.lsp.borrow_mut();
+            if lsp.open {
+                return;
+            }
+            let (Some(client), Some(uri), Some(language)) =
+                (lsp.client, lsp.uri.clone(), lsp.language.clone())
+            else {
+                return;
+            };
+            lsp.version = 1;
+            lsp.open = true;
+            lsp.pending.clear();
+            (client, uri, language)
+        };
+        self.state
+            .lsp
+            .borrow_mut()
+            .did_open(client, &uri, &language, 1, &text);
+        crate::log!("lsp", "didOpen {uri} ({language}, {} byte(s))", text.len());
+        self.update_status();
+    }
+
+    fn save_lsp_document(&self, doc: &Rc<Document>) {
+        let buffer = doc.buffer();
+        let (client, uri, include_text) = {
+            let lsp = doc.lsp.borrow();
+            if !lsp.open || doc.generated.get() {
+                return;
+            }
+            let (Some(client), Some(uri)) = (lsp.client, lsp.uri.clone()) else {
+                return;
+            };
+            (client, uri, lsp.include_text)
+        };
+        let text = include_text.then(|| {
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string()
+        });
+        self.state
+            .lsp
+            .borrow()
+            .did_save(client, &uri, text.as_deref());
+        crate::log_verbose!(
+            "lsp",
+            "didSave {uri} (text {})",
+            if text.is_some() {
+                "included"
+            } else {
+                "omitted"
+            }
+        );
+    }
+
+    fn close_lsp_document(self: &Rc<Self>, doc: &Rc<Document>) {
+        let (client, uri, was_open) = {
+            let mut lsp = doc.lsp.borrow_mut();
+            if let Some(timer) = lsp.timer.take() {
+                timer.remove();
+            }
+            lsp.pending.clear();
+            let client = lsp.client;
+            let uri = lsp.uri.clone();
+            let was_open = lsp.open;
+            lsp.open = false;
+            (client, uri, was_open)
+        };
+        if let (Some(client), Some(uri)) = (client, uri) {
+            crate::log_verbose!(
+                "lsp",
+                "releasing {uri} from client {client} ({} open)",
+                self.state.lsp.borrow().open_count(client)
+            );
+            self.state.lsp.borrow_mut().did_close(client, &uri);
+            if was_open {
+                crate::log_verbose!("lsp", "didClose {uri}");
+            }
+        }
+        self.clear_lsp_diagnostics(doc);
+    }
+
+    fn clear_lsp_diagnostics(self: &Rc<Self>, doc: &Rc<Document>) {
+        let buffer = doc.buffer();
+        let mut lsp = doc.lsp.borrow_mut();
+        for tag in lsp.tags.drain(..) {
+            buffer.tag_table().remove(&tag);
+        }
+        lsp.tooltips.clear();
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        buffer.remove_source_marks(&start, &end, None);
+        lsp.diagnostics.clear();
+    }
+
+    /// Replace this file's diagnostics. An older version is dropped, as the
+    /// brief requires; the rest are mapped to the buffer's current text.
+    fn apply_lsp_diagnostics(
+        self: &Rc<Self>,
+        doc: &Rc<Document>,
+        incoming: Vec<lsp_types::Diagnostic>,
+        version: Option<i32>,
+    ) {
+        {
+            let mut lsp = doc.lsp.borrow_mut();
+            if let Some(version) = version
+                && version < lsp.version
+            {
+                crate::log_verbose!(
+                    "lsp",
+                    "dropped diagnostics for version {version} (current {})",
+                    lsp.version
+                );
+                return;
+            }
+            lsp.diagnostics = incoming
+                .iter()
+                .filter_map(|diagnostic| diagnostics::map(&doc.buffer, diagnostic))
+                .collect();
+            crate::log_verbose!(
+                "lsp",
+                "applied {} of {} diagnostic(s) (version {:?})",
+                lsp.diagnostics.len(),
+                incoming.len(),
+                version
+            );
+            let path = doc
+                .path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<untitled>".to_string());
+            for diagnostic in &lsp.diagnostics {
+                crate::log_verbose!(
+                    "lsp",
+                    "{path}:{} {}: {}",
+                    diagnostic.line + 1,
+                    diagnostic.severity.label(),
+                    diagnostic.message
+                );
+            }
+        }
+        self.draw_lsp_diagnostics(doc);
+        self.update_status();
+        self.sidebar.refresh_problems();
+    }
+
+    /// Remove the old tags and marks and draw the current list. The underline
+    /// colours come from the theme's error, warning and accent roles, moved to
+    /// AA contrast against the editor's own background.
+    fn draw_lsp_diagnostics(self: &Rc<Self>, doc: &Rc<Document>) {
+        let buffer = doc.buffer();
+        let (error, warning, info) = self.state.look.diagnostic_palette();
+        let error = error.to_hex();
+        let warning = warning.to_hex();
+        let info = info.to_hex();
+        let mut lsp = doc.lsp.borrow_mut();
+        for tag in lsp.tags.drain(..) {
+            buffer.tag_table().remove(&tag);
+        }
+        lsp.tooltips.clear();
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        buffer.remove_source_marks(&start, &end, None);
+
+        let diagnostics = lsp.diagnostics.clone();
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            let color = match diagnostic.severity {
+                Severity::Error => &error,
+                Severity::Warning => &warning,
+                Severity::Info | Severity::Hint => &info,
+            };
+            let name = format!("gl-diag-{}-{index}", doc.recovery_id);
+            let tag = gtk::TextTag::new(Some(&name));
+            let underline = if diagnostic.deprecated {
+                pango::Underline::Single
+            } else if diagnostic.unnecessary || matches!(diagnostic.severity, Severity::Hint) {
+                pango::Underline::Low
+            } else {
+                match diagnostic.severity {
+                    Severity::Error => pango::Underline::Error,
+                    Severity::Warning => pango::Underline::Single,
+                    Severity::Info | Severity::Hint => pango::Underline::Single,
+                }
+            };
+            tag.set_underline(underline);
+            let alpha = if diagnostic.unnecessary { 0.6 } else { 1.0 };
+            if let Ok(mut rgba) = gtk::gdk::RGBA::parse(color) {
+                rgba.set_alpha(alpha as f32);
+                tag.set_underline_rgba(Some(&rgba));
+            }
+            if diagnostic.deprecated {
+                tag.set_strikethrough(true);
+            }
+            lsp.tooltips.insert(name, diagnostic.tooltip());
+            buffer.tag_table().add(&tag);
+            let Some(start_iter) =
+                buffer.iter_at_line_offset(diagnostic.line as i32, diagnostic.start as i32)
+            else {
+                continue;
+            };
+            let Some(end_iter) =
+                buffer.iter_at_line_offset(diagnostic.line as i32, diagnostic.end as i32)
+            else {
+                continue;
+            };
+            if start_iter.offset() != end_iter.offset() {
+                buffer.apply_tag(&tag, &start_iter, &end_iter);
+            }
+            lsp.tags.push(tag);
+        }
+
+        // One gutter mark per line, even when a line carries several
+        // diagnostics: the most severe one draws, and its tooltip is the
+        // squiggle's. The mark category is what the view's mark attributes and
+        // `remove_source_marks` name.
+        for (line, diagnostic) in diagnostics::most_severe_per_line(&diagnostics) {
+            let Some(iter) = buffer.iter_at_line(line as i32) else {
+                continue;
+            };
+            let name = format!("gl-diagnostic-mark-{line}");
+            lsp.tooltips.insert(name.clone(), diagnostic.tooltip());
+            buffer.create_source_mark(Some(&name), diagnostic.severity.category(), &iter);
+            crate::log_verbose!(
+                "lsp",
+                "margin mark line {}: {}",
+                line + 1,
+                diagnostic.severity.label()
+            );
+        }
+    }
+
+    pub(crate) fn handle_lsp_event(self: &Rc<Self>, event: &ServerEvent) {
+        match event {
+            ServerEvent::Started {
+                client, key, name, ..
+            } => {
+                for doc in self.unique_documents() {
+                    let mut lsp = doc.lsp.borrow_mut();
+                    if lsp.key.as_ref() == Some(key) {
+                        lsp.client = Some(*client);
+                        lsp.state = ClientState::Starting;
+                        lsp.server_name = name.clone();
+                    }
+                }
+            }
+            ServerEvent::Ready {
+                client,
+                key,
+                sync,
+                save_include_text,
+                ..
+            } => {
+                for doc in self.unique_documents() {
+                    let matches_key = doc.lsp.borrow().key.as_ref() == Some(key);
+                    if !matches_key {
+                        continue;
+                    }
+                    let already_open = {
+                        let lsp = doc.lsp.borrow();
+                        lsp.open && lsp.client == Some(*client)
+                    };
+                    if already_open {
+                        // `attach_lsp` may have seen the negotiated result and
+                        // opened the document already; a second didOpen would
+                        // make the fake server (and a real one) see it twice.
+                        let mut lsp = doc.lsp.borrow_mut();
+                        lsp.sync = *sync;
+                        lsp.include_text = *save_include_text;
+                        lsp.state = ClientState::Ready;
+                    } else {
+                        doc.lsp.borrow_mut().client = Some(*client);
+                        self.lsp_ready_doc(&doc, *sync, *save_include_text);
+                    }
+                }
+            }
+            ServerEvent::Diagnostics {
+                client,
+                uri,
+                version,
+                diagnostics: incoming,
+                ..
+            } => {
+                if let Some(doc) = self.document_for_uri(uri) {
+                    if doc.lsp.borrow().client == Some(*client) {
+                        self.apply_lsp_diagnostics(&doc, incoming.clone(), *version);
+                    }
+                } else {
+                    crate::log_verbose!("lsp", "diagnostics for {uri} are not in this window");
+                }
+            }
+            ServerEvent::Crashed {
+                client,
+                key,
+                name,
+                gave_up,
+                ..
+            } => {
+                for doc in self.unique_documents() {
+                    let mut lsp = doc.lsp.borrow_mut();
+                    if lsp.key.as_ref() == Some(key) && lsp.client == Some(*client) {
+                        lsp.state = ClientState::Crashed;
+                        lsp.open = false;
+                        lsp.pending.clear();
+                        if let Some(timer) = lsp.timer.take() {
+                            timer.remove();
+                        }
+                    }
+                }
+                if *gave_up {
+                    self.toast.add_toast(adw::Toast::new(&format!(
+                        "{name} stopped working. Restart it from the menu."
+                    )));
+                }
+            }
+            ServerEvent::Stopped { client, key, .. } | ServerEvent::Failed { client, key, .. } => {
+                for doc in self.unique_documents() {
+                    let mut lsp = doc.lsp.borrow_mut();
+                    if lsp.key.as_ref() == Some(key) && lsp.client == Some(*client) {
+                        lsp.state = if matches!(event, ServerEvent::Stopped { .. }) {
+                            ClientState::Stopped
+                        } else {
+                            ClientState::Failed
+                        };
+                        lsp.open = false;
+                    }
+                }
+            }
+            ServerEvent::Traffic { .. }
+            | ServerEvent::Stderr { .. }
+            | ServerEvent::LogMessage { .. } => {}
+        }
+        self.update_status();
+    }
+
+    /// A language's servers were stopped by `lsp.stop` or its Settings switch.
+    pub fn lsp_language_stopped(&self, language: &str) {
+        for doc in self.unique_documents() {
+            let current = doc
+                .language
+                .borrow()
+                .as_ref()
+                .map(|language| language.id().to_string());
+            if current.as_deref() == Some(language) {
+                let mut lsp = doc.lsp.borrow_mut();
+                lsp.state = ClientState::Stopped;
+                lsp.open = false;
+            }
+        }
+        self.update_status();
+        self.sidebar.refresh_problems();
+    }
+
+    /// Recompute the server key after a project change or an enabled switch,
+    /// and open the document on the new client once it is ready.
+    pub fn lsp_reattach_language(self: &Rc<Self>, language: &str) {
+        for doc in self.unique_documents() {
+            let current = doc
+                .language
+                .borrow()
+                .as_ref()
+                .map(|language| language.id().to_string());
+            if current.as_deref() == Some(language) {
+                self.attach_lsp(&doc);
+            }
+        }
+    }
+
+    fn reattach_all_lsp(self: &Rc<Self>) {
+        for doc in self.unique_documents() {
+            self.attach_lsp(&doc);
+        }
+    }
+
+    /// `lsp.restart`: replace the focused file's server process.
+    pub fn restart_lsp(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let key = tab.lsp.borrow().key.clone();
+        if let Some(key) = key {
+            self.state.lsp.borrow_mut().stop_key(&key);
+        }
+        tab.lsp.borrow_mut().open = false;
+        self.attach_lsp(&tab.doc);
+        self.toast("Restarting the language server.");
+    }
+
+    /// `lsp.stop`: stop the focused file's server.
+    pub fn stop_lsp(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let key = tab.lsp.borrow().key.clone();
+        if let Some(key) = key {
+            self.state.lsp.borrow_mut().stop_key(&key);
+            let mut lsp = tab.lsp.borrow_mut();
+            lsp.state = ClientState::Stopped;
+            lsp.open = false;
+        }
+        self.update_status();
+        self.sidebar.refresh_problems();
+    }
+
+    /// `view.problems`: expand the sidebar and show its Problems page.
+    pub fn show_problems(self: &Rc<Self>) {
+        if self.sidebar_collapsed.get() {
+            self.toggle_sidebar(true);
+        }
+        self.sidebar.show_problems();
+    }
+
+    fn problem_counts(&self) -> (usize, usize) {
+        let mut errors = 0;
+        let mut warnings = 0;
+        for doc in self.unique_documents() {
+            for diagnostic in &doc.lsp.borrow().diagnostics {
+                match diagnostic.severity {
+                    Severity::Error => errors += 1,
+                    Severity::Warning => warnings += 1,
+                    Severity::Info | Severity::Hint => {}
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    /// The Problems page's model, filtered by severity.
+    pub fn problem_files(&self, filter: ProblemFilter) -> Vec<ProblemFile> {
+        let project = self.project.borrow();
+        let mut files: Vec<ProblemFile> = Vec::new();
+        for doc in self.unique_documents() {
+            let Some(path) = doc.path() else {
+                continue;
+            };
+            let lsp = doc.lsp.borrow();
+            let entries: Vec<UiDiagnostic> = lsp
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| filter.accepts(diagnostic.severity))
+                .cloned()
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            let label = project
+                .project()
+                .and_then(|project| project.relative(&path))
+                .map(|relative| relative.display().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            files.push(ProblemFile {
+                path,
+                label,
+                entries,
+            });
+        }
+        files.sort_by(|left, right| left.label.cmp(&right.label));
+        files
+    }
+
+    /// One Problems row asks for its range to be opened and selected.
+    pub fn open_problem(self: &Rc<Self>, path: &Path, line: u32, start: u32, end: u32) {
+        self.open_match_at(path, line + 1, start, end);
+    }
+
+    /// `lsp.next-diagnostic` / `previous`: step in the focused file and wrap.
+    pub fn next_diagnostic(self: &Rc<Self>, forward: bool) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let mut diagnostics = tab.lsp.borrow().diagnostics.clone();
+        if diagnostics.is_empty() {
+            return;
+        }
+        diagnostics.sort_by_key(|diagnostic| (diagnostic.line, diagnostic.start));
+        let cursor = tab.buffer.cursor_position();
+        let iter = tab.buffer.iter_at_offset(cursor);
+        let here = (iter.line().max(0) as u32, iter.line_offset().max(0) as u32);
+        let found = if forward {
+            diagnostics
+                .iter()
+                .find(|diagnostic| (diagnostic.line, diagnostic.start) > here)
+                .or_else(|| diagnostics.first())
+        } else {
+            diagnostics
+                .iter()
+                .rev()
+                .find(|diagnostic| (diagnostic.line, diagnostic.start) < here)
+                .or_else(|| diagnostics.last())
+        };
+        if let Some(diagnostic) = found {
+            tab.select_match(diagnostic.line + 1, diagnostic.start, diagnostic.end);
+        }
+    }
+
+    /// `lsp.show-log`: open the log at its last language-server line.
+    pub fn show_lsp_log(self: &Rc<Self>) {
+        let Some(path) = crate::log::log_path() else {
+            self.toast("There is no log file.");
+            return;
+        };
+        let line = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| {
+                let lines: Vec<&str> = text.lines().collect();
+                lines
+                    .iter()
+                    .rposition(|line| line.contains(" lsp: "))
+                    .map(|index| index as u32 + 1)
+            })
+            .unwrap_or(1);
+        self.open_path_at(&path, Some(line), None);
+    }
+
+    fn close_all_lsp_documents(self: &Rc<Self>) {
+        for doc in self.unique_documents() {
+            self.close_lsp_document(&doc);
+        }
+    }
+
+    /// A close is about to end this window (and maybe the process): send
+    /// `didClose` and `shutdown`, then give the writer and reader threads a
+    /// moment to put `shutdown` and `exit` on the pipe. The 2 s kill remains
+    /// the supervisor's in the normal case; this short pause only keeps the
+    /// request from being lost when the process exits at once.
+    fn shutdown_lsp_for_close(self: &Rc<Self>) {
+        self.close_all_lsp_documents();
+        std::thread::sleep(Duration::from_millis(500));
     }
 
     fn tab_changed(self: &Rc<Self>, modified: bool) {
@@ -6334,6 +7355,143 @@ mod tests {
             .to_string();
         assert_eq!(text, "one\ntwo\n");
         window.close();
+    }
+
+    #[gtk::test]
+    fn the_fake_server_draws_and_replaces_diagnostics() {
+        let Some(fake) = fake_server_path() else {
+            return;
+        };
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        let path = project.join("main.rs");
+        std::fs::write(&path, "café ERR\nplain\n").expect("a file");
+        ui.open_path(&path);
+        settle(|| ui.current_path().as_deref() == Some(path.as_path()));
+
+        let tab = ui.current_tab().expect("the loaded tab");
+        let key = ServerKey {
+            language: "rust".to_string(),
+            root: project.clone(),
+        };
+        // The load may have started Kyle's real rust-analyzer; stop it and
+        // point the table's Rust entry at the fake through the same config
+        // override the real resolver reads.
+        if ui.state.lsp.borrow().id_for(&key).is_some() {
+            ui.state.lsp.borrow_mut().stop_key(&key);
+            tab.doc.lsp.borrow_mut().open = false;
+        }
+        ui.state
+            .set_lsp_command_for_test("rust", vec![fake.to_string_lossy().into_owned()]);
+        ui.attach_lsp(&tab.doc);
+        settle(|| tab.doc.lsp.borrow().open);
+        assert!(tab.doc.lsp.borrow().client.is_some());
+
+        settle(|| !tab.doc.lsp.borrow().diagnostics.is_empty());
+        {
+            let lsp = tab.doc.lsp.borrow();
+            assert_eq!(lsp.diagnostics.len(), 1);
+            assert_eq!(lsp.diagnostics[0].severity, Severity::Error);
+            assert_eq!(lsp.diagnostics[0].start, 5, "after café ");
+        }
+        let buffer = tab.buffer.clone();
+        assert!(
+            buffer.tag_table().lookup("gl-diag-rust").is_some()
+                || !tab.doc.lsp.borrow().tags.is_empty(),
+            "the squiggle tag is in the buffer"
+        );
+
+        // User-shaped edits: delete the error word, type OK in its place, then
+        // add WARN on the second line. The fake applies the same UTF-16 ranges.
+        let mut start = buffer.iter_at_line_offset(0, 5).expect("ERR start");
+        let mut end = buffer.iter_at_line_offset(0, 8).expect("ERR end");
+        buffer.delete(&mut start, &mut end);
+        let mut at = buffer.iter_at_line_offset(0, 5).expect("OK place");
+        buffer.insert(&mut at, "OK");
+        let mut at = buffer.iter_at_line_offset(1, 5).expect("WARN place");
+        buffer.insert(&mut at, " WARN");
+        settle(|| {
+            let lsp = tab.doc.lsp.borrow();
+            lsp.diagnostics.len() == 1 && lsp.diagnostics[0].severity == Severity::Warning
+        });
+        {
+            let lsp = tab.doc.lsp.borrow();
+            assert_eq!(lsp.diagnostics.len(), 1, "the new set replaced the old");
+            assert_eq!(lsp.diagnostics[0].line, 1);
+            assert!(lsp.version >= 2, "the edit reached the fake server");
+        }
+
+        ui.close_all_lsp_documents();
+        ui.state.lsp.borrow_mut().stop_all();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn the_gutter_draws_one_mark_per_diagnostic_line() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("marks.txt");
+        std::fs::write(&path, "first line\nsecond line\n").expect("a file");
+        ui.open_path(&path);
+        settle(|| ui.current_path().as_deref() == Some(path.as_path()));
+        ui.present();
+        let tab = ui.current_tab().expect("the loaded tab");
+        settle(|| tab.view.is_mapped());
+
+        let diagnostic = |severity: Severity, line: u32| UiDiagnostic {
+            severity,
+            line,
+            start: 0,
+            end: 4,
+            message: format!("{} on line {}", severity.label(), line + 1),
+            source: Some("test".to_string()),
+            code: None,
+            unnecessary: false,
+            deprecated: false,
+        };
+        tab.doc.lsp.borrow_mut().diagnostics = vec![
+            diagnostic(Severity::Error, 0),
+            diagnostic(Severity::Warning, 1),
+        ];
+        ui.draw_lsp_diagnostics(&tab.doc);
+
+        assert!(
+            tab.view.shows_line_marks(),
+            "the gutter's mark column is switched on"
+        );
+        let gutter = sourceview5::prelude::ViewExt::gutter(&tab.view, gtk::TextWindowType::Left);
+        assert!(
+            gutter.is_visible(),
+            "the realised view has a visible gutter"
+        );
+        let errors = tab
+            .buffer
+            .source_marks_at_line(0, Some(Severity::Error.category()));
+        let warnings = tab
+            .buffer
+            .source_marks_at_line(1, Some(Severity::Warning.category()));
+        assert_eq!(errors.len(), 1, "one error mark on line 1");
+        assert_eq!(warnings.len(), 1, "one warning mark on line 2");
+        assert!(
+            tab.buffer
+                .source_marks_at_line(0, Some(Severity::Warning.category()))
+                .is_empty(),
+            "line 1 has no warning mark"
+        );
+        assert!(
+            tab.buffer
+                .source_marks_at_line(1, Some(Severity::Error.category()))
+                .is_empty(),
+            "line 2 has no error mark"
+        );
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    fn fake_server_path() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let candidate = exe.parent()?.parent()?.join("gt-lsp-fake");
+        candidate.is_file().then_some(candidate)
     }
 
     fn test_window_with_project() -> (Rc<EditorWindow>, PathBuf) {

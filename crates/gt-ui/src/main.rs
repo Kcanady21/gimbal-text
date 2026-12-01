@@ -2,6 +2,7 @@
 //! Gimbal Text: the GTK4 + libadwaita front end.
 
 mod app;
+mod diagnostics;
 mod find;
 mod header;
 mod log;

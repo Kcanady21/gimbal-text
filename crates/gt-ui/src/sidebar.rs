@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gio, glib, pango};
 
+use crate::diagnostics::{self, ProblemFilter, Severity, UiDiagnostic};
 use crate::look::tokens::{GAP_M, GAP_S, scaled};
 use crate::sidebar_layout;
 use crate::window::{EditorWindow, ReplacePlan};
@@ -28,11 +29,27 @@ const ATTRIBUTES: &str =
     "standard::name,standard::display-name,standard::type,standard::content-type";
 
 /// Which page the sidebar shows. Files is the project tree; Search is find in
-/// files.
+/// files; Outline is M3d's placeholder; Problems is diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Files,
     Search,
+    Outline,
+    Problems,
+}
+
+/// One row of the Problems page's tree.
+#[derive(Clone, Debug)]
+enum ProblemRow {
+    File {
+        path: PathBuf,
+        label: String,
+        count: usize,
+    },
+    Entry {
+        path: PathBuf,
+        diagnostic: UiDiagnostic,
+    },
 }
 
 /// One row of the Search page's tree.
@@ -108,11 +125,15 @@ pub struct Sidebar {
     title_stacked: Cell<bool>,
     files_tab: gtk::ToggleButton,
     search_tab: gtk::ToggleButton,
+    outline_tab: gtk::ToggleButton,
+    problems_tab: gtk::ToggleButton,
     page: Cell<Page>,
     pages: gtk::Stack,
     empty: gtk::Box,
     tree_page: gtk::Box,
     search_page: gtk::Box,
+    outline_page: gtk::Box,
+    problems_page: gtk::Box,
     list: gtk::ListView,
     selection: gtk::SingleSelection,
     tree_model: gtk::TreeListModel,
@@ -177,6 +198,13 @@ pub struct Sidebar {
     /// The debug-only replace hook has run once.
     #[cfg(debug_assertions)]
     test_replace_done: Cell<bool>,
+    // ----- Problems page -----
+    problem_filter: Cell<ProblemFilter>,
+    problem_summary: gtk::Label,
+    problem_list: gtk::ListView,
+    problem_model: gtk::TreeListModel,
+    problem_root_store: gio::ListStore,
+    problem_stores: RefCell<HashMap<PathBuf, gio::ListStore>>,
     ui: RefCell<Weak<EditorWindow>>,
 }
 
@@ -220,9 +248,19 @@ impl Sidebar {
         search_tab.add_css_class("gl-segment");
         search_tab.set_group(Some(&files_tab));
         search_tab.set_tooltip_text(Some("Find in files"));
+        let outline_tab = gtk::ToggleButton::with_label("Outline");
+        outline_tab.add_css_class("gl-segment");
+        outline_tab.set_group(Some(&files_tab));
+        outline_tab.set_tooltip_text(Some("Symbols (M3d)"));
+        let problems_tab = gtk::ToggleButton::with_label("Problems");
+        problems_tab.add_css_class("gl-segment");
+        problems_tab.set_group(Some(&files_tab));
+        problems_tab.set_tooltip_text(Some("Errors and warnings"));
         files_tab.set_active(true);
         switch.append(&files_tab);
         switch.append(&search_tab);
+        switch.append(&outline_tab);
+        switch.append(&problems_tab);
         title_row.append(&title);
         title_row.append(&switch);
         title_row.append(&title_slot);
@@ -418,6 +456,81 @@ impl Sidebar {
         search_page.append(&search_pages);
         pages.add_named(&search_page, Some("search"));
 
+        // ----- Outline page (M3d fills it in) -----
+        let outline_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        outline_page.add_css_class("gl-outline-page");
+        outline_page.set_vexpand(true);
+        let outline_empty = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        outline_empty.add_css_class("gl-tree-empty");
+        let outline_label = gtk::Label::new(Some("Symbols arrive with M3d."));
+        outline_label.set_xalign(0.0);
+        outline_label.set_wrap(true);
+        outline_empty.append(&outline_label);
+        outline_page.append(&outline_empty);
+        pages.add_named(&outline_page, Some("outline"));
+
+        // ----- Problems page -----
+        let problems_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        problems_page.add_css_class("gl-problems-page");
+        problems_page.set_vexpand(true);
+        let problems_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        problems_head.add_css_class("gl-problems-head");
+        let problem_summary = gtk::Label::new(Some("No problems"));
+        problem_summary.add_css_class("gl-search-summary");
+        problem_summary.set_xalign(0.0);
+        problem_summary.set_hexpand(true);
+        problem_summary.set_ellipsize(pango::EllipsizeMode::End);
+        problems_head.append(&problem_summary);
+        let problem_filter = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        problem_filter.add_css_class("gl-segments");
+        let errors_tab = gtk::ToggleButton::with_label("Errors");
+        errors_tab.add_css_class("gl-segment");
+        errors_tab.set_tooltip_text(Some("Errors only"));
+        let warnings_tab = gtk::ToggleButton::with_label("Warnings");
+        warnings_tab.add_css_class("gl-segment");
+        warnings_tab.set_tooltip_text(Some("Warnings only"));
+        let all_tab = gtk::ToggleButton::with_label("All");
+        all_tab.add_css_class("gl-segment");
+        all_tab.set_tooltip_text(Some("Errors, warnings, information and hints"));
+        warnings_tab.set_group(Some(&errors_tab));
+        all_tab.set_group(Some(&errors_tab));
+        all_tab.set_active(true);
+        problem_filter.append(&errors_tab);
+        problem_filter.append(&warnings_tab);
+        problem_filter.append(&all_tab);
+        problems_head.append(&problem_filter);
+        problems_page.append(&problems_head);
+
+        let problems_scroller = gtk::ScrolledWindow::new();
+        problems_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        problems_scroller.set_vexpand(true);
+        let problem_root_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let problem_slot = sidebar_slot.clone();
+        let problem_model =
+            gtk::TreeListModel::new(problem_root_store.clone(), false, true, move |object| {
+                let ProblemRow::File { path, .. } = problem_row_of(object)? else {
+                    return None;
+                };
+                let sidebar = problem_slot.borrow().upgrade()?;
+                sidebar
+                    .problem_stores
+                    .borrow()
+                    .get(&path)
+                    .map(|store| store.clone().upcast::<gio::ListModel>())
+            });
+        let problem_selection = gtk::SingleSelection::new(Some(problem_model.clone()));
+        problem_selection.set_autoselect(false);
+        problem_selection.set_can_unselect(true);
+        let problem_list = gtk::ListView::new(
+            Some(problem_selection.clone()),
+            None::<gtk::ListItemFactory>,
+        );
+        problem_list.set_single_click_activate(true);
+        problem_list.add_css_class("gl-tree-list");
+        problems_scroller.set_child(Some(&problem_list));
+        problems_page.append(&problems_scroller);
+        pages.add_named(&problems_page, Some("problems"));
+
         let outline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         outline.add_css_class("gl-panel-outline");
         outline.set_hexpand(true);
@@ -454,11 +567,15 @@ impl Sidebar {
             title_stacked: Cell::new(false),
             files_tab,
             search_tab,
+            outline_tab,
+            problems_tab,
             page: Cell::new(Page::Files),
             pages,
             empty,
             tree_page,
             search_page,
+            outline_page,
+            problems_page,
             list,
             selection,
             tree_model,
@@ -505,11 +622,18 @@ impl Sidebar {
             replace_visible: Cell::new(false),
             #[cfg(debug_assertions)]
             test_replace_done: Cell::new(false),
+            problem_filter: Cell::new(ProblemFilter::All),
+            problem_summary,
+            problem_list,
+            problem_model,
+            problem_root_store,
+            problem_stores: RefCell::new(HashMap::new()),
             ui: RefCell::new(Weak::new()),
         });
         *sidebar_slot.borrow_mut() = Rc::downgrade(&sidebar);
         sidebar.build_factory();
         sidebar.build_search_factory();
+        sidebar.build_problem_factory();
         let weak = Rc::downgrade(&sidebar);
         sidebar
             .host
@@ -519,6 +643,7 @@ impl Sidebar {
                 }
             });
         sidebar.wire_buttons(&open, &again, &open_folder);
+        sidebar.wire_problems(&errors_tab, &warnings_tab, &all_tab);
         sidebar
     }
 
@@ -547,6 +672,12 @@ impl Sidebar {
         self.search_list.connect_activate(move |_, position| {
             if let Some(sidebar) = weak.upgrade() {
                 sidebar.activate_search(position);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.problem_list.connect_activate(move |_, position| {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.activate_problem(position);
             }
         });
         let weak = Rc::downgrade(self);
@@ -597,6 +728,8 @@ impl Sidebar {
         for (button, page) in [
             (self.files_tab.clone(), Page::Files),
             (self.search_tab.clone(), Page::Search),
+            (self.outline_tab.clone(), Page::Outline),
+            (self.problems_tab.clone(), Page::Problems),
         ] {
             let weak = Rc::downgrade(self);
             button.connect_toggled(move |button| {
@@ -606,6 +739,35 @@ impl Sidebar {
                 {
                     sidebar.set_page(page);
                 }
+            });
+        }
+    }
+
+    fn wire_problems(
+        self: &Rc<Self>,
+        errors_tab: &gtk::ToggleButton,
+        warnings_tab: &gtk::ToggleButton,
+        all_tab: &gtk::ToggleButton,
+    ) {
+        for (button, filter) in [
+            (errors_tab.clone(), ProblemFilter::Errors),
+            (warnings_tab.clone(), ProblemFilter::Warnings),
+            (all_tab.clone(), ProblemFilter::All),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                if !button.is_active() {
+                    return;
+                }
+                let Some(sidebar) = weak.upgrade() else {
+                    return;
+                };
+                if sidebar.problem_filter.get() == filter {
+                    return;
+                }
+                sidebar.problem_filter.set(filter);
+                sidebar.refresh_problems();
+                crate::log!("problems", "filter {}", filter.label());
             });
         }
     }
@@ -808,13 +970,16 @@ impl Sidebar {
         let title_min = title_min.max(switch_min);
         let (files_min, _, _, _) = self.tree_page.measure(gtk::Orientation::Horizontal, -1);
         let (search_min, _, _, _) = self.search_page.measure(gtk::Orientation::Horizontal, -1);
+        let (outline_min, _, _, _) = self.outline_page.measure(gtk::Orientation::Horizontal, -1);
+        let (problems_min, _, _, _) = self.problems_page.measure(gtk::Orientation::Horizontal, -1);
         let (replace_min, _, _, _) = self
             .search_replace_row
             .measure(gtk::Orientation::Horizontal, -1);
         // The replace row is hidden most of the time, so GTK's page measure
         // may leave it out. The panel's minimum still has to hold it.
         let search_min = search_min.max(replace_min);
-        let minimum = sidebar_layout::panel_minimum(scale, files_min, search_min, title_min);
+        let pages_min = files_min.max(search_min).max(outline_min).max(problems_min);
+        let minimum = sidebar_layout::panel_minimum(scale, pages_min, search_min, title_min);
         let changed = self.minimum.replace(minimum) != minimum;
         self.root.set_width_request(if self.collapsed.get() {
             sidebar_layout::strip_width(scale)
@@ -823,7 +988,7 @@ impl Sidebar {
         });
         crate::log_verbose!(
             "sidebar",
-            "minimum {minimum} (pages files {files_min}, search {search_min}, title {title_min})"
+            "minimum {minimum} (pages files {files_min}, search {search_min}, outline {outline_min}, problems {problems_min}, title {title_min})"
         );
         // A first measurement can arrive before the window is wired, so the
         // panel may still be narrower than the minimum. Ask once per minimum;
@@ -858,7 +1023,12 @@ impl Sidebar {
             "sidebar",
             "title min {title_min} nat {title_nat} (panel {panel}, scale {scale:.2})"
         );
-        for (name, page) in [("files", &self.tree_page), ("search", &self.search_page)] {
+        for (name, page) in [
+            ("files", &self.tree_page),
+            ("search", &self.search_page),
+            ("outline", &self.outline_page),
+            ("problems", &self.problems_page),
+        ] {
             let (minimum, natural, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
             crate::log_verbose!(
                 "sidebar",
@@ -968,6 +1138,8 @@ impl Sidebar {
             (Page::Files, true) => "tree",
             (Page::Files, false) => "empty",
             (Page::Search, _) => "search",
+            (Page::Outline, _) => "outline",
+            (Page::Problems, _) => "problems",
         };
         self.pages.set_visible_child_name(name);
         if self.page.get() == Page::Search {
@@ -988,20 +1160,203 @@ impl Sidebar {
         if self.search_tab.is_active() != (page == Page::Search) {
             self.search_tab.set_active(page == Page::Search);
         }
+        if self.outline_tab.is_active() != (page == Page::Outline) {
+            self.outline_tab.set_active(page == Page::Outline);
+        }
+        if self.problems_tab.is_active() != (page == Page::Problems) {
+            self.problems_tab.set_active(page == Page::Problems);
+        }
         self.apply_page();
         self.log_page_widths();
         if page == Page::Search {
             self.search_entry.grab_focus();
         }
+        if page == Page::Problems {
+            self.refresh_problems();
+        }
         crate::log!(
             "sidebar",
             "page {}",
-            if page == Page::Search {
-                "search"
-            } else {
-                "files"
+            match page {
+                Page::Files => "files",
+                Page::Search => "search",
+                Page::Outline => "outline",
+                Page::Problems => "problems",
             }
         );
+    }
+
+    /// The `view.problems` entry point.
+    pub fn show_problems(self: &Rc<Self>) {
+        self.set_page(Page::Problems);
+    }
+
+    /// Rebuild the Problems tree from the window's documents. Called after a
+    /// diagnostics publish, a file close and a filter change.
+    pub(crate) fn refresh_problems(self: &Rc<Self>) {
+        let Some(ui) = self.ui.borrow().upgrade() else {
+            return;
+        };
+        let filter = self.problem_filter.get();
+        let files = ui.problem_files(filter);
+        self.problem_root_store.remove_all();
+        self.problem_stores.borrow_mut().clear();
+        let mut total = 0usize;
+        for file in files {
+            total += file.entries.len();
+            let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+            for diagnostic in &file.entries {
+                store.append(&glib::BoxedAnyObject::new(ProblemRow::Entry {
+                    path: file.path.clone(),
+                    diagnostic: diagnostic.clone(),
+                }));
+            }
+            self.problem_stores
+                .borrow_mut()
+                .insert(file.path.clone(), store);
+            self.problem_root_store
+                .append(&glib::BoxedAnyObject::new(ProblemRow::File {
+                    path: file.path,
+                    label: file.label,
+                    count: file.entries.len(),
+                }));
+        }
+        self.problem_summary.set_text(&match total {
+            0 => "No problems".to_string(),
+            1 => "1 problem".to_string(),
+            count => format!("{count} problems"),
+        });
+        crate::log_verbose!("problems", "{total} row(s), filter {}", filter.label());
+    }
+
+    fn activate_problem(self: &Rc<Self>, position: u32) {
+        let Some(tree_row) = self.problem_model.row(position) else {
+            return;
+        };
+        let Some(item) = tree_row.item() else {
+            return;
+        };
+        let Some(ProblemRow::Entry { path, diagnostic }) = problem_row_of(&item) else {
+            return;
+        };
+        if let Some(ui) = self.ui.borrow().upgrade() {
+            ui.open_problem(&path, diagnostic.line, diagnostic.start, diagnostic.end);
+        }
+    }
+
+    fn build_problem_factory(self: &Rc<Self>) {
+        let bind_weak = Rc::downgrade(self);
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, list_item| {
+            let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("gl-tree-row");
+            let icon = gtk::Image::new();
+            icon.add_css_class("gl-problem-icon");
+            icon.set_visible(false);
+            let text = gtk::Label::new(None);
+            text.add_css_class("gl-search-line");
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            text.set_ellipsize(pango::EllipsizeMode::End);
+            let count = gtk::Label::new(None);
+            count.add_css_class("gl-search-count");
+            row.append(&icon);
+            row.append(&text);
+            row.append(&count);
+            list_item.set_child(Some(&row));
+            list_item.set_activatable(true);
+            list_item.set_selectable(true);
+        });
+        factory.connect_bind(move |_, list_item| {
+            let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(tree_row) = list_item
+                .item()
+                .and_then(|item| item.downcast::<gtk::TreeListRow>().ok())
+            else {
+                return;
+            };
+            let Some(row) = tree_row.item().and_then(|item| problem_row_of(&item)) else {
+                return;
+            };
+            let Some(child) = list_item.child() else {
+                return;
+            };
+            let Some(boxed) = child.downcast_ref::<gtk::Box>() else {
+                return;
+            };
+            let Some(icon) = boxed
+                .first_child()
+                .and_then(|w| w.downcast::<gtk::Image>().ok())
+            else {
+                return;
+            };
+            let Some(text) = icon
+                .next_sibling()
+                .and_then(|w| w.downcast::<gtk::Label>().ok())
+            else {
+                return;
+            };
+            let Some(count) = text
+                .next_sibling()
+                .and_then(|w| w.downcast::<gtk::Label>().ok())
+            else {
+                return;
+            };
+            let scale = bind_weak
+                .upgrade()
+                .map(|sidebar| sidebar.scale.get())
+                .unwrap_or(1.0);
+            let indent = f64::from(tree_row.depth()) as i32 * scaled(GAP_M, scale);
+            boxed.set_margin_start(indent);
+            match row {
+                ProblemRow::File {
+                    label, count: n, ..
+                } => {
+                    icon.set_visible(false);
+                    text.set_text(&label);
+                    count.set_text(&n.to_string());
+                }
+                ProblemRow::Entry { diagnostic, .. } => {
+                    let palette = bind_weak
+                        .upgrade()
+                        .and_then(|sidebar| sidebar.ui.borrow().upgrade())
+                        .map(|ui| ui.state().look.diagnostic_palette());
+                    let color = palette.map(|(error, warning, info)| match diagnostic.severity {
+                        Severity::Error => error.to_hex(),
+                        Severity::Warning => warning.to_hex(),
+                        Severity::Info | Severity::Hint => info.to_hex(),
+                    });
+                    let icon_pixbuf = color.as_deref().and_then(|color| {
+                        diagnostics::severity_pixbuf(
+                            diagnostic.severity,
+                            color,
+                            scaled(14.0, scale),
+                        )
+                    });
+                    if let Some(pixbuf) = icon_pixbuf {
+                        #[allow(deprecated)] // GDK 4.20 replaced for_pixbuf; this is
+                        // the bridge from GtkSourceView's pixbuf.
+                        let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+                        icon.set_paintable(Some(&texture));
+                        icon.set_visible(true);
+                    } else {
+                        icon.set_visible(false);
+                    }
+                    text.set_text(&format!(
+                        "{}: {}",
+                        diagnostic.line + 1,
+                        diagnostic.problem_message()
+                    ));
+                    count.set_text("");
+                }
+            }
+        });
+        self.problem_list.set_factory(Some(&factory));
     }
 
     // ----- find in files -------------------------------------------------
@@ -2791,6 +3146,13 @@ fn search_row_of(object: &glib::Object) -> Option<SearchRow> {
     object
         .downcast_ref::<glib::BoxedAnyObject>()
         .and_then(|boxed| boxed.try_borrow::<SearchRow>().ok())
+        .map(|row| row.clone())
+}
+
+fn problem_row_of(object: &glib::Object) -> Option<ProblemRow> {
+    object
+        .downcast_ref::<glib::BoxedAnyObject>()
+        .and_then(|boxed| boxed.try_borrow::<ProblemRow>().ok())
         .map(|row| row.clone())
 }
 

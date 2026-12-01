@@ -25,6 +25,10 @@ sourceview5 = { version = "=0.11.3", features = ["v5_18"] }
 # 0.22, the same pair as the rest of the workspace. v2_52 matches the
 # installed WebKitGTK 2.52.6 (MIT).
 webkit6 = { version = "=0.6.1", features = ["v2_52"] }
+# gdk-pixbuf 0.22.11 is the gtk-rs 0.22 release already under gtk4. M3a uses it
+# only to rasterise the embedded severity SVGs for GtkSourceView's mark
+# categories, whose attribute API takes a GdkPixbuf, not a paintable.
+gdk-pixbuf = "=0.22.11"
 # libspelling 0.5 is the release that wraps gtk4 0.11 and sourceview5 0.11
 # (the same pair as the rest of the workspace).
 libspelling = "=0.5.0"
@@ -59,6 +63,13 @@ grep-regex = "=0.1.14"
 # grep-matcher 0.1.9 is the Matcher trait those two speak. 0.1.10 needs Rust
 # 1.96 and this workspace is on 1.95; both accept ^0.1.8, so 0.1.9 pins.
 grep-matcher = "=0.1.9"
+# lsp-types 0.97.0 (MIT) is the Language Server Protocol's own type set: the
+# initialize capabilities, positions, ranges and diagnostics. It is data
+# only, with no runtime, so the client still owns its JSON-RPC transport.
+lsp-types = "=0.97.0"
+# serde_json 1.0.151 (MIT OR Apache-2.0) builds and reads the JSON-RPC
+# envelopes and carries the config's `settings` table to the server.
+serde_json = "=1.0.151"
 gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }

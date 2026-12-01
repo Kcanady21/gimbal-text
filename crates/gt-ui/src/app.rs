@@ -20,6 +20,7 @@ use gt_core::config::{
     MAX_SPLIT_GAP, MAX_UI_TEXT_SIZE, MIN_EDITOR_ZOOM, MIN_OPACITY, MIN_SCALE, MIN_UI_TEXT_SIZE,
     READING_COLORS, SPLIT_GAP_STEP,
 };
+use gt_core::lsp::{self, LspManager, ServerEvent};
 use gt_core::paths;
 use gt_core::session::{self, Session, SessionInfo};
 use gt_core::workspace::FocusDir;
@@ -81,6 +82,9 @@ pub struct State {
     /// cleared: GTK runs them before the dialog's Capture-phase controller
     /// (M2e r2).
     accelerators_suspended: Cell<bool>,
+    /// Every language server in this process. A window asks it for a client
+    /// and sends its documents' changes; the manager owns the processes.
+    pub lsp: RefCell<LspManager>,
 }
 
 /// One `--wait` still in progress: the tabs it follows, the launching
@@ -145,8 +149,21 @@ impl State {
             session_started: Cell::new(false),
             session_restore_loads: Cell::new(0),
             accelerators_suspended: Cell::new(false),
+            lsp: RefCell::new(LspManager::new()),
         });
         state.install_actions();
+        {
+            let events = state.lsp.borrow().receiver();
+            let weak = Rc::downgrade(&state);
+            glib::spawn_future_local(async move {
+                while let Ok(event) = events.recv().await {
+                    let Some(state) = weak.upgrade() else {
+                        return;
+                    };
+                    state.handle_lsp_event(event);
+                }
+            });
+        }
         let weak = Rc::downgrade(&state);
         state.look.set_on_scheme_change(move || {
             if let Some(state) = weak.upgrade() {
@@ -186,6 +203,149 @@ impl State {
 
     pub fn config(&self) -> std::cell::Ref<'_, Config> {
         self.config.borrow()
+    }
+
+    /// A test points one language's entry at `gt-lsp-fake` through the same
+    /// config override the real table reads, so no test depends on Kyle's
+    /// `PATH`.
+    #[cfg(test)]
+    pub fn set_lsp_command_for_test(&self, language: &str, command: Vec<String>) {
+        let mut config = self.config.borrow_mut();
+        config.lsp.entry(language.to_string()).or_default().command = Some(command);
+    }
+
+    /// The server table's answer for one file: its command, settings and root,
+    /// or `None` when the language is off or its program is not on `PATH`.
+    pub fn lsp_server_for(
+        &self,
+        language: &str,
+        path: &Path,
+        project: Option<&Path>,
+    ) -> Option<lsp::servers::ResolvedServer> {
+        let path_env = lsp::client::default_path_env();
+        let config = self.config.borrow();
+        lsp::servers::resolve(language, path, project, &config, path_env.as_deref())
+    }
+
+    /// Give a `ServerEvent` to the manager, the log and every window.
+    fn handle_lsp_event(self: &Rc<Self>, event: ServerEvent) {
+        self.lsp.borrow_mut().note_event(&event);
+        match &event {
+            ServerEvent::Started {
+                name, command, key, ..
+            } => crate::log!(
+                "lsp",
+                "{name} starting: {command} (root {})",
+                key.root.display()
+            ),
+            ServerEvent::Ready {
+                name,
+                sync,
+                save_include_text,
+                ..
+            } => crate::log!(
+                "lsp",
+                "{name} ready: sync {sync:?}, include text on save: {save_include_text}"
+            ),
+            ServerEvent::Diagnostics {
+                name,
+                uri,
+                version,
+                diagnostics,
+                ..
+            } => crate::log!(
+                "lsp",
+                "{name} published {} diagnostic(s) for {uri} (version {:?})",
+                diagnostics.len(),
+                version
+            ),
+            ServerEvent::Crashed {
+                name,
+                restart_in_ms,
+                gave_up,
+                ..
+            } => {
+                if *gave_up {
+                    crate::log!("lsp", "{name} crashed 3 times in 5 minutes; not restarting");
+                } else {
+                    crate::log!(
+                        "lsp",
+                        "{name} crashed; restarting in {} ms",
+                        restart_in_ms.unwrap_or(0)
+                    );
+                }
+            }
+            ServerEvent::Stopped { name, .. } => crate::log!("lsp", "{name} stopped"),
+            ServerEvent::Failed { name, message, .. } => {
+                crate::log!("lsp", "{name} failed: {message}")
+            }
+            ServerEvent::Traffic {
+                name,
+                outgoing,
+                summary,
+                ..
+            } => crate::log_verbose!(
+                "lsp",
+                "{} {name}: {summary}",
+                if *outgoing { "send" } else { "recv" }
+            ),
+            ServerEvent::Stderr { name, line, .. } => {
+                crate::log_verbose!("lsp", "{name}: {line}")
+            }
+            ServerEvent::LogMessage { name, message, .. } => {
+                crate::log_verbose!("lsp", "{name}: {message}")
+            }
+        }
+        for window in self.window_list() {
+            window.handle_lsp_event(&event);
+        }
+    }
+
+    /// `lsp.set-enabled`: write the switch choice, then stop or reattach that
+    /// language's servers. A failed write still applies in memory for this
+    /// session and is logged.
+    pub fn set_lsp_enabled(self: &Rc<Self>, language: &str, enabled: bool) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.lsp.entry(language.to_string()).or_default().enabled = Some(enabled);
+        }
+        if let Some(path) = &self.config_path
+            && let Err(error) = config::write_lsp_enabled(path, language, enabled)
+        {
+            crate::log!("lsp", "cannot write {language} enabled: {error}");
+        }
+        if enabled {
+            self.reattach_lsp_language(language);
+        } else {
+            self.stop_lsp_language(language);
+        }
+        crate::log!(
+            "lsp",
+            "{language} is {} (config.toml)",
+            if enabled { "on" } else { "off" }
+        );
+    }
+
+    /// Restart every server of `language`: stop, then let each window
+    /// reattach its documents, which resets the crash count.
+    pub fn restart_lsp_language(self: &Rc<Self>, language: &str) {
+        self.lsp.borrow_mut().stop_language(language);
+        self.reattach_lsp_language(language);
+        crate::log!("lsp", "restarting every {language} server");
+    }
+
+    pub fn stop_lsp_language(self: &Rc<Self>, language: &str) {
+        self.lsp.borrow_mut().stop_language(language);
+        for window in self.window_list() {
+            window.lsp_language_stopped(language);
+        }
+        crate::log!("lsp", "stopped every {language} server");
+    }
+
+    fn reattach_lsp_language(self: &Rc<Self>, language: &str) {
+        for window in self.window_list() {
+            window.lsp_reattach_language(language);
+        }
     }
 
     /// Take the recovered buffers for the first window; later windows start
@@ -1407,6 +1567,8 @@ impl State {
     fn quit_windows(self: &Rc<Self>, windows: Vec<Rc<EditorWindow>>, index: usize) {
         if index >= windows.len() {
             self.cancel_waiters();
+            self.lsp.borrow_mut().stop_all();
+            std::thread::sleep(Duration::from_millis(500));
             self.application.quit();
             return;
         }
@@ -1964,6 +2126,49 @@ impl State {
                     }
                     _ => {}
                 }
+            }
+            "view.problems"
+            | "lsp.next-diagnostic"
+            | "lsp.previous-diagnostic"
+            | "lsp.restart"
+            | "lsp.stop"
+            | "lsp.show-log" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "view.problems" => window.show_problems(),
+                    "lsp.next-diagnostic" => window.next_diagnostic(true),
+                    "lsp.previous-diagnostic" => window.next_diagnostic(false),
+                    "lsp.restart" => window.restart_lsp(),
+                    "lsp.stop" => window.stop_lsp(),
+                    "lsp.show-log" => window.show_lsp_log(),
+                    _ => {}
+                }
+            }
+            "lsp.restart-language" | "lsp.stop-language" => {
+                let Some(ArgValue::Text(language)) = invocation.get("language") else {
+                    crate::log!("command", "{caller}: {} has no language", invocation.name());
+                    return;
+                };
+                if invocation.name() == "lsp.restart-language" {
+                    self.restart_lsp_language(language);
+                } else {
+                    self.stop_lsp_language(language);
+                }
+            }
+            "lsp.set-enabled" => {
+                let (Some(ArgValue::Text(language)), Some(ArgValue::Bool(enabled))) =
+                    (invocation.get("language"), invocation.get("enabled"))
+                else {
+                    crate::log!(
+                        "command",
+                        "{caller}: lsp.set-enabled is missing an argument"
+                    );
+                    return;
+                };
+                self.set_lsp_enabled(language, *enabled);
             }
             "markdown.preview" => {
                 let Some(window) = self.active_window() else {

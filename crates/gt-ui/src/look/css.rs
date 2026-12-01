@@ -252,6 +252,12 @@ window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl
 .gl-status {{ min-height: {status_h}px; padding: 0 {gm}px; }}
 .gl-status label {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
 .gl-status-bar {{ color: {FG}; }}
+.gl-status-problems {{ all: unset; color: alpha({FG}, 0.75); font-size: {tsmall}px; padding: 0 {gs}px; border-radius: {r}px; }}
+.gl-status-problems:hover {{ background-color: {HOVER}; }}
+.gl-status-problems:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-problems-head {{ padding: {gs}px {gm}px; }}
+.gl-problem-icon {{ -gtk-icon-size: {tsmall}px; margin-right: {gs}px; }}
+.gl-outline-page {{ padding: {gs}px 0; }}
 .gl-menu-scroll, .gl-menu-scroll > viewport {{ background-color: transparent; }}
 .gl-icon-slot {{ min-width: {irow}px; min-height: {irow}px; padding: {gs}px; }}
 .gl-panel {{ border: {mid}px solid {OUTLINE}; border-radius: {r}px; padding: {gm}px; }}
