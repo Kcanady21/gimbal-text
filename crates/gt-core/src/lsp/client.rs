@@ -169,14 +169,38 @@ pub enum ServerEvent {
         name: String,
         message: String,
     },
-    /// A response to a request the UI sent (completion, hover, signature
-    /// help, resolve). `result` is `None` when the server sent an error.
+    ApplyEdit(ApplyEditRequest),
+    /// A response to a request the UI sent. `result` is `None` on error.
     Response {
         client: ClientId,
         id: i64,
         result: Option<Value>,
         error: Option<Value>,
     },
+}
+
+/// Reply on the originating process's channel, even if that process restarts.
+#[derive(Clone, Debug)]
+pub struct ApplyEditRequest {
+    pub client: ClientId,
+    pub params: Value,
+    id: Value,
+    outgoing: Sender<Vec<u8>>,
+}
+
+impl ApplyEditRequest {
+    pub fn server_connected(&self) -> bool {
+        !self.outgoing.is_closed()
+    }
+
+    pub fn respond(self, outcome: Result<(), &str>) {
+        let result = match outcome {
+            Ok(()) => json!({"applied": true}),
+            Err(message) => json!({"applied": false, "failureReason": message}),
+        };
+        let reply = json!({"jsonrpc": "2.0", "id": self.id, "result": result});
+        let _ = self.outgoing.try_send(frame::encode(&reply.to_string()));
+    }
 }
 
 enum Control {
@@ -821,6 +845,21 @@ fn handle_incoming(
     };
     if let Some(method) = value.get("method").and_then(Value::as_str) {
         if let Some(request_id) = value.get("id") {
+            if method == "workspace/applyEdit" {
+                let request = ApplyEditRequest {
+                    client: id,
+                    params: value.get("params").cloned().unwrap_or(Value::Null),
+                    id: request_id.clone(),
+                    outgoing: outgoing.clone(),
+                };
+                if events
+                    .try_send(ServerEvent::ApplyEdit(request.clone()))
+                    .is_err()
+                {
+                    request.respond(Err("The editor could not receive the workspace edit"));
+                }
+                return;
+            }
             let result = match method {
                 "workspace/configuration" => {
                     let count = value
@@ -1012,6 +1051,11 @@ fn initialize_message(spec: &ServerSpec) -> String {
                     "dynamicRegistration": false,
                     "contentFormat": ["markdown", "plaintext"],
                 },
+                "definition": { "linkSupport": true },
+                "references": {},
+                "rename": { "prepareSupport": true },
+                "formatting": {},
+                "rangeFormatting": {},
                 "signatureHelp": {
                     "dynamicRegistration": false,
                     "contextSupport": true,
@@ -1025,6 +1069,12 @@ fn initialize_message(spec: &ServerSpec) -> String {
             "workspace": {
                 "workspaceFolders": true,
                 "configuration": true,
+                "applyEdit": true,
+                "workspaceEdit": {
+                    "documentChanges": true,
+                    "resourceOperations": [],
+                    "failureHandling": "abort",
+                },
             }
         },
         "workspaceFolders": [{ "uri": root_uri, "name": folder_name }],
@@ -1103,6 +1153,26 @@ mod tests {
             command: vec!["rust-analyzer".to_string()],
             settings: Some(serde_json::json!({ "check": true })),
         }
+    }
+
+    #[test]
+    fn initialize_declares_m3c_capabilities_without_resource_operations() {
+        let message: Value = serde_json::from_str(&initialize_message(&spec())).unwrap();
+        let capabilities = &message["params"]["capabilities"];
+        let text = &capabilities["textDocument"];
+        assert_eq!(text["definition"]["linkSupport"], true);
+        assert_eq!(text["rename"]["prepareSupport"], true);
+        for key in ["references", "formatting", "rangeFormatting"] {
+            assert!(text[key].is_object());
+        }
+        let workspace = &capabilities["workspace"];
+        assert_eq!(workspace["applyEdit"], true);
+        assert_eq!(
+            workspace["workspaceEdit"],
+            json!({
+                "documentChanges": true, "resourceOperations": [], "failureHandling": "abort"
+            })
+        );
     }
 
     #[test]

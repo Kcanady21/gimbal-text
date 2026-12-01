@@ -310,7 +310,14 @@ window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl
 .gl-hover-text, .gl-signature-text {{ color: {FG}; font-size: {trow}px; }}
 .gl-signature-footer {{ color: alpha({FG}, 0.65); font-size: {tsmall}px; }}
 .gl-completion-detail {{ color: alpha({FG}, 0.6); }}
-.gl-completion-icon {{ -gtk-icon-size: {trow}px; }}",
+.gl-completion-icon {{ -gtk-icon-size: {trow}px; }}
+
+/* M3c: definition picker, symbol rename and reference results. */
+.gl-code-popover > contents {{ background-color: {RAISED}; color: {FG}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; padding: {gm}px; }}
+.gl-definition-list {{ background: transparent; color: {FG}; }}
+.gl-definition-row {{ padding: {gs}px {gm}px; font-size: {trow}px; }}
+.gl-reference-summary {{ color: {FG}; font-size: {trow}px; padding: {gs}px; }}
+.gl-code-rename {{ color: {FG}; font-size: {trow}px; }}",
         float_palette = FLOAT_PALETTE,
         mono_family = if use_mono {
             format!("font-family: {mono};")

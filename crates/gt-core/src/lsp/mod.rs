@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The language-server client: protocol framing, the server table, document
 //! positions and the process management. No GTK.
-//!
-//! M3a implements the client and diagnostics only. The capability block sent
-//! to a server therefore declares text sync (incremental or full, UTF-16
-//! positions) and nothing else; M3b–M3d add their capabilities as they land.
-
 pub mod client;
 pub mod features;
 pub mod frame;
@@ -13,6 +8,7 @@ pub mod position;
 pub mod requests;
 pub mod servers;
 pub mod sync;
+pub mod workspace_edit;
 
 pub use client::{
     Backoff, ClientId, ClientState, LspManager, ServerEvent, ServerKey, ServerSpec, SyncKind,

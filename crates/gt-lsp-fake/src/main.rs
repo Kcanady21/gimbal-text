@@ -26,6 +26,11 @@ const CAPABILITIES: &str = r#"{
     "triggerCharacters": [".", ":", "("]
   },
   "hoverProvider": true,
+  "definitionProvider": true,
+  "referencesProvider": true,
+  "renameProvider": { "prepareProvider": true },
+  "documentFormattingProvider": true,
+  "documentRangeFormattingProvider": true,
   "signatureHelpProvider": {
     "triggerCharacters": ["(", ","],
     "retriggerCharacters": [","]
@@ -213,6 +218,78 @@ fn main() {
                     );
                     reply(&mut output, &mut options, id, help);
                 }
+                "textDocument/definition" => {
+                    let uri = text_of(&params["textDocument"], "uri");
+                    let (word, _) = symbol_at(&docs, &params);
+                    let locations = add_locations(&docs, uri);
+                    let definition = locations.last().cloned().unwrap_or(Value::Null);
+                    let result = match word.as_str() {
+                        "missing" | "apply_edit" | "apply_resource" => Value::Null,
+                        "many" => json!(locations),
+                        "link" => json!([{
+                            "targetUri": definition["uri"],
+                            "targetRange": definition["range"],
+                            "targetSelectionRange": definition["range"],
+                        }]),
+                        _ => definition,
+                    };
+                    reply(&mut output, &mut options, id, result);
+                    if matches!(word.as_str(), "apply_edit" | "apply_resource") {
+                        let edits = if word == "apply_edit" {
+                            let mut changes: HashMap<String, Vec<Value>> = HashMap::new();
+                            for location in locations {
+                                changes.entry(text_of(&location, "uri").to_owned()).or_default()
+                                    .push(json!({"range": location["range"], "newText": "server_add"}));
+                            }
+                            json!({"changes": changes})
+                        } else {
+                            resource_operation(uri)
+                        };
+                        let request = json!({"jsonrpc": "2.0", "id": word, "method": "workspace/applyEdit", "params": {"edit": edits}});
+                        write_message(&mut output, &request.to_string());
+                    }
+                }
+                "textDocument/references" => {
+                    let uri = text_of(&params["textDocument"], "uri");
+                    let mut locations = add_locations(&docs, uri);
+                    if params["context"]["includeDeclaration"] != true {
+                        locations.pop();
+                    }
+                    reply(&mut output, &mut options, id, json!(locations));
+                }
+                "textDocument/prepareRename" => {
+                    let (word, range) = symbol_at(&docs, &params);
+                    if let Some(id) = id.as_ref().filter(|_| word == "deny") {
+                        let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "The fake server refused this rename"}});
+                        write_message(&mut output, &error.to_string());
+                    } else {
+                        let result = if word.is_empty() {
+                            Value::Null
+                        } else {
+                            json!({"range": range, "placeholder": word})
+                        };
+                        reply(&mut output, &mut options, id, result);
+                    }
+                }
+                "textDocument/rename" => {
+                    let uri = text_of(&params["textDocument"], "uri");
+                    let name = text_of(&params, "newName");
+                    let edit = if name == "resource" {
+                        resource_operation(uri)
+                    } else {
+                        rename_edit(&docs, uri, name)
+                    };
+                    reply(&mut output, &mut options, id, edit);
+                }
+                "textDocument/formatting" | "textDocument/rangeFormatting" => {
+                    let result = document_for(&docs, &params).map_or(Value::Null, |doc| {
+                        if doc.text.contains("// slow-format") {
+                            std::thread::sleep(std::time::Duration::from_millis(1_250));
+                        }
+                        formatting_edits(&doc.text, &params)
+                    });
+                    reply(&mut output, &mut options, id, result);
+                }
                 "$/cancelRequest" => {
                     log(
                         &mut options,
@@ -391,6 +468,104 @@ fn active_comma(docs: &HashMap<String, Doc>, params: &Value, line: u32, characte
     before[open..].matches(',').count() as u32
 }
 
+fn symbol_at(docs: &HashMap<String, Doc>, params: &Value) -> (String, Value) {
+    let (line, col) = position_of(params);
+    let mut range = word_range(docs, params, line, col);
+    let Some(text) = document_for(docs, params).and_then(|doc| line_text(&doc.text, line)) else {
+        return (String::new(), range);
+    };
+    let start = utf16_to_byte(
+        text,
+        range["start"]["character"].as_u64().unwrap_or(0) as u32,
+    );
+    let cursor = utf16_to_byte(text, col);
+    let end = cursor
+        + text[cursor..]
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .map(char::len_utf8)
+            .sum::<usize>();
+    range["end"]["character"] = json!(byte_to_utf16(text, end));
+    (text[start..end].to_owned(), range)
+}
+
+fn range(line: usize, start: u32, end: u32) -> Value {
+    json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": end}})
+}
+
+/// The fixture has calls in main.rs and a declaration in lib.rs. The
+/// declaration is still known to the fake when its tab is closed.
+fn add_locations(docs: &HashMap<String, Doc>, uri: &str) -> Vec<Value> {
+    let root = uri.rsplit_once('/').map_or(uri, |(root, _)| root);
+    let main = format!("{root}/main.rs");
+    let lib = format!("{root}/lib.rs");
+    let mut locations = Vec::new();
+    for (uri, fallback) in [
+        (&main, ""),
+        (&lib, "pub fn add(a: i32, b: i32) -> i32 { a + b }"),
+    ] {
+        let text = docs.get(uri).map_or(fallback, |doc| doc.text.as_str());
+        for (line, text) in text.lines().enumerate() {
+            for (start, _) in text.match_indices("add(") {
+                let column = byte_to_utf16(text, start);
+                locations.push(json!({"uri": uri, "range": range(line, column, column + 3)}));
+            }
+        }
+    }
+    locations
+}
+
+fn rename_edit(docs: &HashMap<String, Doc>, uri: &str, name: &str) -> Value {
+    let mut changed: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    for location in add_locations(docs, uri) {
+        changed
+            .entry(text_of(&location, "uri").to_owned())
+            .or_default()
+            .push(json!({"range": location["range"], "newText": name}));
+    }
+    let edits: Vec<_> = changed
+        .into_iter()
+        .map(|(uri, edits)| {
+            let version = docs.get(&uri).map(|doc| doc.version);
+            let version = if name == "stale" && uri.ends_with("/main.rs") {
+                version.map(|version| version - 1)
+            } else {
+                version
+            };
+            json!({"textDocument": {"uri": uri, "version": version}, "edits": edits})
+        })
+        .collect();
+    json!({"documentChanges": edits})
+}
+
+fn resource_operation(uri: &str) -> Value {
+    json!({"documentChanges": [
+        {"textDocument": {"uri": uri, "version": null}, "edits": [{"range": range(0, 0, 0), "newText": "unexpected edit"}]},
+        {"kind": "create", "uri": format!("{uri}.created")}
+    ]})
+}
+
+fn formatting_edits(text: &str, params: &Value) -> Value {
+    let size = params["options"]["tabSize"].as_u64().unwrap_or(4).min(32) as usize;
+    let indent = if params["options"]["insertSpaces"] == true {
+        " ".repeat(size)
+    } else {
+        "\t".to_owned()
+    };
+    let whole_document = params.get("range").is_none();
+    let start = params["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+    let end = params["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
+    let edits: Vec<_> = text.lines().enumerate().filter_map(|(line, text)| {
+        let trimmed = text.trim_start();
+        let leading = &text[..text.len() - trimmed.len()];
+        (!leading.is_empty() && leading != indent && (whole_document || (start..=end).contains(&line))).then(|| {
+            json!({"range": range(line, 0, leading.encode_utf16().count() as u32), "newText": indent})
+        })
+    }).collect();
+    json!(edits)
+}
+
 fn document_for<'a>(docs: &'a HashMap<String, Doc>, params: &Value) -> Option<&'a Doc> {
     let uri = params
         .get("textDocument")
@@ -439,6 +614,9 @@ fn line_text(text: &str, line: u32) -> Option<&str> {
 
 /// The UTF-16 column of a byte offset within one line.
 fn utf16_to_byte(line: &str, column: u32) -> usize {
+    if column == 0 {
+        return 0;
+    }
     let mut units = 0u32;
     for (index, ch) in line.char_indices() {
         let width = if (ch as u32) > 0xFFFF { 2 } else { 1 };

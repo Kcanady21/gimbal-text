@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What the server said it can do, reduced to the facts M3b needs.
+//! The server capabilities used by the editor.
 //!
 //! The client stores this once per process at `Ready` time and hands it to the
 //! UI, so a completion popup only opens for a server that has a completion
 //! provider and only listens for the trigger characters the server named.
 
-use lsp_types::{HoverProviderCapability, ServerCapabilities};
+use lsp_types::{HoverProviderCapability, OneOf, ServerCapabilities};
 
-/// The M3b-relevant part of a server's capabilities.
+/// The editor's view of a server's advertised capabilities.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerFeatures {
     /// `completionProvider` is present.
@@ -24,6 +24,12 @@ pub struct ServerFeatures {
     pub signature_triggers: Vec<String>,
     /// `signatureHelpProvider.retriggerCharacters`.
     pub signature_retriggers: Vec<String>,
+    pub definition: bool,
+    pub references: bool,
+    pub rename: bool,
+    pub prepare_rename: bool,
+    pub formatting: bool,
+    pub range_formatting: bool,
 }
 
 impl ServerFeatures {
@@ -51,6 +57,12 @@ impl ServerFeatures {
             signature_retriggers: signature
                 .and_then(|options| options.retrigger_characters.clone())
                 .unwrap_or_default(),
+            definition: enabled(&capabilities.definition_provider),
+            references: enabled(&capabilities.references_provider),
+            rename: enabled(&capabilities.rename_provider),
+            prepare_rename: matches!(&capabilities.rename_provider, Some(OneOf::Right(options)) if options.prepare_provider == Some(true)),
+            formatting: enabled(&capabilities.document_formatting_provider),
+            range_formatting: enabled(&capabilities.document_range_formatting_provider),
         }
     }
 
@@ -73,6 +85,10 @@ impl ServerFeatures {
                 .iter()
                 .any(|trigger| trigger == &text)
     }
+}
+
+fn enabled<T>(provider: &Option<OneOf<bool, T>>) -> bool {
+    matches!(provider, Some(OneOf::Left(true) | OneOf::Right(_)))
 }
 
 #[cfg(test)]

@@ -730,6 +730,79 @@ pub const COMMANDS: &[CommandSpec] = &[
         }],
     },
     CommandSpec {
+        name: "lsp.goto-definition",
+        summary: "Go to the definition of the name at the cursor.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.find-references",
+        summary: "Show references to the name at the cursor.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.rename",
+        summary: "Rename the name at the cursor across files.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "navigate.back",
+        summary: "Go back in the window’s navigation history.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "navigate.forward",
+        summary: "Go forward in the window’s navigation history.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.format",
+        summary: "Format the selection or document.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.format-on-save",
+        summary: "Toggle language-server formatting before saving.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.clear-references",
+        summary: "Return the Search page to project search.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "lsp.goto-definition-at",
+        summary: "Go to the definition of the clicked name.",
+        args: &[ArgSpec {
+            name: "offset",
+            kind: ArgKind::Number {
+                min: 0,
+                max: i32::MAX as i64,
+            },
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "lsp.choose-definition",
+        summary: "Open the selected definition.",
+        args: &[ArgSpec {
+            name: "index",
+            kind: ArgKind::Number {
+                min: 0,
+                max: i32::MAX as i64,
+            },
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "lsp.rename-to",
+        summary: "Rename the prepared symbol.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
         name: "lsp.hover",
         summary: "Show the language server's hover information at the cursor.",
         args: &[],

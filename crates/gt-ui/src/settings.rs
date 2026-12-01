@@ -120,6 +120,12 @@ pub fn show_on(ui: &Rc<EditorWindow>, start: Option<&str>) -> adw::Dialog {
         "view.trim-trailing-spaces",
     ));
     editor.box_.append(&final_newline_row(ui));
+    editor.box_.append(&switch_row(
+        ui,
+        "Format on Save",
+        |config| config.format_on_save,
+        "editor.format-on-save",
+    ));
     editor.box_.append(&section_label("Completion"));
     editor.box_.append(&completion_trigger_row(ui));
     editor.box_.append(&switch_row(

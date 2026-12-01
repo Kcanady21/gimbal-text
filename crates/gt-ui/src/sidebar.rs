@@ -165,6 +165,12 @@ pub struct Sidebar {
     next_generation: Cell<u64>,
     // ----- Search page -----
     search_pages: gtk::Stack,
+    search_head: gtk::Box,
+    references_head: gtk::Box,
+    references_label: gtk::Label,
+    references_back: gtk::Button,
+    references: Cell<bool>,
+    reference_targets: RefCell<HashMap<ReferenceKey, gt_core::lsp::workspace_edit::Target>>,
     search_entry: gtk::Entry,
     /// The ▸/▾ button at the field's start: shows or hides the replace row.
     search_replace_button: gtk::Button,
@@ -188,6 +194,7 @@ pub struct Sidebar {
     search_results: RefCell<Vec<FileMatches>>,
     search_current: Cell<Option<usize>>,
     search_generation: Cell<u64>,
+    reference_generation: Cell<u64>,
     search_handle: RefCell<Option<search::Search>>,
     search_debounce: RefCell<Option<glib::SourceId>>,
     search_preview_debounce: RefCell<Option<glib::SourceId>>,
@@ -209,6 +216,13 @@ pub struct Sidebar {
 }
 
 /// One match in the flat order next/previous result steps through.
+type ReferenceKey = (PathBuf, u32, u32, u32);
+type ReferenceFile = (
+    PathBuf,
+    String,
+    Vec<(gt_core::lsp::workspace_edit::Target, search::Match)>,
+);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SearchHit {
     path: PathBuf,
@@ -411,6 +425,18 @@ impl Sidebar {
         search_error.set_visible(false);
         search_head.append(&search_error);
         search_page.append(&search_head);
+        let references_head = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        references_head.set_visible(false);
+        let references_label = gtk::Label::new(None);
+        references_label.add_css_class("gl-reference-summary");
+        references_label.set_xalign(0.0);
+        references_label.set_wrap(true);
+        references_head.append(&references_label);
+        let references_back = gtk::Button::with_label("Back to search");
+        references_back.add_css_class("gl-sidebar-open");
+        references_back.set_halign(gtk::Align::Start);
+        references_head.append(&references_back);
+        search_page.append(&references_head);
 
         let search_pages = gtk::Stack::new();
         search_pages.set_vexpand(true);
@@ -596,6 +622,12 @@ impl Sidebar {
             requested_minimum: Cell::new(0),
             next_generation: Cell::new(0),
             search_pages,
+            search_head,
+            references_head,
+            references_label,
+            references_back,
+            references: Cell::new(false),
+            reference_targets: RefCell::new(HashMap::new()),
             search_entry,
             search_replace_button,
             search_replace_row,
@@ -615,6 +647,7 @@ impl Sidebar {
             search_results: RefCell::new(Vec::new()),
             search_current: Cell::new(None),
             search_generation: Cell::new(0),
+            reference_generation: Cell::new(0),
             search_handle: RefCell::new(None),
             search_debounce: RefCell::new(None),
             search_preview_debounce: RefCell::new(None),
@@ -773,6 +806,15 @@ impl Sidebar {
     }
 
     fn wire_search(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.references_back.connect_clicked(move |_| {
+            if let Some(sidebar) = weak.upgrade()
+                && let Some(ui) = sidebar.ui.borrow().upgrade()
+            {
+                ui.state()
+                    .dispatch(Caller::Ui, Invocation::new("search.clear-references"));
+            }
+        });
         let weak = Rc::downgrade(self);
         self.search_entry.connect_changed(move |_| {
             if let Some(sidebar) = weak.upgrade()
@@ -1143,7 +1185,7 @@ impl Sidebar {
         };
         self.pages.set_visible_child_name(name);
         if self.page.get() == Page::Search {
-            let inner = if self.project.borrow().is_some() {
+            let inner = if self.references.get() || self.project.borrow().is_some() {
                 "results"
             } else {
                 "noproject"
@@ -1169,7 +1211,11 @@ impl Sidebar {
         self.apply_page();
         self.log_page_widths();
         if page == Page::Search {
-            self.search_entry.grab_focus();
+            if self.references.get() {
+                self.references_back.grab_focus();
+            } else {
+                self.search_entry.grab_focus();
+            }
         }
         if page == Page::Problems {
             self.refresh_problems();
@@ -1361,9 +1407,59 @@ impl Sidebar {
 
     // ----- find in files -------------------------------------------------
 
+    #[cfg(test)]
+    pub fn is_references_for_test(&self) -> bool {
+        self.references.get()
+    }
+
+    pub fn search_revision(&self) -> u64 {
+        self.reference_generation.get()
+    }
+
+    pub fn show_references(
+        self: &Rc<Self>,
+        summary: &str,
+        files: impl IntoIterator<Item = ReferenceFile>,
+    ) {
+        self.clear_search();
+        self.set_references_mode(true);
+        self.references_label.set_text(summary);
+        for (path, relative, mut hits) in files {
+            hits.sort_by_key(|(_, found)| (found.line, found.start, found.end));
+            let matches = hits
+                .into_iter()
+                .map(|(target, found)| {
+                    self.reference_targets
+                        .borrow_mut()
+                        .insert((path.clone(), found.line, found.start, found.end), target);
+                    found
+                })
+                .collect();
+            self.append_file_matches(FileMatches {
+                path,
+                relative,
+                matches,
+            });
+        }
+        self.set_page(Page::Search);
+    }
+
+    fn set_references_mode(&self, active: bool) {
+        self.references.set(active);
+        self.search_head.set_visible(!active);
+        self.references_head.set_visible(active);
+        self.apply_page();
+    }
+
+    pub fn back_to_search(self: &Rc<Self>) {
+        self.run_search();
+        self.set_page(Page::Search);
+    }
+
     /// The `search.find-in-files` entry point: show the page, fill the field
     /// from the selection, and run.
     pub fn find_in_files(self: &Rc<Self>) {
+        self.clear_references_mode();
         self.set_page(Page::Search);
         if let Some(ui) = self.ui.borrow().upgrade()
             && let Some(text) = ui.selection_text()
@@ -1382,6 +1478,7 @@ impl Sidebar {
 
     /// `search.replace-in-files`: the Search page with its replace field shown.
     pub fn replace_in_files(self: &Rc<Self>) {
+        self.clear_references_mode();
         self.set_page(Page::Search);
         self.set_replace_visible(true);
         if let Some(ui) = self.ui.borrow().upgrade()
@@ -1401,6 +1498,7 @@ impl Sidebar {
 
     /// `search.toggle-replace`: show or hide the replace row.
     pub fn toggle_replace(self: &Rc<Self>) {
+        self.clear_references_mode();
         self.set_page(Page::Search);
         self.set_replace_visible(!self.replace_visible.get());
     }
@@ -1544,7 +1642,10 @@ impl Sidebar {
 
     /// Re-run the current search, after a replace changed the buffers.
     pub fn search_again(self: &Rc<Self>) {
-        if self.page.get() != Page::Search || self.project.borrow().is_none() {
+        if self.references.get()
+            || self.page.get() != Page::Search
+            || self.project.borrow().is_none()
+        {
             return;
         }
         if self.search_entry.text().trim().is_empty() {
@@ -1581,6 +1682,7 @@ impl Sidebar {
         self.search_root_store.remove_all();
         self.search_stores.borrow_mut().clear();
         self.search_hits.borrow_mut().clear();
+        self.reference_targets.borrow_mut().clear();
         self.search_current.set(None);
         for file in results {
             self.append_file_matches(file);
@@ -1635,13 +1737,7 @@ impl Sidebar {
     }
 
     fn run_search(self: &Rc<Self>) {
-        if let Some(source) = self.search_debounce.borrow_mut().take() {
-            source.remove();
-        }
-        if let Some(handle) = self.search_handle.borrow_mut().take() {
-            handle.cancel();
-        }
-        self.clear_results();
+        self.clear_search();
         let Some(root) = self.project.borrow().clone() else {
             self.apply_page();
             return;
@@ -1697,7 +1793,19 @@ impl Sidebar {
         self.show_search_error("");
     }
 
+    fn clear_references_mode(self: &Rc<Self>) {
+        if self.references.get() {
+            self.clear_search();
+        } else {
+            self.reference_generation
+                .set(self.reference_generation.get().wrapping_add(1));
+        }
+    }
+
     fn clear_search(self: &Rc<Self>) {
+        self.set_references_mode(false);
+        self.reference_generation
+            .set(self.reference_generation.get().wrapping_add(1));
         if let Some(source) = self.search_debounce.borrow_mut().take() {
             source.remove();
         }
@@ -1950,7 +2058,7 @@ impl Sidebar {
                     let shown = search::shown_line(&text, start, end);
                     crate::log_verbose!("search", "bound {relative}:{line} {:?}", shown.text);
                     let preview = bind_weak.upgrade().and_then(|sidebar| {
-                        if !sidebar.replace_visible.get() {
+                        if sidebar.references.get() || !sidebar.replace_visible.get() {
                             return None;
                         }
                         Some(preview_line(
@@ -2024,9 +2132,12 @@ impl Sidebar {
                 end,
                 ..
             } => {
-                if let Some(ui) = self.ui.borrow().upgrade() {
-                    ui.open_match_at(&path, line, start, end);
+                if let Some(index) = self.search_hits.borrow().iter().position(|hit| {
+                    hit.path == path && hit.line == line && hit.start == start && hit.end == end
+                }) {
+                    self.search_current.set(Some(index));
                 }
+                self.jump_to_hit(&path, line, start, end);
             }
         }
     }
@@ -2052,9 +2163,7 @@ impl Sidebar {
         let hit = hits[next].clone();
         drop(hits);
         self.search_current.set(Some(next));
-        if let Some(ui) = self.ui.borrow().upgrade() {
-            ui.open_match_at(&hit.path, hit.line, hit.start, hit.end);
-        }
+        self.jump_to_hit(&hit.path, hit.line, hit.start, hit.end);
         self.select_search_hit(&hit);
         crate::log_verbose!(
             "search",
@@ -2064,6 +2173,22 @@ impl Sidebar {
             hit.relative,
             hit.line
         );
+    }
+
+    fn jump_to_hit(&self, path: &Path, line: u32, start: u32, end: u32) {
+        let Some(ui) = self.ui.borrow().upgrade() else {
+            return;
+        };
+        if let Some(target) = self
+            .reference_targets
+            .borrow()
+            .get(&(path.to_path_buf(), line, start, end))
+            .cloned()
+        {
+            ui.jump_target(target);
+        } else {
+            ui.jump_search_match(path, line, start, end);
+        }
     }
 
     fn select_search_hit(&self, hit: &SearchHit) {
@@ -2831,6 +2956,9 @@ impl Sidebar {
     /// File; a match row offers Replace This Match. Both end in commands from
     /// the registry.
     fn search_context_menu(self: &Rc<Self>, row: &SearchRow, anchor: &gtk::Widget) {
+        if self.references.get() {
+            return;
+        }
         let Some(ui) = self.ui.borrow().upgrade() else {
             return;
         };

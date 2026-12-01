@@ -230,7 +230,24 @@ impl State {
     /// Give a `ServerEvent` to the manager, the log and every window.
     fn handle_lsp_event(self: &Rc<Self>, event: ServerEvent) {
         self.lsp.borrow_mut().note_event(&event);
+        if let ServerEvent::ApplyEdit(request) = event {
+            let window = self
+                .active_window()
+                .filter(|ui| ui.uses_client(request.client))
+                .or_else(|| {
+                    self.window_list()
+                        .into_iter()
+                        .find(|ui| ui.uses_client(request.client))
+                });
+            if let Some(window) = window {
+                window.apply_server_edit(request);
+            } else {
+                request.respond(Err("No editor window has a document open for this server"));
+            }
+            return;
+        }
         match &event {
+            ServerEvent::ApplyEdit(_) => unreachable!(),
             ServerEvent::Started {
                 name, command, key, ..
             } => crate::log!(
@@ -930,6 +947,10 @@ impl State {
             .filter(|command| command.args.is_empty())
         {
             let action = format!("app.{}", action_name(command.name));
+            // Rename belongs to editor views. The tree owns its F2 command.
+            if command.name == "lsp.rename" {
+                continue;
+            }
             let accelerators: Vec<String> = self
                 .config
                 .borrow()
@@ -943,6 +964,24 @@ impl State {
                 crate::log!("shortcut", "{} is {}", command.name, refs.join(", "));
             }
         }
+    }
+
+    pub(crate) fn rename_accelerator(
+        &self,
+        key: gtk::gdk::Key,
+        modifiers: gtk::gdk::ModifierType,
+    ) -> bool {
+        if self.accelerators_suspended.get() {
+            return false;
+        }
+        let config = self.config.borrow();
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        config.accelerators("lsp.rename").iter().any(|accelerator| {
+            !(config.vim_mode && vim_takes(accelerator))
+                && gtk::accelerator_parse(accelerator).is_some_and(|(expected, mask)| {
+                    expected.to_lower() == key.to_lower() && mask == modifiers
+                })
+        })
     }
 
     /// Clear every application accelerator while a shortcut row is capturing.
@@ -1607,7 +1646,7 @@ impl State {
         }
     }
 
-    fn window_list(&self) -> Vec<Rc<EditorWindow>> {
+    pub(crate) fn window_list(&self) -> Vec<Rc<EditorWindow>> {
         // Closed windows unregister from their `destroy` handler, so every
         // entry here is still open.
         self.windows.borrow().clone()
@@ -2047,6 +2086,46 @@ impl State {
             "editor.word-completion" => {
                 self.toggle_bool("word_completion", |config| &mut config.word_completion)
             }
+            "editor.format-on-save" => {
+                self.toggle_bool("format_on_save", |config| &mut config.format_on_save)
+            }
+            "lsp.goto-definition"
+            | "lsp.goto-definition-at"
+            | "lsp.find-references"
+            | "lsp.rename"
+            | "lsp.rename-to"
+            | "lsp.choose-definition"
+            | "navigate.back"
+            | "navigate.forward"
+            | "editor.format" => {
+                let Some(window) = self.active_window() else {
+                    return;
+                };
+                match invocation.name() {
+                    "lsp.goto-definition" => window.request_symbol("textDocument/definition", None),
+                    "lsp.goto-definition-at" => {
+                        if let Some(ArgValue::Number(offset)) = invocation.get("offset") {
+                            window.request_symbol("textDocument/definition", Some(*offset as i32));
+                        }
+                    }
+                    "lsp.find-references" => window.request_symbol("textDocument/references", None),
+                    "lsp.rename" => window.request_symbol("textDocument/prepareRename", None),
+                    "lsp.rename-to" => {
+                        if let Some(ArgValue::Text(name)) = invocation.get("name") {
+                            window.rename_to(name);
+                        }
+                    }
+                    "lsp.choose-definition" => {
+                        if let Some(ArgValue::Number(index)) = invocation.get("index") {
+                            window.choose_definition(*index as usize);
+                        }
+                    }
+                    "navigate.back" => window.navigate(false),
+                    "navigate.forward" => window.navigate(true),
+                    "editor.format" => window.format_document(),
+                    _ => unreachable!(),
+                }
+            }
             "editor.completion-trigger" => {
                 let Some(ArgValue::Text(trigger)) = invocation.get("trigger") else {
                     crate::log!(
@@ -2282,6 +2361,7 @@ impl State {
             }
             "search.quick-open"
             | "search.find-in-files"
+            | "search.clear-references"
             | "search.next-result"
             | "search.previous-result"
             | "search.replace-in-files"
@@ -2296,6 +2376,7 @@ impl State {
                 match invocation.name() {
                     "search.quick-open" => window.quick_open(),
                     "search.find-in-files" => window.find_in_files(),
+                    "search.clear-references" => window.clear_references(),
                     "search.next-result" => window.search_step(true),
                     "search.previous-result" => window.search_step(false),
                     "search.replace-in-files" => window.replace_in_files(),

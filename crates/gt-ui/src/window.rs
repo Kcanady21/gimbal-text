@@ -49,6 +49,8 @@ use gt_core::search::{self, ReplaceEdit, SearchOptions};
 use gt_core::workspace::{self, FocusDir, TabId};
 use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
+mod code_actions;
+
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabView {
@@ -116,6 +118,7 @@ struct LspDoc {
     server_name: String,
     /// The last version sent in `didOpen`/`didChange`.
     version: i32,
+    epoch: u64,
     open: bool,
     sync: SyncKind,
     include_text: bool,
@@ -142,6 +145,7 @@ impl Default for LspDoc {
             state: ClientState::Stopped,
             server_name: String::new(),
             version: 0,
+            epoch: 0,
             open: false,
             sync: SyncKind::None,
             include_text: false,
@@ -188,6 +192,8 @@ pub struct Document {
     view_ids: RefCell<Vec<u64>>,
     /// The language-server client and this file's diagnostics.
     lsp: RefCell<LspDoc>,
+    revision: Cell<u64>,
+    loaded_revision: Cell<u64>,
 }
 
 pub struct Tab {
@@ -201,6 +207,8 @@ pub struct Tab {
     vim: RefCell<Option<Vim>>,
     /// A selection to make once the file has loaded (a find-in-files row).
     pending_match: RefCell<Option<(u32, u32, u32)>>,
+    loading_path: RefCell<Option<PathBuf>>,
+    loading_position: Cell<Option<(i32, i32)>>,
     /// This view's cursor, saved when another view takes the shared buffer's
     /// insert mark and restored when this view is focused again.
     saved_cursor: Cell<i32>,
@@ -308,6 +316,8 @@ impl Document {
             admin: Cell::new(false),
             view_ids: RefCell::new(Vec::new()),
             lsp: RefCell::new(LspDoc::default()),
+            revision: Cell::new(0),
+            loaded_revision: Cell::new(0),
         })
     }
 }
@@ -686,6 +696,7 @@ pub struct EditorWindow {
     signature_help: RefCell<Option<SignatureHelp>>,
     signature_index: Cell<usize>,
     signature_tab: RefCell<Option<Weak<Tab>>>,
+    code: code_actions::CodeActions,
 }
 
 impl EditorWindow {
@@ -878,6 +889,7 @@ impl EditorWindow {
             signature_help: RefCell::new(None),
             signature_index: Cell::new(0),
             signature_tab: RefCell::new(None),
+            code: code_actions::CodeActions::default(),
         });
         // `destroy` runs after the window can no longer be closed and before
         // its GObject goes away. `close-request` is the reliable moment to ask
@@ -3480,10 +3492,10 @@ impl EditorWindow {
     /// Open a find-in-files match: raise or load the file, then select the
     /// match's character range on its 1-based line.
     pub fn open_match_at(self: &Rc<Self>, path: &Path, line: u32, start: u32, end: u32) {
-        let Some((tab, created)) = self.open_tab_at(path, Some(line), None) else {
+        let Some((tab, _)) = self.open_tab_at(path, Some(line), None) else {
             return;
         };
-        if created {
+        if tab.loading.get() {
             // `load_file` is asynchronous; the completion applies this.
             *tab.pending_match.borrow_mut() = Some((line, start, end));
         } else {
@@ -3499,17 +3511,33 @@ impl EditorWindow {
         line: Option<u32>,
         column: Option<u32>,
     ) -> Option<(Rc<Tab>, bool)> {
+        self.open_tab_in(path, line, column, false)
+    }
+
+    fn open_tab_in(
+        self: &Rc<Self>,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+        standalone: bool,
+    ) -> Option<(Rc<Tab>, bool)> {
         if let Some(index) = self.existing_view_for(path) {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
-            tab.put_position(line, column);
+            if tab.loading.get()
+                && let Some(position) = position(line, column)
+            {
+                tab.loading_position.set(Some(position));
+            } else {
+                tab.put_position(line, column);
+            }
             return Some((tab, false));
         }
         let tab = match self.pristine_untitled() {
             Some(tab) => tab,
             None => {
                 let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
-                self.push_tab(tab.clone());
+                self.push_tab_in(tab.clone(), standalone);
                 tab
             }
         };
@@ -3590,15 +3618,13 @@ impl EditorWindow {
             .flatten()
             .unwrap_or_default();
         let tabs = self.tabs.borrow();
+        let matches = |tab: &Rc<Tab>| {
+            tab.path.borrow().as_deref() == Some(path)
+                || tab.loading_path.borrow().as_deref() == Some(path)
+        };
         tabs.iter()
-            .position(|tab| {
-                tab.path.borrow().as_deref() == Some(path)
-                    && focused.contains(&TabId::from_raw(tab.id))
-            })
-            .or_else(|| {
-                tabs.iter()
-                    .position(|tab| tab.path.borrow().as_deref() == Some(path))
-            })
+            .position(|tab| matches(tab) && focused.contains(&TabId::from_raw(tab.id)))
+            .or_else(|| tabs.iter().position(matches))
     }
 
     fn pristine_untitled(&self) -> Option<Rc<Tab>> {
@@ -4030,6 +4056,7 @@ impl EditorWindow {
             .unwrap_or(false);
         let closed = self.model_mut(|window| {
             if close_group {
+                window.focus_tab(id)?;
                 window.group_close().map(|closed| closed.tabs)
             } else {
                 window.tab_close(id).map(|closed| vec![closed.tab])
@@ -4477,6 +4504,8 @@ impl EditorWindow {
             scroller,
             vim: RefCell::new(None),
             pending_match: RefCell::new(None),
+            loading_path: RefCell::new(None),
+            loading_position: Cell::new(None),
             saved_cursor: Cell::new(0),
             saved_selection: RefCell::new(None),
             pending_restore: RefCell::new(None),
@@ -4532,6 +4561,12 @@ impl EditorWindow {
         // the pre-edit positions LSP ranges use.
         if !tab.doc.lsp.borrow().wired {
             tab.doc.lsp.borrow_mut().wired = true;
+            let weak_doc = Rc::downgrade(&tab.doc);
+            tab.buffer.connect_changed(move |_| {
+                if let Some(doc) = weak_doc.upgrade() {
+                    doc.revision.set(doc.revision.get().wrapping_add(1));
+                }
+            });
             let weak = Rc::downgrade(self);
             let weak_doc = Rc::downgrade(&tab.doc);
             tab.doc
@@ -4634,6 +4669,7 @@ impl EditorWindow {
             }
         });
         tab.view.add_controller(focus);
+        self.install_code_actions(tab);
 
         let weak = Rc::downgrade(self);
         tab.scroller.connect_map(move |_| {
@@ -4746,12 +4782,19 @@ impl EditorWindow {
     }
 
     fn push_tab(self: &Rc<Self>, tab: Rc<Tab>) {
+        self.push_tab_in(tab, false);
+    }
+
+    fn push_tab_in(self: &Rc<Self>, tab: Rc<Tab>, standalone: bool) {
         self.tabs.borrow_mut().push(tab.clone());
         let tab_id = TabId::from_raw(tab.id);
         {
             let mut model = self.workspace.borrow_mut();
             match model.as_mut() {
                 None => *model = Some(workspace::Window::new(tab_id)),
+                Some(window) if standalone => {
+                    window.add_standalone(tab_id, None);
+                }
                 Some(window) => {
                     window.add_to_focused(tab_id);
                 }
@@ -4865,6 +4908,8 @@ impl EditorWindow {
             tab.buffer.set_implicit_trailing_newline(final_newline);
         }
         tab.loading.set(true);
+        *tab.loading_path.borrow_mut() = file.path();
+        tab.loading_position.set(restore);
         let source_file = sourceview5::File::new();
         source_file.set_location(Some(&file));
         let loader = sourceview5::FileLoader::new(&tab.buffer, &source_file);
@@ -4881,6 +4926,8 @@ impl EditorWindow {
                 return;
             };
             tab.loading.set(false);
+            tab.loading_path.borrow_mut().take();
+            let restore = tab.loading_position.take();
             match result {
                 Ok(()) => {
                     let encoding = info.encoding();
@@ -5028,6 +5075,7 @@ impl EditorWindow {
         self.watch_monitor(tab);
         self.add_recent(&Some(path.to_path_buf()));
         tab.loaded.set(true);
+        tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
             Notice::Generated
         } else {
@@ -5130,6 +5178,7 @@ impl EditorWindow {
         self.watch_monitor(tab);
         self.add_recent(&path);
         tab.loaded.set(true);
+        tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
             Notice::Generated
         } else {
@@ -5242,6 +5291,10 @@ impl EditorWindow {
     /// [`Self::prepare_buffer_for_save`]); only the newline spelling and the
     /// encoding remain.
     fn save_admin(self: &Rc<Self>, tab: &Rc<Tab>, done: SaveDone) {
+        self.format_before_save(tab, Box::new(move |ui, tab| ui.save_admin_now(tab, done)));
+    }
+
+    fn save_admin_now(self: &Rc<Self>, tab: &Rc<Tab>, done: SaveDone) {
         if !tab.loaded.get() {
             self.toast("Open this file as administrator before saving it.");
             return;
@@ -5347,6 +5400,13 @@ impl EditorWindow {
     }
 
     fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
+        self.format_before_save(
+            tab,
+            Box::new(move |ui, tab| ui.save_to_now(tab, target, done)),
+        );
+    }
+
+    fn save_to_now(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
         let editorconfig = self.prepare_buffer_for_save(tab);
 
         let source = sourceview5::File::new();
@@ -6558,6 +6618,9 @@ impl EditorWindow {
         result: Option<serde_json::Value>,
         error: Option<serde_json::Value>,
     ) {
+        if self.code_response(client, id, result.as_ref(), error.as_ref()) {
+            return;
+        }
         if let Some(sender) = self.completion_waiters.borrow_mut().remove(&id) {
             let _ = sender.try_send(if error.is_some() { None } else { result });
             return;
@@ -7184,7 +7247,7 @@ impl EditorWindow {
                 return;
             };
             let sync = lsp.sync;
-            if sync == SyncKind::None {
+            if sync == SyncKind::None || lsp.pending.is_empty() {
                 lsp.pending.clear();
                 return;
             }
@@ -7198,9 +7261,6 @@ impl EditorWindow {
                 (client, uri, version, sync, Vec::new(), Some(text))
             } else {
                 let edits = std::mem::take(&mut lsp.pending);
-                if edits.is_empty() {
-                    return;
-                }
                 (client, uri, version, sync, edits, None)
             }
         };
@@ -7336,6 +7396,7 @@ impl EditorWindow {
                 return;
             };
             lsp.version = 1;
+            lsp.epoch = lsp.epoch.wrapping_add(1);
             lsp.open = true;
             lsp.pending.clear();
             (client, uri, language)
@@ -7661,7 +7722,8 @@ impl EditorWindow {
             }
             ServerEvent::Traffic { .. }
             | ServerEvent::Stderr { .. }
-            | ServerEvent::LogMessage { .. } => {}
+            | ServerEvent::LogMessage { .. }
+            | ServerEvent::ApplyEdit(_) => {}
         }
         self.update_status();
     }
@@ -8575,13 +8637,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(project);
     }
 
-    fn fake_server_path() -> Option<PathBuf> {
+    pub(super) fn fake_server_path() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let candidate = exe.parent()?.parent()?.join("gt-lsp-fake");
         candidate.is_file().then_some(candidate)
     }
 
-    fn test_window_with_project() -> (Rc<EditorWindow>, PathBuf) {
+    pub(super) fn test_window_with_project() -> (Rc<EditorWindow>, PathBuf) {
         let application = adw::Application::builder()
             .application_id("io.github.kcanady21.GimbalText.Test")
             .build();
@@ -8600,7 +8662,7 @@ mod tests {
         (ui, project)
     }
 
-    fn labels_under(widget: &gtk::Widget) -> Vec<String> {
+    pub(super) fn labels_under(widget: &gtk::Widget) -> Vec<String> {
         let mut labels = Vec::new();
         let mut child = widget.first_child();
         while let Some(current) = child {
@@ -8613,7 +8675,7 @@ mod tests {
         labels
     }
 
-    fn settle(done: impl Fn() -> bool) {
+    pub(super) fn settle(done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {

@@ -121,6 +121,12 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ),
     ("view.text-zoom-reset", &["<Control>0"]),
     ("editor.complete", &["<Control>space"]),
+    ("lsp.goto-definition", &["F12"]),
+    ("lsp.find-references", &["<Shift>F12"]),
+    ("lsp.rename", &["F2"]),
+    ("navigate.back", &["<Alt>Left"]),
+    ("navigate.forward", &["<Alt>Right"]),
+    ("editor.format", &["<Control><Shift>i"]),
     ("editor.signature-help", &["<Control><Shift>space"]),
     ("split.focus-left", &["<Control><Alt>Left"]),
     ("split.focus-right", &["<Control><Alt>Right"]),
@@ -207,6 +213,8 @@ pub struct Config {
     pub completion_delay: i64,
     /// Offer words from the open documents below the server's completions.
     pub word_completion: bool,
+    /// Ask the document's language server to format before saving.
+    pub format_on_save: bool,
     /// Whether the project sidebar starts expanded.
     pub sidebar_visible: bool,
     /// The saved sidebar width in design pixels, before the scale setting.
@@ -272,6 +280,7 @@ impl Default for Config {
             completion_trigger: DEFAULT_COMPLETION_TRIGGER.to_string(),
             completion_delay: DEFAULT_COMPLETION_DELAY,
             word_completion: true,
+            format_on_save: false,
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             show_ignored: false,
@@ -523,6 +532,9 @@ pub fn parse(text: &str) -> Loaded {
                     DEFAULT_COMPLETION_DELAY as f64,
                     &mut loaded.warnings,
                 ) as i64;
+            }
+            "format_on_save" => {
+                loaded.config.format_on_save = boolean(key, item, false, &mut loaded.warnings);
             }
             "word_completion" => {
                 loaded.config.word_completion = boolean(key, item, true, &mut loaded.warnings);
@@ -1362,6 +1374,23 @@ mod tests {
             Some(&"search.replace-in-files")
         );
         assert_eq!(owner.get("<control><alt>s"), Some(&"file.save-all"));
+    }
+
+    #[test]
+    fn format_on_save_is_opt_in_and_code_actions_have_defaults() {
+        assert!(!parse("").config.format_on_save);
+        assert!(parse("format_on_save = true").config.format_on_save);
+        let config = Config::default();
+        for (command, accelerator) in [
+            ("lsp.goto-definition", "F12"),
+            ("lsp.find-references", "<Shift>F12"),
+            ("lsp.rename", "F2"),
+            ("navigate.back", "<Alt>Left"),
+            ("navigate.forward", "<Alt>Right"),
+            ("editor.format", "<Control><Shift>i"),
+        ] {
+            assert_eq!(config.accelerator(command).as_deref(), Some(accelerator));
+        }
     }
 
     #[test]
