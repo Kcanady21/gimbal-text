@@ -24,3 +24,4 @@ pub mod quick_open;
 pub mod recovery;
 pub mod search;
 pub mod walk;
+pub mod workspace;

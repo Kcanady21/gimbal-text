@@ -12,6 +12,7 @@ mod root;
 mod sidebar;
 mod sidebar_layout;
 mod spell;
+mod split;
 mod window;
 
 use std::cell::RefCell;

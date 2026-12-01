@@ -22,7 +22,7 @@ use crate::look::icons::{self, MockupIcon};
 use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, scaled};
 use crate::platform;
 use crate::spell;
-use crate::window::{EditorWindow, TabView};
+use crate::window::{EditorWindow, GroupView, TabView};
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::FOLLOW_DESKTOP;
 use gt_core::format::LineEnding;
@@ -239,12 +239,12 @@ impl Header {
         self.refresh(ui);
     }
 
-    /// Rebuild the strip from the window's tabs, collapsing to the overflow
+    /// Rebuild the strip from the window's pills, collapsing to the overflow
     /// pill when `header_fits` says the pills cannot fit.
     pub fn refresh(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
         self.scale.set(ui.state().scale());
         self.ui_text.set(ui.state().ui_text_size());
-        let views = ui.tab_views();
+        let views = ui.group_views();
         let collapsed = self.update_layout(ui, views.len(), ui.tab_count());
 
         // The old popover is unparented by its pill's destroy handler as the
@@ -269,8 +269,9 @@ impl Header {
         log::write_line(
             "header",
             format_args!(
-                "{} tab(s), {} pills, overflow {}",
+                "{} pill(s), {} tab(s), {} pills, overflow {}",
                 views.len(),
+                ui.tab_count(),
                 self.pills.borrow().len(),
                 collapsed
             ),
@@ -310,7 +311,7 @@ impl Header {
         self: &Rc<Self>,
         ui: &Rc<EditorWindow>,
         index: usize,
-        view: &TabView,
+        view: &GroupView,
     ) -> gtk::Widget {
         let pill = gtk::CenterBox::new();
         pill.add_css_class("gl-pill");
@@ -319,23 +320,44 @@ impl Header {
         if view.active {
             pill.add_css_class("active");
         }
-        pill.set_tooltip_text(Some(&view.title));
+        if view.selected {
+            pill.add_css_class("selected");
+        }
+        let tooltip = if view.split {
+            format!("{} ({} tiles)", view.title, view.tabs.len())
+        } else {
+            view.title.clone()
+        };
+        pill.set_tooltip_text(Some(&tooltip));
         pill.update_property(&[gtk::accessible::Property::Label(view.title.as_str())]);
         let chars = css::tab_title_chars(self.scale.get(), self.ui_text.get());
-        pill.set_center_widget(Some(&tab_content(view, chars)));
+        pill.set_center_widget(Some(&tab_content(
+            &TabView {
+                title: view.title.clone(),
+                active: view.active,
+                modified: view.modified,
+                admin: view.admin,
+            },
+            chars,
+        )));
 
         let close = gtk::Button::new();
         close.add_css_class("gl-pill-close");
         close.set_valign(gtk::Align::Center);
-        close.set_tooltip_text(Some("Close Tab"));
-        close.update_property(&[gtk::accessible::Property::Label("Close Tab")]);
+        let close_label = if view.split {
+            "Close Group"
+        } else {
+            "Close Tab"
+        };
+        close.set_tooltip_text(Some(close_label));
+        close.update_property(&[gtk::accessible::Property::Label(close_label)]);
         close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
         let weak_ui = Rc::downgrade(ui);
         close.connect_clicked(move |_| {
             let weak = weak_ui.clone();
             glib::idle_add_local_once(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.close_tab(index);
+                    ui.close_pill(index);
                 }
             });
         });
@@ -344,15 +366,29 @@ impl Header {
         let click = gtk::GestureClick::new();
         click.set_button(1);
         let weak_ui = Rc::downgrade(ui);
-        click.connect_released(move |_, _, _, _| {
+        click.connect_released(move |gesture, _, _, _| {
+            let state = gesture.current_event_state();
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let weak = weak_ui.clone();
             glib::idle_add_local_once(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.activate_tab(index);
+                    ui.pill_clicked(index, ctrl, shift);
                 }
             });
         });
         pill.add_controller(click);
+
+        let right = gtk::GestureClick::new();
+        right.set_button(3);
+        let weak_ui = Rc::downgrade(ui);
+        let anchor = pill.clone().upcast::<gtk::Widget>();
+        right.connect_pressed(move |_, _, x, y| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.pill_menu(index, &anchor, x, y);
+            }
+        });
+        pill.add_controller(right);
 
         let drag = gtk::GestureDrag::new();
         let header_begin = self.clone();
@@ -402,12 +438,13 @@ impl Header {
         wrapper.upcast()
     }
 
-    fn make_accordion(self: &Rc<Self>, ui: &Rc<EditorWindow>, views: &[TabView]) -> gtk::Widget {
+    fn make_accordion(self: &Rc<Self>, ui: &Rc<EditorWindow>, views: &[GroupView]) -> gtk::Widget {
         let pill = gtk::CenterBox::new();
         pill.add_css_class("gl-pill");
         pill.add_css_class("accordion");
         pill.set_valign(gtk::Align::Center);
-        let label = gtk::Label::new(Some(&format!("{} tabs", views.len())));
+        let count: usize = views.iter().map(|view| view.tabs.len()).sum();
+        let label = gtk::Label::new(Some(&format!("{count} tabs")));
         pill.set_center_widget(Some(&label));
         pill.set_can_focus(true);
 
@@ -421,7 +458,15 @@ impl Header {
             let choose = gtk::Button::new();
             choose.add_css_class("gl-menu-item");
             choose.set_hexpand(true);
-            choose.set_child(Some(&tab_content(view, 48)));
+            choose.set_child(Some(&tab_content(
+                &TabView {
+                    title: view.title.clone(),
+                    active: view.active,
+                    modified: view.modified,
+                    admin: view.admin,
+                },
+                48,
+            )));
             let weak_ui = Rc::downgrade(ui);
             let weak_popover = popover.clone();
             choose.connect_clicked(move |_| {
@@ -429,7 +474,7 @@ impl Header {
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
-                        ui.activate_tab(index);
+                        ui.pill_clicked(index, false, false);
                     }
                 });
             });
@@ -438,8 +483,8 @@ impl Header {
             let close = gtk::Button::new();
             close.add_css_class("gl-pill-close");
             close.set_valign(gtk::Align::Center);
-            close.set_tooltip_text(Some("Close Tab"));
-            close.update_property(&[gtk::accessible::Property::Label("Close Tab")]);
+            close.set_tooltip_text(Some("Close"));
+            close.update_property(&[gtk::accessible::Property::Label("Close")]);
             close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
             let weak_ui = Rc::downgrade(ui);
             let weak_popover = popover.clone();
@@ -448,7 +493,7 @@ impl Header {
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
-                        ui.close_tab(index);
+                        ui.close_pill(index);
                     }
                 });
             });
@@ -679,6 +724,21 @@ impl Header {
         menu.append(&self.size_row(&ui, SizeKind::Scale));
         menu.append(&self.size_row(&ui, SizeKind::UiText));
         menu.append(&self.size_row(&ui, SizeKind::Editor));
+
+        menu.append(&rule());
+        menu.append(&heading("Split"));
+        menu.append(&self.menu_item(&ui, "Split View", "group.split", &popover));
+        menu.append(&self.menu_item(&ui, "Add Column", "split.add-column", &popover));
+        menu.append(&self.menu_item(&ui, "Show in New Tile", "split.show-in-new-tile", &popover));
+        menu.append(&self.menu_item(&ui, "Open in Own Tab", "tab.open-in-own-tab", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Left", "split.focus-left", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Right", "split.focus-right", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Up", "split.focus-up", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Down", "split.focus-down", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Left", "split.move-tile-left", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Right", "split.move-tile-right", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Up", "split.move-tile-up", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Down", "split.move-tile-down", &popover));
 
         menu.append(&rule());
         menu.append(&heading("Editor"));
@@ -1252,7 +1312,7 @@ impl Header {
     }
 }
 
-fn tab_content(view: &TabView, max_chars: i32) -> gtk::Box {
+pub(crate) fn tab_content(view: &TabView, max_chars: i32) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     content.set_valign(gtk::Align::Center);
     if view.modified {

@@ -23,6 +23,7 @@ use crate::root;
 use crate::sidebar::Sidebar;
 use crate::sidebar_layout;
 use crate::spell;
+use crate::split;
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
 use gt_core::document;
@@ -32,6 +33,7 @@ use gt_core::paths;
 use gt_core::project::{Project, ProjectSlot, moved_path};
 use gt_core::recovery::{self, Meta, Recovered};
 use gt_core::search::{self, ReplaceEdit, SearchOptions};
+use gt_core::workspace::{self, FocusDir, TabId};
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,18 @@ pub struct TabView {
     pub active: bool,
     pub modified: bool,
     pub admin: bool,
+}
+
+/// What the header needs to draw one pill: a single tab or a split group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupView {
+    pub title: String,
+    pub active: bool,
+    pub selected: bool,
+    pub split: bool,
+    pub modified: bool,
+    pub admin: bool,
+    pub tabs: Vec<TabView>,
 }
 
 /// One Replace All run from the Search page: the query and options the search
@@ -76,17 +90,13 @@ struct Vim {
     controller: gtk::EventControllerKey,
 }
 
-struct Tab {
-    /// Stable for this tab's lifetime; `--wait` follows it until the tab
-    /// closes.
-    id: u64,
+/// One file: the buffer and everything that belongs to the file rather than
+/// to a view of it. Two [`Tab`]s may share one document, so an edit in one
+/// shows in the other and only the last view's close asks to save.
+struct Document {
     name: RefCell<String>,
     buffer: sourceview5::Buffer,
-    view: sourceview5::View,
-    scroller: gtk::ScrolledWindow,
-    stack_name: String,
     language: RefCell<Option<sourceview5::Language>>,
-    vim: RefCell<Option<Vim>>,
     file: RefCell<Option<gio::File>>,
     path: RefCell<Option<PathBuf>>,
     encoding: RefCell<Option<sourceview5::Encoding>>,
@@ -99,8 +109,6 @@ struct Tab {
     snapshot: RefCell<Option<glib::SourceId>>,
     loading: Cell<bool>,
     suppress_monitor: Cell<bool>,
-    /// A selection to make once the file has loaded (a find-in-files row).
-    pending_match: RefCell<Option<(u32, u32, u32)>>,
     notice: Cell<Notice>,
     /// The file's contents have arrived; an unreadable or still-loading path
     /// must never be saved as an empty buffer.
@@ -109,6 +117,70 @@ struct Tab {
     generated: Cell<bool>,
     /// A save went through the helper, so later saves do too.
     admin: Cell<bool>,
+    /// Every view id that has shown this document, so `--wait` returns when
+    /// the document's last view closes, not its first.
+    view_ids: RefCell<Vec<u64>>,
+}
+
+struct Tab {
+    /// Stable for this tab's lifetime; `--wait` follows it until the tab
+    /// closes.
+    id: u64,
+    /// The file this view shows. Two tabs may share it.
+    doc: Rc<Document>,
+    view: sourceview5::View,
+    scroller: gtk::ScrolledWindow,
+    vim: RefCell<Option<Vim>>,
+    /// A selection to make once the file has loaded (a find-in-files row).
+    pending_match: RefCell<Option<(u32, u32, u32)>>,
+    /// This view's cursor, saved when another view takes the shared buffer's
+    /// insert mark and restored when this view is focused again.
+    saved_cursor: Cell<i32>,
+}
+
+impl Document {
+    fn new(name: &str, recovery_id: String) -> Rc<Self> {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_highlight_syntax(true);
+        Rc::new(Self {
+            name: RefCell::new(name.to_string()),
+            buffer,
+            language: RefCell::new(None),
+            file: RefCell::new(None),
+            path: RefCell::new(None),
+            encoding: RefCell::new(None),
+            newline: Cell::new(sourceview5::NewlineType::Lf),
+            editorconfig: RefCell::new(EditorSettings::default()),
+            monitor: RefCell::new(None),
+            search: RefCell::new(None),
+            spell: RefCell::new(None),
+            recovery_id,
+            snapshot: RefCell::new(None),
+            loading: Cell::new(false),
+            suppress_monitor: Cell::new(false),
+            notice: Cell::new(Notice::None),
+            loaded: Cell::new(false),
+            generated: Cell::new(false),
+            admin: Cell::new(false),
+            view_ids: RefCell::new(Vec::new()),
+        })
+    }
+}
+
+/// Whether closing one view should ask to save. A modified document asks only
+/// when this is its last view; another view keeps the edits alive.
+fn close_prompts(modified: bool, views: usize) -> bool {
+    modified && views <= 1
+}
+
+/// A view reads its document's fields directly, so `tab.path` and
+/// `tab.buffer` keep naming the file while the widgets live on the view.
+impl std::ops::Deref for Tab {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.doc
+    }
 }
 
 /// One save's completion, called only after the bytes reached disk. Dropping
@@ -366,11 +438,19 @@ pub struct EditorWindow {
     find: Rc<FindBar>,
     banner: Rc<Banner>,
     search_prefs: RefCell<SearchPrefs>,
-    stack: gtk::Stack,
+    /// The visible editor area: one tab's scroller, or a split's tiles. This
+    /// is the paned's end child; it is not the outer box that holds the
+    /// overlay, sidebar and quick open.
+    editor_area: gtk::Box,
+    /// The split view currently in `editor_area`, so it can release its tiles.
+    split_view: RefCell<Option<Rc<split::SplitView>>>,
+    /// The group `editor_area` was built for, so a focus change within it only
+    /// updates the ring instead of rebuilding every tile.
+    shown_group: Cell<Option<gt_core::workspace::GroupId>>,
+    workspace: RefCell<Option<gt_core::workspace::Window>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
     active: Cell<usize>,
     next_untitled: Cell<u32>,
-    next_stack: Cell<u32>,
     status_language: gtk::Label,
     status_encoding: gtk::Label,
     status_eol: gtk::Label,
@@ -411,11 +491,10 @@ impl EditorWindow {
         let banner = Rc::new(Banner::new());
         root.append(banner.widget());
 
-        let stack = gtk::Stack::new();
-        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
-        stack.set_transition_duration(crate::look::motion::ms(120));
-        stack.set_hexpand(true);
-        stack.set_vexpand(true);
+        let editor_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        editor_area.add_css_class("gl-split-body");
+        editor_area.set_hexpand(true);
+        editor_area.set_vexpand(true);
 
         let sidebar = Sidebar::new();
         sidebar.set_scale(scale);
@@ -430,7 +509,7 @@ impl EditorWindow {
         paned.set_shrink_start_child(false);
         paned.set_shrink_end_child(true);
         paned.set_start_child(Some(sidebar.widget()));
-        paned.set_end_child(Some(&stack));
+        paned.set_end_child(Some(&editor_area));
 
         let quick = QuickOpen::new(scale);
         let overlay = gtk::Overlay::new();
@@ -438,11 +517,11 @@ impl EditorWindow {
         overlay.add_overlay(quick.backdrop());
         overlay.add_overlay(quick.widget());
 
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.add_css_class("gl-body");
-        body.set_vexpand(true);
-        body.append(&overlay);
-        root.append(&body);
+        let body_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body_box.add_css_class("gl-body");
+        body_box.set_vexpand(true);
+        body_box.append(&overlay);
+        root.append(&body_box);
 
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         status_bar.add_css_class("gl-status");
@@ -505,11 +584,13 @@ impl EditorWindow {
             find: find.clone(),
             banner: banner.clone(),
             search_prefs: RefCell::new(SearchPrefs::default()),
-            stack,
+            editor_area,
+            split_view: RefCell::new(None),
+            shown_group: Cell::new(None),
+            workspace: RefCell::new(None),
             tabs: RefCell::new(Vec::new()),
             active: Cell::new(0),
             next_untitled: Cell::new(0),
-            next_stack: Cell::new(0),
             status_language,
             status_encoding,
             status_eol,
@@ -632,16 +713,32 @@ impl EditorWindow {
     /// The window is going away: every `--wait` following one of its tabs can
     /// return.
     fn note_tabs_closed(&self) {
+        let mut seen: Vec<*const Document> = Vec::new();
         for tab in self.tabs.borrow().iter() {
-            self.state.tab_closed(tab.id);
+            let pointer = Rc::as_ptr(&tab.doc);
+            if seen.contains(&pointer) {
+                continue;
+            }
+            seen.push(pointer);
+            for id in tab.doc.view_ids.borrow_mut().drain(..) {
+                self.state.tab_closed(id);
+            }
         }
     }
 
     fn modified_tabs(&self) -> Vec<Rc<Tab>> {
+        let mut seen: Vec<*const Document> = Vec::new();
         self.tabs
             .borrow()
             .iter()
-            .filter(|tab| tab.is_modified())
+            .filter(|tab| {
+                let pointer = Rc::as_ptr(&tab.doc);
+                if seen.contains(&pointer) {
+                    return false;
+                }
+                seen.push(pointer);
+                tab.is_modified()
+            })
             .cloned()
             .collect()
     }
@@ -756,7 +853,19 @@ impl EditorWindow {
             .iter()
             .map(|tab| tab.name.borrow().clone())
             .collect();
-        let dialog = adw::AlertDialog::new(Some("Save changes?"), Some(&close_dialog_body(&names)));
+        self.confirm_save_all_titled("Save changes?", close_dialog_body(&names), modified, after);
+    }
+
+    /// The one Save All / Discard All / Cancel dialog, with a caller-chosen
+    /// title and body so Close Group can ask once about its own files.
+    fn confirm_save_all_titled(
+        self: &Rc<Self>,
+        title: &str,
+        body: String,
+        modified: Vec<Rc<Tab>>,
+        after: Box<dyn FnOnce()>,
+    ) {
+        let dialog = adw::AlertDialog::new(Some(title), Some(&body));
         dialog.add_responses(&[
             ("cancel", "Cancel"),
             ("discard", "Discard All"),
@@ -1679,7 +1788,7 @@ impl EditorWindow {
                 active_moved = true;
             }
         }
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.update_status();
         if active_moved {
@@ -1708,21 +1817,6 @@ impl EditorWindow {
 
     pub fn active_index(&self) -> usize {
         self.active.get()
-    }
-
-    pub fn tab_views(&self) -> Vec<TabView> {
-        let active = self.active.get();
-        self.tabs
-            .borrow()
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| TabView {
-                title: tab.name.borrow().clone(),
-                active: index == active,
-                modified: tab.is_modified(),
-                admin: tab.admin.get(),
-            })
-            .collect()
     }
 
     pub fn recent_files(&self) -> Vec<(String, PathBuf)> {
@@ -1771,18 +1865,124 @@ impl EditorWindow {
             .collect()
     }
 
+    /// A read of the workspace model; `None` before the first tab exists.
+    fn model<T>(&self, read: impl FnOnce(&workspace::Window) -> T) -> Option<T> {
+        self.workspace.borrow().as_ref().map(read)
+    }
+
+    /// A write to the workspace model; `None` before the first tab exists.
+    fn model_mut<T>(&self, write: impl FnOnce(&mut workspace::Window) -> T) -> Option<T> {
+        self.workspace.borrow_mut().as_mut().map(write)
+    }
+
+    fn tab_by_id(&self, id: TabId) -> Option<Rc<Tab>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id.raw())
+            .cloned()
+    }
+
+    /// Put the view registry in the model's display order and make the
+    /// model's focused tab the active index. Every command calls this after
+    /// changing the model.
+    fn sync_order(&self) {
+        let Some(order) = self.model(|window| window.order()) else {
+            return;
+        };
+        let focused = self.model(|window| window.focused_tab).map(TabId::raw);
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let mut by_id: HashMap<u64, Rc<Tab>> =
+                tabs.drain(..).map(|tab| (tab.id, tab)).collect();
+            for id in &order {
+                if let Some(tab) = by_id.remove(&id.raw()) {
+                    tabs.push(tab);
+                }
+            }
+            tabs.extend(by_id.into_values());
+            self.active.set(
+                focused
+                    .and_then(|id| tabs.iter().position(|tab| tab.id == id))
+                    .unwrap_or(0),
+            );
+        }
+    }
+
+    /// One pill's worth of header state.
+    pub fn group_views(&self) -> Vec<GroupView> {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return Vec::new();
+        };
+        window
+            .pills
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pill)| {
+                let group = window.groups.get(pill)?;
+                let tabs: Vec<TabView> = group
+                    .tabs
+                    .iter()
+                    .filter_map(|id| self.tab_by_id(*id))
+                    .map(|tab| TabView {
+                        title: tab.name.borrow().clone(),
+                        active: tab.id == window.focused_tab.raw(),
+                        modified: tab.is_modified(),
+                        admin: tab.admin.get(),
+                    })
+                    .collect();
+                // A one-tab group is a normal pill and shows the tab's title;
+                // only a split shows "Group N", as Gimbal Files does.
+                let title = if group.is_split() {
+                    group.title()
+                } else {
+                    tabs.first()
+                        .map(|tab| tab.title.clone())
+                        .unwrap_or_else(|| group.title())
+                };
+                Some(GroupView {
+                    title,
+                    active: group.tabs.contains(&window.focused_tab),
+                    selected: window
+                        .selection
+                        .selected
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false),
+                    split: group.is_split(),
+                    modified: tabs.iter().any(|tab| tab.modified),
+                    admin: tabs.iter().any(|tab| tab.admin),
+                    tabs,
+                })
+            })
+            .collect()
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.model(|window| window.pills.len()).unwrap_or(0)
+    }
+
     fn current_tab(&self) -> Option<Rc<Tab>> {
         let active = self.active.get();
         self.tabs.borrow().get(active).cloned()
     }
 
-    /// Every open tab's path, in tab order. Untitled tabs have none.
+    /// Every open file's path, in tab order, once per document. Untitled tabs
+    /// have none.
     pub fn tab_paths(&self) -> Vec<PathBuf> {
-        self.tabs
-            .borrow()
-            .iter()
-            .filter_map(|tab| tab.path.borrow().clone())
-            .collect()
+        let mut seen = Vec::new();
+        let mut paths = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            let Some(path) = tab.path.borrow().clone() else {
+                continue;
+            };
+            if seen.contains(&path) {
+                continue;
+            }
+            seen.push(path.clone());
+            paths.push(path);
+        }
+        paths
     }
 
     /// The text of every modified tab that has a path, for find in files:
@@ -1838,6 +2038,692 @@ impl EditorWindow {
         self.push_tab(tab);
     }
 
+    /// A new Untitled view for a split command that needs one. It is not in
+    /// the model until the command puts it there.
+    fn make_untitled_view(self: &Rc<Self>) -> Rc<Tab> {
+        let number = self.next_untitled.get() + 1;
+        self.next_untitled.set(number);
+        let name = document::untitled_name(number);
+        self.make_tab(&name, recovery::new_id())
+    }
+
+    // ----- split and group commands --------------------------------------
+
+    /// A second view of the focused tile's document, in the split's shortest
+    /// column.
+    pub fn show_in_new_tile(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let view = self.make_view(tab.doc.clone());
+        self.tabs.borrow_mut().push(view.clone());
+        let id = TabId::from_raw(view.id);
+        if let Some(Err(error)) = self.model_mut(|window| window.show_in_new_tile(id)) {
+            crate::log!("split", "cannot show a new tile: {error}");
+            self.tabs.borrow_mut().retain(|tab| tab.id != view.id);
+            return;
+        }
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(true);
+        self.header.refresh(self);
+        view.view.grab_focus();
+        crate::log!("split", "showed {} in a new tile", view.name.borrow());
+        #[cfg(debug_assertions)]
+        if let Ok(text) = std::env::var("GIMBAL_TEXT_TEST_TYPE") {
+            let mut end = tab.buffer.end_iter();
+            tab.buffer.insert(&mut end, &text);
+            crate::log!(
+                "split",
+                "typed {} chars into view {}: view {} and view {} both have {} chars",
+                text.chars().count(),
+                tab.id,
+                tab.id,
+                view.id,
+                tab.buffer.char_count()
+            );
+        }
+    }
+
+    /// A new single pill showing the focused tile's document.
+    pub fn open_in_own_tab(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let view = self.make_view(tab.doc.clone());
+        self.tabs.borrow_mut().push(view.clone());
+        let id = TabId::from_raw(view.id);
+        match self.model_mut(|window| window.open_in_own_tab(id)) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                self.tabs.borrow_mut().retain(|tab| tab.id != view.id);
+                self.toast(&error.to_string());
+                return;
+            }
+            None => return,
+        }
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(true);
+        self.header.refresh(self);
+        view.view.grab_focus();
+    }
+
+    /// Add a column at the right end of the focused split.
+    pub fn add_column(self: &Rc<Self>) {
+        let plan = self.model(|window| {
+            window
+                .focused_group()
+                .map(|group| workspace::add_column_plan(&group.layout.columns))
+        });
+        let Some(Some(plan)) = plan else {
+            return;
+        };
+        let new_view = match plan {
+            workspace::AddColumn::Take(_) => None,
+            workspace::AddColumn::NewTab => Some(self.make_untitled_view()),
+        };
+        let new_id = new_view.as_ref().map(|view| TabId::from_raw(view.id));
+        if let Some(view) = &new_view {
+            self.tabs.borrow_mut().push(view.clone());
+        }
+        if let Some(Err(error)) = self.model_mut(|window| window.add_column(new_id)) {
+            crate::log!("split", "cannot add a column: {error}");
+            if let Some(view) = &new_view {
+                self.tabs.borrow_mut().retain(|tab| tab.id != view.id);
+            }
+            return;
+        }
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(true);
+        self.header.refresh(self);
+        if let Some(view) = new_view {
+            view.view.grab_focus();
+        }
+        let layout = self.model(|window| {
+            window.focused_group().map(|group| {
+                group
+                    .layout
+                    .columns
+                    .iter()
+                    .map(Vec::len)
+                    .collect::<Vec<_>>()
+            })
+        });
+        if let Some(Some(columns)) = layout {
+            crate::log!(
+                "split",
+                "add-column: {} columns {:?}",
+                columns.len(),
+                columns
+            );
+        }
+    }
+    /// Move the focused tile one step and refresh the layout.
+    pub fn move_tile(self: &Rc<Self>, direction: FocusDir) {
+        match self.model_mut(|window| window.move_tile(direction)) {
+            Some(Ok(())) => {
+                self.sync_order();
+                self.set_active(self.active.get());
+                self.refresh_body(true);
+                self.header.refresh(self);
+                crate::log!("split", "moved a tile {direction:?}");
+            }
+            Some(Err(error)) => crate::log!("split", "cannot move the tile: {error}"),
+            None => {}
+        }
+    }
+
+    /// Move the focus between tiles.
+    pub fn focus_tile(self: &Rc<Self>, direction: FocusDir) {
+        match self.model_mut(|window| window.focus_dir(direction)) {
+            Some(Ok(())) => {
+                self.sync_order();
+                self.set_active(self.active.get());
+                self.header.refresh(self);
+                if let Some(tab) = self.current_tab() {
+                    tab.view.grab_focus();
+                }
+                crate::log!("split", "focus moved {direction:?}");
+            }
+            Some(Err(error)) => crate::log_verbose!("split", "cannot move the focus: {error}"),
+            None => {}
+        }
+    }
+
+    /// The model's focused tab.
+    pub fn focused_tab_id(&self) -> Option<TabId> {
+        self.model(|window| window.focused_tab)
+    }
+
+    /// Focus one tile by id, used by a tile's pill and its menu.
+    pub fn focus_view(self: &Rc<Self>, id: TabId) {
+        if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id.raw()) {
+            self.set_active(index);
+            self.header.refresh(self);
+            if let Some(tab) = self.current_tab() {
+                tab.view.grab_focus();
+            }
+        }
+    }
+
+    /// Clicking into an editor view focuses its tile, so the status line, the
+    /// find bar and the sidebar follow it.
+    pub fn editor_focused(self: &Rc<Self>, id: u64) {
+        let already = self
+            .model(|window| window.focused_tab.raw() == id)
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id) {
+            self.set_active(index);
+            self.header.refresh(self);
+        }
+    }
+
+    pub fn close_view(self: &Rc<Self>, id: TabId) {
+        if self.tabs.borrow().iter().any(|tab| tab.id == id.raw()) {
+            self.focus_view(id);
+            self.state
+                .dispatch(Caller::Ui, Invocation::new("tab.close"));
+        }
+    }
+
+    /// A tile pill's right-click menu. Every entry focuses that tile first,
+    /// then dispatches its named command.
+    pub fn tile_menu(self: &Rc<Self>, id: TabId, anchor: &gtk::Widget, x: f64, y: f64) {
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+        let entries = [
+            ("Close", "tab.close"),
+            ("Show in New Tile", "split.show-in-new-tile"),
+            ("Open in Own Tab", "tab.open-in-own-tab"),
+            ("Move Left", "split.move-tile-left"),
+            ("Move Right", "split.move-tile-right"),
+            ("Move Up", "split.move-tile-up"),
+            ("Move Down", "split.move-tile-down"),
+            ("Add Column", "split.add-column"),
+        ];
+        for (label, command) in entries {
+            let button = gtk::Button::new();
+            button.add_css_class("gl-menu-item");
+            button.set_hexpand(true);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let text = gtk::Label::new(Some(label));
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            row.append(&text);
+            button.set_child(Some(&row));
+            let weak_ui = Rc::downgrade(self);
+            let weak_popover = popover.clone();
+            let command = command.to_string();
+            button.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                let command = command.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.focus_view(id);
+                        ui.state().dispatch(Caller::Ui, Invocation::new(&command));
+                    }
+                });
+            });
+            menu.append(&button);
+        }
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
+    /// A plain, Ctrl or Shift click on a header pill.
+    pub fn pill_clicked(self: &Rc<Self>, index: usize, ctrl: bool, shift: bool) {
+        let result = self.model_mut(|window| {
+            if ctrl {
+                window.pill_ctrl_click(index)
+            } else if shift {
+                window.pill_shift_click(index)
+            } else {
+                window.pill_click(index)
+            }
+        });
+        if matches!(result, Some(Ok(()))) {
+            self.sync_order();
+            self.set_active(self.active.get());
+            self.refresh_body(false);
+            self.header.refresh(self);
+            if let Some(tab) = self.current_tab() {
+                tab.view.grab_focus();
+            }
+        }
+    }
+
+    fn focus_pill(self: &Rc<Self>, index: usize) {
+        let _ = self.model_mut(|window| window.pill_click(index));
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(false);
+        self.header.refresh(self);
+    }
+
+    /// The header pill's close button: a single tab closes, a split asks.
+    pub fn close_pill(self: &Rc<Self>, index: usize) {
+        if index >= self.group_count() {
+            return;
+        }
+        let split = self
+            .model(|window| {
+                window
+                    .pills
+                    .get(index)
+                    .and_then(|id| window.groups.get(id))
+                    .map(|group| group.is_split())
+            })
+            .flatten()
+            .unwrap_or(false);
+        self.focus_pill(index);
+        self.state.dispatch(
+            Caller::Ui,
+            Invocation::new(if split { "group.close" } else { "tab.close" }),
+        );
+    }
+
+    /// A header pill's right-click menu: Split View, Add to Group and Close,
+    /// plus the split group's Add Column, Rename… and Close Group.
+    pub fn pill_menu(self: &Rc<Self>, index: usize, anchor: &gtk::Widget, x: f64, y: f64) {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return;
+        };
+        let Some(group_id) = window.pills.get(index).copied() else {
+            return;
+        };
+        let Some(group) = window.groups.get(&group_id) else {
+            return;
+        };
+        let split = group.is_split();
+        let selected = window
+            .selection
+            .selected
+            .iter()
+            .filter(|value| **value)
+            .count();
+        let pills: Vec<(usize, String, bool)> = window
+            .pills
+            .iter()
+            .enumerate()
+            .filter_map(|(position, pill)| {
+                let group = window.groups.get(pill)?;
+                let title = if group.is_split() {
+                    group.title()
+                } else {
+                    group
+                        .first_tab()
+                        .and_then(|id| self.tab_by_id(id))
+                        .map(|tab| tab.name.borrow().clone())
+                        .unwrap_or_else(|| group.title())
+                };
+                Some((position, title, group.is_split()))
+            })
+            .collect();
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        menu.add_css_class("gl-menu");
+
+        let dispatch = |label: &str, command: &str, enabled: bool, focus: Option<usize>| {
+            let button = gtk::Button::new();
+            button.add_css_class("gl-menu-item");
+            button.set_hexpand(true);
+            button.set_sensitive(enabled);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let text = gtk::Label::new(Some(label));
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            row.append(&text);
+            button.set_child(Some(&row));
+            let weak_ui = Rc::downgrade(self);
+            let weak_popover = popover.clone();
+            let command = command.to_string();
+            button.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                let command = command.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if let Some(pill) = focus {
+                            ui.focus_pill(pill);
+                        }
+                        ui.state().dispatch(Caller::Ui, Invocation::new(&command));
+                    }
+                });
+            });
+            menu.append(&button);
+        };
+
+        dispatch("Split View", "group.split", selected >= 2, None);
+
+        let add_heading = gtk::Label::new(Some("Add to Group"));
+        add_heading.add_css_class("gl-menu-note");
+        add_heading.set_xalign(0.0);
+        menu.append(&add_heading);
+        let mut any = false;
+        for (position, label, _) in &pills {
+            if *position == index {
+                continue;
+            }
+            any = true;
+            let button = gtk::Button::new();
+            button.add_css_class("gl-menu-item");
+            button.set_hexpand(true);
+            let text = gtk::Label::new(Some(label));
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            button.set_child(Some(&text));
+            let weak_ui = Rc::downgrade(self);
+            let weak_popover = popover.clone();
+            let position = *position;
+            button.connect_clicked(move |_| {
+                weak_popover.popdown();
+                let weak = weak_ui.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.state().dispatch(
+                            Caller::Ui,
+                            Invocation::new("group.add-tab").arg("index", position as i64),
+                        );
+                    }
+                });
+            });
+            menu.append(&button);
+        }
+        if !any {
+            let note = gtk::Label::new(Some("No other group"));
+            note.add_css_class("gl-menu-note");
+            note.set_xalign(0.0);
+            menu.append(&note);
+        }
+
+        dispatch("Close", "tab.close", true, Some(index));
+
+        if split {
+            let separator = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            separator.add_css_class("gl-rule");
+            menu.append(&separator);
+            dispatch("Add Column", "split.add-column", true, Some(index));
+            let rename = gtk::Button::new();
+            rename.add_css_class("gl-menu-item");
+            rename.set_hexpand(true);
+            let text = gtk::Label::new(Some("Rename…"));
+            text.set_xalign(0.0);
+            text.set_hexpand(true);
+            rename.set_child(Some(&text));
+            let weak_ui = Rc::downgrade(self);
+            let weak_popover = popover.clone();
+            let anchor: gtk::Widget = anchor.clone();
+            rename.connect_clicked(move |_| {
+                weak_popover.popdown();
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.rename_pill(index, &anchor);
+                }
+            });
+            menu.append(&rename);
+            dispatch("Close Group", "group.close", true, Some(index));
+        }
+
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
+    /// A small name entry for Rename…, anchored to the pill.
+    fn rename_pill(self: &Rc<Self>, index: usize, anchor: &gtk::Widget) {
+        let current = self
+            .model(|window| {
+                window
+                    .pills
+                    .get(index)
+                    .and_then(|id| window.groups.get(id))
+                    .map(|group| group.title())
+            })
+            .flatten()
+            .unwrap_or_default();
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        let field = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        field.add_css_class("gl-field");
+        let entry = gtk::Entry::new();
+        entry.set_text(&current);
+        entry.set_placeholder_text(Some("Group name"));
+        entry.set_width_chars(18);
+        field.append(&entry);
+        popover.set_child(Some(&field));
+        let weak_ui = Rc::downgrade(self);
+        let weak_popover = popover.clone();
+        entry.connect_activate(move |entry| {
+            let name = entry.text().to_string();
+            weak_popover.popdown();
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.focus_pill(index);
+                ui.state().dispatch(
+                    Caller::Ui,
+                    Invocation::new("group.rename").arg("name", name),
+                );
+            }
+        });
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+
+    /// Make a split from the selected pills.
+    pub fn group_split(self: &Rc<Self>) {
+        match self.model_mut(|window| window.group_split()) {
+            Some(Ok(_)) => {
+                self.sync_order();
+                self.set_active(self.active.get());
+                self.refresh_body(true);
+                self.header.refresh(self);
+                crate::log!(
+                    "split",
+                    "made a group of {} tabs",
+                    self.model(|window| window.tab_count()).unwrap_or(0)
+                );
+            }
+            Some(Err(error)) => {
+                self.toast(&error.to_string());
+                crate::log!("split", "cannot split: {error}");
+            }
+            None => {}
+        }
+    }
+
+    /// Move the focused tile into the pill at `target`.
+    pub fn group_add_tab(self: &Rc<Self>, target: usize) {
+        match self.model_mut(|window| window.group_add_tab(target)) {
+            Some(Ok(())) => {
+                self.sync_order();
+                self.set_active(self.active.get());
+                self.refresh_body(true);
+                self.header.refresh(self);
+            }
+            Some(Err(error)) => {
+                crate::log!("split", "cannot add the tile to the group: {error}");
+                self.toast(&error.to_string());
+            }
+            None => {}
+        }
+    }
+
+    pub fn group_rename(self: &Rc<Self>, name: &str) {
+        match self.model_mut(|window| window.group_rename(name)) {
+            Some(Ok(())) => self.header.refresh(self),
+            Some(Err(error)) => self.toast(&error.to_string()),
+            None => {}
+        }
+    }
+
+    /// Ask, then close every view in the focused group.
+    pub fn group_close(self: &Rc<Self>) {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return;
+        };
+        let Some(group) = window.focused_group() else {
+            return;
+        };
+        if !group.is_split() {
+            self.close_tab(self.active.get());
+            return;
+        }
+        let title = group.title();
+        let count = group.tabs.len();
+        let last_group = self
+            .model(|window| window.pills.len() == 1)
+            .unwrap_or(false);
+        let ids: Vec<TabId> = group.tabs.clone();
+        let tabs: Vec<Rc<Tab>> = ids.iter().filter_map(|id| self.tab_by_id(*id)).collect();
+        // Only the last view of a modified document counts, so one file shown
+        // in two tiles is named once.
+        let mut modified: Vec<Rc<Tab>> = Vec::new();
+        let mut seen: Vec<*const Document> = Vec::new();
+        for tab in &tabs {
+            let pointer = Rc::as_ptr(&tab.doc);
+            if tab.is_modified() && !seen.contains(&pointer) {
+                seen.push(pointer);
+                modified.push(tab.clone());
+            }
+        }
+        if !modified.is_empty() {
+            let names: Vec<String> = modified
+                .iter()
+                .map(|tab| tab.name.borrow().clone())
+                .collect();
+            let weak = Rc::downgrade(self);
+            let after: Box<dyn FnOnce()> = Box::new(move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if last_group {
+                    // The one dialog already answered the save question, so
+                    // the window must not ask again on the way out.
+                    ui.proceed_close();
+                } else {
+                    ui.remove_group_views(&tabs);
+                }
+            });
+            self.confirm_save_all_titled(
+                &format!("Close {title}?"),
+                close_group_dialog_body(&names),
+                modified,
+                after,
+            );
+            return;
+        }
+        let body = if last_group {
+            format!("This closes the window and its {count} tiles.")
+        } else {
+            format!("This closes its {count} tiles.")
+        };
+        let dialog = adw::AlertDialog::new(Some(&format!("Close {title}?")), Some(&body));
+        dialog.add_responses(&[("cancel", "Cancel"), ("close", "Close Group")]);
+        dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if response.as_str() != "close" {
+                    return;
+                }
+                if last_group {
+                    ui.request_close(Box::new(|| {}));
+                } else {
+                    ui.close_focused_group_now();
+                }
+            },
+        );
+    }
+
+    fn close_focused_group_now(self: &Rc<Self>) {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return;
+        };
+        let Some(group) = window.focused_group() else {
+            return;
+        };
+        let ids: Vec<TabId> = group.tabs.clone();
+        let tabs: Vec<Rc<Tab>> = ids.iter().filter_map(|id| self.tab_by_id(*id)).collect();
+        if tabs.is_empty() {
+            return;
+        }
+        // A modified document in the group must pass the M1e save check
+        // first.
+        let mut modified: Vec<Rc<Tab>> = Vec::new();
+        let mut seen: Vec<*const Document> = Vec::new();
+        for tab in &tabs {
+            let pointer = Rc::as_ptr(&tab.doc);
+            if tab.is_modified() && !seen.contains(&pointer) {
+                seen.push(pointer);
+                modified.push(tab.clone());
+            }
+        }
+        if modified.is_empty() {
+            self.remove_group_views(&tabs);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let after: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.remove_group_views(&tabs);
+            }
+        });
+        self.confirm_save_all(modified, after);
+    }
+
+    fn remove_group_views(self: &Rc<Self>, tabs: &[Rc<Tab>]) {
+        let Some(closed) = self.model_mut(|window| window.group_close()) else {
+            return;
+        };
+        let closed = match closed {
+            Ok(closed) => closed,
+            Err(error) => {
+                crate::log!("split", "cannot close the group: {error}");
+                return;
+            }
+        };
+        let ids: Vec<u64> = tabs.iter().map(|tab| tab.id).collect();
+        self.tabs.borrow_mut().retain(|tab| !ids.contains(&tab.id));
+        let mut reported: Vec<*const Document> = Vec::new();
+        for tab in tabs {
+            let pointer = Rc::as_ptr(&tab.doc);
+            if self.document_view_count(&tab.doc) == 0 && !reported.contains(&pointer) {
+                reported.push(pointer);
+                forget_recovery(tab);
+                for id in tab.doc.view_ids.borrow_mut().drain(..) {
+                    self.state.tab_closed(id);
+                }
+            }
+        }
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(true);
+        self.header.refresh(self);
+        crate::log!("split", "closed a group of {} tabs", closed.tabs.len());
+    }
+
     pub fn open_path(self: &Rc<Self>, path: &Path) {
         self.open_path_at(path, None, None);
     }
@@ -1877,12 +2763,7 @@ impl EditorWindow {
         line: Option<u32>,
         column: Option<u32>,
     ) -> Option<(Rc<Tab>, bool)> {
-        if let Some(index) = self
-            .tabs
-            .borrow()
-            .iter()
-            .position(|tab| tab.path.borrow().as_deref() == Some(path))
-        {
+        if let Some(index) = self.existing_view_for(path) {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
             tab.put_position(line, column);
@@ -1922,12 +2803,7 @@ impl EditorWindow {
         if paths::can_read(path) {
             return self.open_path_at(path, line, column);
         }
-        if let Some(index) = self
-            .tabs
-            .borrow()
-            .iter()
-            .position(|tab| tab.path.borrow().as_deref() == Some(path))
-        {
+        if let Some(index) = self.existing_view_for(path) {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
             tab.put_position(line, column);
@@ -1945,7 +2821,7 @@ impl EditorWindow {
         *tab.file.borrow_mut() = Some(gio::File::for_path(path));
         *tab.name.borrow_mut() = document::title_for_path(path);
         tab.notice.set(Notice::Unreadable);
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.sync_banner();
         self.request_admin_read(&tab, path.to_path_buf(), position(line, column));
@@ -1969,6 +2845,26 @@ impl EditorWindow {
     /// from the command line takes its place instead of leaving a blank tab.
     /// A tab that is still loading, or has a load pending, is not pristine: a
     /// second command-line file must not reuse the tab the first one took.
+    /// The view already showing `path`: a tile in the focused group first,
+    /// then any other group. This is how opening an already-open file inside
+    /// a split focuses its tile instead of adding a duplicate.
+    fn existing_view_for(&self, path: &Path) -> Option<usize> {
+        let focused = self
+            .model(|window| window.focused_group().map(|group| group.tabs.clone()))
+            .flatten()
+            .unwrap_or_default();
+        let tabs = self.tabs.borrow();
+        tabs.iter()
+            .position(|tab| {
+                tab.path.borrow().as_deref() == Some(path)
+                    && focused.contains(&TabId::from_raw(tab.id))
+            })
+            .or_else(|| {
+                tabs.iter()
+                    .position(|tab| tab.path.borrow().as_deref() == Some(path))
+            })
+    }
+
     fn pristine_untitled(&self) -> Option<Rc<Tab>> {
         let tabs = self.tabs.borrow();
         if tabs.len() != 1 {
@@ -2306,7 +3202,10 @@ impl EditorWindow {
         let Some(tab) = self.tabs.borrow().get(index).cloned() else {
             return;
         };
-        if tab.is_modified() {
+        // Two views of one document: closing either view never asks, because
+        // the document stays open in the other. Only the last view's close
+        // asks about unsaved changes.
+        if close_prompts(tab.is_modified(), self.document_view_count(&tab.doc)) {
             self.confirm_close(&tab);
         } else {
             self.close_tab_now(index);
@@ -2314,9 +3213,6 @@ impl EditorWindow {
     }
     pub fn close_active_discard(self: &Rc<Self>) {
         let index = self.active.get();
-        if let Some(tab) = self.tabs.borrow().get(index).cloned() {
-            forget_recovery(&tab);
-        }
         self.close_tab_now(index);
     }
 
@@ -2348,27 +3244,68 @@ impl EditorWindow {
             self.proceed_close();
             return;
         }
-        let tab = self.tabs.borrow_mut().remove(index);
-        self.state.tab_closed(tab.id);
-        forget_recovery(&tab);
-        self.stack.remove(&tab.scroller);
-        let active = self.active.get();
-        let next = if index < active {
-            active - 1
-        } else if index == active {
-            index.saturating_sub(1)
-        } else {
-            active
+        let Some(tab) = self.tabs.borrow().get(index).cloned() else {
+            return;
         };
-        self.set_active(next.min(len - 2));
+        let id = TabId::from_raw(tab.id);
+        let last_view = self.document_view_count(&tab.doc) == 1;
+        let close_group = self
+            .model(|window| {
+                window
+                    .group_of(id)
+                    .map(|group| group.tabs.len() == 1)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let closed = self.model_mut(|window| {
+            if close_group {
+                window.group_close().map(|closed| closed.tabs)
+            } else {
+                window.tab_close(id).map(|closed| vec![closed.tab])
+            }
+        });
+        let closed = match closed {
+            Some(Ok(closed)) => closed,
+            Some(Err(error)) => {
+                crate::log!("tab", "cannot close {id}: {error}");
+                return;
+            }
+            None => return,
+        };
+        self.tabs
+            .borrow_mut()
+            .retain(|candidate| !closed.contains(&TabId::from_raw(candidate.id)));
+        if last_view {
+            forget_recovery(&tab);
+            for id in tab.doc.view_ids.borrow_mut().drain(..) {
+                self.state.tab_closed(id);
+            }
+        }
+        self.sync_order();
+        let next = self
+            .active
+            .get()
+            .min(self.tabs.borrow().len().saturating_sub(1));
+        self.set_active(next);
+        self.refresh_body(true);
         self.header.refresh(self);
         self.update_status();
         crate::log!(
             "tab",
-            "closed {} ({} tabs)",
+            "closed {} ({} views, {} pills)",
             tab.name.borrow(),
-            self.tabs.borrow().len()
+            self.tabs.borrow().len(),
+            self.group_count()
         );
+    }
+
+    fn document_view_count(&self, doc: &Rc<Document>) -> usize {
+        let pointer = Rc::as_ptr(doc);
+        self.tabs
+            .borrow()
+            .iter()
+            .filter(|tab| Rc::as_ptr(&tab.doc) == pointer)
+            .count()
     }
 
     fn confirm_close(self: &Rc<Self>, tab: &Rc<Tab>) {
@@ -2393,7 +3330,6 @@ impl EditorWindow {
             match response.as_str() {
                 "save" => ui.save_tab(&tab, false, true),
                 "discard" => {
-                    forget_recovery(&tab);
                     if let Some(index) = ui.index_of(&tab) {
                         ui.close_tab_now(index);
                     }
@@ -2404,24 +3340,10 @@ impl EditorWindow {
     }
 
     pub fn move_tab(self: &Rc<Self>, from: usize, to: usize) {
-        let mut tabs = self.tabs.borrow_mut();
-        if from >= tabs.len() || to >= tabs.len() {
-            return;
-        }
-        let active = self.active.get();
-        let tab = tabs.remove(from);
-        tabs.insert(to, tab);
-        drop(tabs);
-        let next = if active == from {
-            to
-        } else if from < active && active <= to {
-            active - 1
-        } else if to <= active && active < from {
-            active + 1
-        } else {
-            active
-        };
-        self.set_active(next);
+        let _ = self.model_mut(|window| window.pill_move(from, to));
+        self.sync_order();
+        self.set_active(self.active.get());
+        self.refresh_body(true);
         self.header.refresh(self);
     }
 
@@ -2685,51 +3607,34 @@ impl EditorWindow {
     // ----- loading and saving --------------------------------------------
 
     fn make_tab(self: &Rc<Self>, name: &str, recovery_id: String) -> Rc<Tab> {
-        let number = self.next_stack.get() + 1;
-        self.next_stack.set(number);
-        let stack_name = format!("tab-{number}");
+        let doc = Document::new(name, recovery_id);
+        self.make_view(doc)
+    }
 
-        let buffer = sourceview5::Buffer::new(None);
-        buffer.set_highlight_syntax(true);
-        let view = sourceview5::View::with_buffer(&buffer);
+    /// A second (or first) view of an existing document.
+    fn make_view(self: &Rc<Self>, doc: Rc<Document>) -> Rc<Tab> {
+        let view = sourceview5::View::with_buffer(&doc.buffer);
         view.add_css_class("gl-editor");
         view.set_hexpand(true);
         view.set_vexpand(true);
+        view.set_editable(!doc.generated.get());
 
         let scroller = gtk::ScrolledWindow::new();
         scroller.add_css_class("gl-editor-scroll");
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroller.set_vexpand(true);
         scroller.set_child(Some(&view));
-        self.stack.add_named(&scroller, Some(&stack_name));
 
         let tab = Rc::new(Tab {
             id: self.state.next_tab_id(),
-            name: RefCell::new(name.to_string()),
-            buffer,
+            doc: doc.clone(),
             view,
             scroller,
-            stack_name,
-            language: RefCell::new(None),
             vim: RefCell::new(None),
-            file: RefCell::new(None),
-            path: RefCell::new(None),
-            encoding: RefCell::new(None),
-            newline: Cell::new(sourceview5::NewlineType::Lf),
-            editorconfig: RefCell::new(EditorSettings::default()),
-            monitor: RefCell::new(None),
-            search: RefCell::new(None),
-            spell: RefCell::new(None),
-            recovery_id,
-            snapshot: RefCell::new(None),
-            loading: Cell::new(false),
-            suppress_monitor: Cell::new(false),
             pending_match: RefCell::new(None),
-            notice: Cell::new(Notice::None),
-            loaded: Cell::new(false),
-            generated: Cell::new(false),
-            admin: Cell::new(false),
+            saved_cursor: Cell::new(0),
         });
+        doc.view_ids.borrow_mut().push(tab.id);
         {
             let config = self.state.config();
             tab.apply_options(&config);
@@ -2738,6 +3643,7 @@ impl EditorWindow {
             .set_style_scheme(self.state.look.style_scheme().as_ref());
 
         self.wire_tab(&tab);
+        self.apply_spelling(&tab);
         tab
     }
 
@@ -2777,6 +3683,31 @@ impl EditorWindow {
             ui.spelling_menu(&tab, gesture, x, y);
         });
         tab.view.add_controller(click);
+
+        // The buffer has one insert mark, so two views of a document would
+        // share it. Save this view's place when it loses focus and put it back
+        // when it returns.
+        let weak_tab = Rc::downgrade(tab);
+        let weak_ui = Rc::downgrade(self);
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_enter(move |_| {
+            if let Some(tab) = weak_tab.upgrade() {
+                let saved = tab.saved_cursor.get();
+                if saved != tab.buffer.cursor_position() {
+                    tab.buffer.place_cursor(&tab.buffer.iter_at_offset(saved));
+                }
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.editor_focused(tab.id);
+                }
+            }
+        });
+        let weak_tab = Rc::downgrade(tab);
+        focus.connect_leave(move |_| {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.saved_cursor.set(tab.buffer.cursor_position());
+            }
+        });
+        tab.view.add_controller(focus);
     }
 
     fn spelling_menu(self: &Rc<Self>, tab: &Rc<Tab>, gesture: &gtk::GestureClick, x: f64, y: f64) {
@@ -2807,8 +3738,18 @@ impl EditorWindow {
 
     fn push_tab(self: &Rc<Self>, tab: Rc<Tab>) {
         self.tabs.borrow_mut().push(tab.clone());
-        let index = self.tabs.borrow().len() - 1;
-        self.set_active(index);
+        let tab_id = TabId::from_raw(tab.id);
+        {
+            let mut model = self.workspace.borrow_mut();
+            match model.as_mut() {
+                None => *model = Some(workspace::Window::new(tab_id)),
+                Some(window) => {
+                    window.add_to_focused(tab_id);
+                }
+            }
+        }
+        self.sync_order();
+        self.set_active(self.active.get());
         self.header.refresh(self);
         if self.state.config().vim_mode {
             self.enable_vim(&tab);
@@ -2817,12 +3758,47 @@ impl EditorWindow {
         self.apply_spelling(&tab);
         tab.view.grab_focus();
         self.update_status();
+        #[cfg(debug_assertions)]
+        self.maybe_test_split();
+        self.refresh_body(true);
         crate::log!(
             "tab",
             "opened {} ({} tabs)",
             tab.name.borrow(),
             self.tabs.borrow().len()
         );
+    }
+
+    /// The debug-only Broadway hook: `GIMBAL_TEXT_TEST_SPLIT=<n>` selects the
+    /// first n pills and runs `group.split` once, so a live run can drive the
+    /// split from a plain `gapplication action`.
+    #[cfg(debug_assertions)]
+    fn maybe_test_split(self: &Rc<Self>) {
+        let Ok(raw) = std::env::var("GIMBAL_TEXT_TEST_SPLIT") else {
+            return;
+        };
+        let Ok(count) = raw.parse::<usize>() else {
+            return;
+        };
+        if count < 2 {
+            return;
+        }
+        let ready = self
+            .model(|window| {
+                window.pills.len() == count && !window.groups.values().any(|group| group.is_split())
+            })
+            .unwrap_or(false);
+        if !ready {
+            return;
+        }
+        let _ = self.model_mut(|window| {
+            for index in 0..count.min(window.selection.selected.len()) {
+                window.selection.selected[index] = true;
+            }
+            window.selection.anchor = 0;
+        });
+        self.group_split();
+        crate::log!("split", "debug hook selected {count} pills and split them");
     }
 
     fn load_file(
@@ -2886,7 +3862,7 @@ impl EditorWindow {
                         *tab.name.borrow_mut() = document::title_for_path(&path);
                         tab.notice.set(Notice::Unreadable);
                         ui.sync_banner();
-                        ui.header.refresh(&ui);
+                        ui.refresh_pill_titles();
                         ui.update_title();
                     } else if !file.query_exists(None::<&gio::Cancellable>) {
                         tab.notice.set(Notice::Deleted);
@@ -2898,7 +3874,7 @@ impl EditorWindow {
                         let number = ui.next_untitled.get() + 1;
                         ui.next_untitled.set(number);
                         *tab.name.borrow_mut() = document::untitled_name(number);
-                        ui.header.refresh(&ui);
+                        ui.refresh_pill_titles();
                         ui.update_title();
                     }
                 }
@@ -3020,7 +3996,7 @@ impl EditorWindow {
         } else {
             Notice::None
         });
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.update_status();
         self.sync_banner();
@@ -3111,7 +4087,7 @@ impl EditorWindow {
         } else {
             Notice::None
         });
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.update_status();
         self.sync_banner();
@@ -3293,7 +4269,7 @@ impl EditorWindow {
         self.add_recent(&Some(path.to_path_buf()));
         recovery_store().remove(&tab.recovery_id);
         tab.notice.set(Notice::None);
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.update_status();
         self.sync_banner();
@@ -3385,7 +4361,7 @@ impl EditorWindow {
         self.watch_monitor(tab);
         self.add_recent(&path);
         recovery_store().remove(&tab.recovery_id);
-        self.header.refresh(self);
+        self.refresh_pill_titles();
         self.update_title();
         self.update_status();
         self.sync_banner();
@@ -3601,15 +4577,14 @@ impl EditorWindow {
     // ----- per-tab state --------------------------------------------------
 
     fn set_active(self: &Rc<Self>, index: usize) {
-        let stack_name = {
-            let tabs = self.tabs.borrow();
-            let Some(tab) = tabs.get(index) else {
-                return;
-            };
-            tab.stack_name.clone()
+        let Some(tab) = self.tabs.borrow().get(index).cloned() else {
+            return;
         };
+        self.model_mut(|window| {
+            let _ = window.focus_tab(TabId::from_raw(tab.id));
+        });
         self.active.set(index);
-        self.stack.set_visible_child_name(&stack_name);
+        self.refresh_body(false);
         self.update_title();
         self.sync_vim();
         self.sync_banner();
@@ -3619,6 +4594,97 @@ impl EditorWindow {
         }
         let path = self.current_path();
         self.sidebar.highlight_path(path.as_deref());
+    }
+
+    /// Refresh every pill that shows a tab's name: the header strip and the
+    /// split body's tile pills. A load or a rename changes `Tab::name` after
+    /// the split was built, so both places need the new title.
+    fn refresh_pill_titles(self: &Rc<Self>) {
+        self.header.refresh(self);
+        let Some(view) = self.split_view.borrow().clone() else {
+            return;
+        };
+        let titles: Vec<(TabId, String, bool, bool)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .map(|tab| {
+                (
+                    TabId::from_raw(tab.id),
+                    tab.name.borrow().clone(),
+                    tab.is_modified(),
+                    tab.admin.get(),
+                )
+            })
+            .collect();
+        view.refresh_titles(&titles);
+    }
+
+    /// Put the focused group in the body: one tab's scroller, or the split's
+    /// tiles. A focus change inside the same split only moves the ring; a
+    /// layout change (`force`) rebuilds it.
+    fn refresh_body(self: &Rc<Self>, force: bool) {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return;
+        };
+        let Some(group) = window.focused_group() else {
+            return;
+        };
+        if !force && self.shown_group.get() == Some(group.id) {
+            if let Some(view) = self.split_view.borrow().as_ref() {
+                view.set_focused(window.focused_tab);
+            }
+            return;
+        }
+        let group_id = group.id;
+        let split = group.is_split();
+        let columns = group.layout.columns.clone();
+        let heights = group.layout.heights.clone();
+        let widths = group.layout.widths.clone();
+        let focused = window.focused_tab;
+        let tiles: Vec<split::TileInfo> = group
+            .tabs
+            .iter()
+            .filter_map(|id| {
+                let tab = self.tab_by_id(*id)?;
+                Some(split::TileInfo {
+                    id: *id,
+                    title: tab.name.borrow().clone(),
+                    modified: tab.is_modified(),
+                    admin: tab.admin.get(),
+                    scroller: tab.scroller.clone(),
+                })
+            })
+            .collect();
+
+        if let Some(old) = self.split_view.borrow_mut().take() {
+            old.release();
+        }
+        while let Some(child) = self.editor_area.first_child() {
+            self.editor_area.remove(&child);
+        }
+        if split {
+            let view = split::SplitView::new(
+                self,
+                group_id,
+                tiles,
+                &columns,
+                &heights,
+                &widths,
+                self.state.scale(),
+            );
+            view.widget().set_hexpand(true);
+            view.widget().set_vexpand(true);
+            view.set_focused(focused);
+            self.editor_area.append(view.widget());
+            *self.split_view.borrow_mut() = Some(view);
+        } else if let Some(tab) = group.tabs.first().and_then(|id| self.tab_by_id(*id)) {
+            tab.scroller.set_hexpand(true);
+            tab.scroller.set_vexpand(true);
+            self.editor_area.append(&tab.scroller);
+            tab.view.grab_focus();
+        }
+        self.shown_group.set(Some(group_id));
     }
 
     fn update_title(&self) {
@@ -3871,6 +4937,23 @@ fn close_dialog_body(names: &[String]) -> String {
     }
 }
 
+/// Close Group's one dialog names the files, not the tiles: a document shown
+/// twice is already de-duplicated before this is called.
+fn close_group_dialog_body(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => format!("“{name}” has unsaved changes."),
+        names => {
+            let mut body = format!("{} files have unsaved changes:", names.len());
+            for name in names {
+                body.push_str("\n• ");
+                body.push_str(name);
+            }
+            body
+        }
+    }
+}
+
 fn status_label() -> gtk::Label {
     let label = gtk::Label::new(None);
     label.set_xalign(0.0);
@@ -4044,6 +5127,16 @@ mod tests {
     }
 
     #[test]
+    fn the_close_group_dialog_names_files_not_tiles() {
+        assert_eq!(
+            close_group_dialog_body(&["one.txt".to_string()]),
+            "“one.txt” has unsaved changes."
+        );
+        let body = close_group_dialog_body(&["one.txt".to_string(), "two.txt".to_string()]);
+        assert_eq!(body, "2 files have unsaved changes:\n• one.txt\n• two.txt");
+    }
+
+    #[test]
     fn tree_names_reject_paths_and_dot_names() {
         assert!(valid_name("notes.md"));
         assert!(valid_name(".editorconfig"));
@@ -4061,5 +5154,207 @@ mod tests {
         assert_eq!(close_answer("cancel"), CloseAnswer::Cancel);
         // Closing the dialog with Escape is Cancel, never Discard.
         assert_eq!(close_answer(""), CloseAnswer::Cancel);
+    }
+
+    #[test]
+    fn only_the_last_view_of_a_modified_document_prompts() {
+        assert!(!close_prompts(false, 1));
+        assert!(!close_prompts(true, 2));
+        assert!(!close_prompts(true, 3));
+        assert!(close_prompts(true, 1));
+    }
+
+    #[gtk::test]
+    fn two_realised_views_of_one_document_share_every_edit() {
+        let document = Document::new("shared.txt", "test-recovery".to_string());
+        document.buffer.set_text("one\n");
+        let left = sourceview5::View::with_buffer(&document.buffer);
+        let right = sourceview5::View::with_buffer(&document.buffer);
+        let window = gtk::Window::new();
+        window.set_default_size(800, 600);
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_start_child(Some(&left));
+        paned.set_end_child(Some(&right));
+        window.set_child(Some(&paned));
+        window.present();
+
+        let mut end = document.buffer.end_iter();
+        document.buffer.insert(&mut end, "two\n");
+
+        let left_buffer = left.buffer();
+        let right_buffer = right.buffer();
+        assert_eq!(left_buffer, document.buffer);
+        assert_eq!(right_buffer, document.buffer);
+        assert_eq!(document.buffer.char_count(), 8);
+        let text = document
+            .buffer
+            .text(
+                &document.buffer.start_iter(),
+                &document.buffer.end_iter(),
+                true,
+            )
+            .to_string();
+        assert_eq!(text, "one\ntwo\n");
+        window.close();
+    }
+
+    fn test_window_with_project() -> (Rc<EditorWindow>, PathBuf) {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.Test")
+            .build();
+        let state = State::new(&application);
+        // Keep a developer's real recovery buffers out of the test window.
+        let _ = state.take_recovery();
+        let ui = EditorWindow::new(&state, &application);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let project =
+            std::env::temp_dir().join(format!("gimbal-text-r1-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&project).expect("a scratch project");
+        ui.open_project(&project);
+        (ui, project)
+    }
+
+    fn labels_under(widget: &gtk::Widget) -> Vec<String> {
+        let mut labels = Vec::new();
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(label) = current.downcast_ref::<gtk::Label>() {
+                labels.push(label.label().to_string());
+            }
+            labels.extend(labels_under(&current));
+            child = current.next_sibling();
+        }
+        labels
+    }
+
+    fn settle(done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            while context.pending() {
+                let _ = context.iteration(false);
+            }
+            if done() || std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The bug this guards: `show_group` removed the overlay, taking the
+    /// paned (and so the sidebar) and quick open out of the window with it.
+    fn assert_window_structure(ui: &Rc<EditorWindow>) {
+        assert!(
+            ui.sidebar.widget().is_ancestor(ui.gtk_window()),
+            "the sidebar must stay inside the window"
+        );
+        let overlay = ui
+            .paned
+            .parent()
+            .expect("the paned still has a parent overlay");
+        assert!(
+            overlay.is::<gtk::Overlay>(),
+            "the paned's parent is the overlay"
+        );
+        assert_eq!(
+            ui.quick.widget().parent().as_ref(),
+            Some(&overlay),
+            "quick open must stay an overlay child"
+        );
+        assert_eq!(
+            ui.quick.backdrop().parent().as_ref(),
+            Some(&overlay),
+            "quick open's backdrop must stay an overlay child"
+        );
+        assert!(ui.paned.is_ancestor(ui.gtk_window()));
+    }
+
+    #[gtk::test]
+    fn the_sidebar_and_quick_open_survive_a_split_and_back() {
+        let (ui, project) = test_window_with_project();
+        assert_window_structure(&ui);
+
+        ui.new_tab();
+        assert_window_structure(&ui);
+
+        ui.model_mut(|window| {
+            window.pill_ctrl_click(0).expect("the first pill");
+            window.pill_ctrl_click(1).expect("the second pill");
+        });
+        ui.group_split();
+        assert!(ui.split_view.borrow().is_some(), "the split is shown");
+        assert_window_structure(&ui);
+
+        ui.close_tab(1);
+        assert!(ui.split_view.borrow().is_none(), "the split is gone");
+        assert_window_structure(&ui);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn a_load_renames_the_header_and_tile_pills() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("one.txt");
+        std::fs::write(&path, "one\n").expect("a scratch file");
+        let first_id = ui.open_path_at(&path, None, None).expect("the file opens");
+
+        // Add a second view and split while the first load is still in
+        // flight, so its tile pill is built from the old "Untitled" name.
+        ui.new_tab();
+        let second_id = ui
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id != first_id)
+            .map(|tab| tab.id)
+            .expect("a second tab");
+        ui.model_mut(|window| {
+            window.pill_ctrl_click(0).expect("the first pill");
+            window.pill_ctrl_click(1).expect("the second pill");
+        });
+        ui.group_split();
+        assert!(ui.split_view.borrow().is_some(), "the split is shown");
+
+        let first = ui
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == first_id)
+            .cloned()
+            .expect("the first tab");
+        settle(|| first.loaded.get());
+        assert!(first.loaded.get(), "the file loaded");
+
+        let split = ui.split_view.borrow().clone().expect("the split view");
+        let labels = labels_under(split.widget().upcast_ref::<gtk::Widget>());
+        assert!(
+            labels.iter().any(|label| label == "one.txt"),
+            "the tile pill shows the file name, got {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|label| label == "Untitled"),
+            "no tile pill keeps the old name, got {labels:?}"
+        );
+
+        let index = ui
+            .tabs
+            .borrow()
+            .iter()
+            .position(|tab| tab.id == second_id)
+            .expect("the second tab's index");
+        ui.close_tab(index);
+        let header = labels_under(ui.header.widget().upcast_ref::<gtk::Widget>());
+        assert!(
+            header.iter().any(|label| label == "one.txt"),
+            "the header pill shows the file name, got {header:?}"
+        );
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
     }
 }

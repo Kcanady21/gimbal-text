@@ -59,6 +59,10 @@ fn css_impl(
     let o = opacity.clamp(0.0, 1.0);
     let fill = |role: &str| format!("alpha({role}, {o:.2})");
     let (gs, gm, gl, gxl) = (p(GAP_S), p(GAP_M), p(GAP_L), p(GAP_XL));
+    // The focus ring sits half a gap outside the tile's border (look spec:
+    // `gap-s / 2`), so the tile's fill stays clean and the ring reads at the
+    // full accent strength.
+    let gs2 = (gs / 2).max(1);
     let (ch, hh, inset) = (p(CONTROL_H), p(HEADER_H), p(HEADER_INSET));
     let (hair, thin, mid) = (p(LINE_HAIR), p(LINE_THIN), p(LINE_MID));
     let (r, rp, ri) = (p(RADIUS), p(RADIUS_PILL), p(RADIUS_ICON));
@@ -130,6 +134,13 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill-wrap {{ transition: transform {slide_ms}ms; }}
 .gl-pill-wrap.slide-left {{ transform: translateX(-{pitch}px); }}
 .gl-pill-wrap.slide-right {{ transform: translateX({pitch}px); }}
+.gl-tile {{ background-color: {RAISED}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
+.gl-tile.focused {{ outline: {thin}px solid {FOCUS_RING}; outline-offset: {gs2}px; }}
+.gl-tile-pill {{ min-width: 0; }}
+.gl-tile-slot.focused .gl-tile-pill {{ background-color: {pill_active}; color: {RAISED_FG}; }}
+.gl-tile-slot.focused .gl-tile-pill .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
+.gl-split-scroll, .gl-split-scroll > viewport {{ background-color: transparent; }}
+.gl-split-add {{ background-color: {pill_bg}; border: {thin}px solid {OUTLINE}; }}
 .gl-menu {{ padding: {gs}px; }}
 .gl-menu-item {{ all: unset; min-height: {menu_h}px; padding: {gs}px {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
 .gl-menu-item:hover {{ background-color: {HOVER}; }}
@@ -451,6 +462,18 @@ mod tests {
             ".gl-pill { all: unset; min-height: 21px; padding: 0 8px; border: 2px solid @accent_color;"
         ));
         assert!(half.contains(".gl-pill-close { all: unset; min-width: 12px; min-height: 12px;"));
+    }
+
+    #[test]
+    fn the_tile_focus_ring_sits_outside_the_border_at_full_accent() {
+        let plain = css(1.0, None, PLAIN);
+        assert!(plain.contains(
+            ".gl-tile.focused { outline: 2px solid @accent_color; outline-offset: 4px; }"
+        ));
+        let half = css(0.5, None, PLAIN);
+        assert!(half.contains(
+            ".gl-tile.focused { outline: 1px solid @accent_color; outline-offset: 2px; }"
+        ));
     }
 
     #[test]

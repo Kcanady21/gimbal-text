@@ -310,6 +310,89 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "tab.open-in-own-tab",
+        summary: "Show the focused tile's file as a single pill after the split.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "group.split",
+        summary: "Make one split group from the selected pills.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "group.add-tab",
+        summary: "Move the focused tile into another pill, splitting it.",
+        args: &[ArgSpec {
+            name: "index",
+            kind: TAB_INDEX,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "group.close",
+        summary: "Close every tile in the focused split group.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "group.rename",
+        summary: "Rename the focused split group.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "split.add-column",
+        summary: "Add a column at the right end of the split.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.move-tile-left",
+        summary: "Move the focused tile to the previous column.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.move-tile-right",
+        summary: "Move the focused tile to the next column, or a new one at the edge.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.move-tile-up",
+        summary: "Reorder the focused tile up within its column.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.move-tile-down",
+        summary: "Reorder the focused tile down within its column.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.show-in-new-tile",
+        summary: "Show the focused tile's file in a second tile.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.focus-left",
+        summary: "Move the focus to the tile on the left.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.focus-right",
+        summary: "Move the focus to the tile on the right.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.focus-up",
+        summary: "Move the focus to the tile above.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.focus-down",
+        summary: "Move the focus to the tile below.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.scale-up",
         summary: "Increase the interface scale by one step.",
         args: &[],

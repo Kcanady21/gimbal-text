@@ -18,6 +18,7 @@ use gt_core::config::{
     MIN_UI_TEXT_SIZE,
 };
 use gt_core::paths;
+use gt_core::workspace::FocusDir;
 
 /// One step of `view.scale-up`/`down`, in the same hundredths the config
 /// stores.
@@ -871,6 +872,52 @@ impl State {
                         }
                     }
                     "view.goto-line" => window.open_goto_line(),
+                    _ => {}
+                }
+            }
+            "tab.open-in-own-tab"
+            | "group.split"
+            | "group.add-tab"
+            | "group.close"
+            | "group.rename"
+            | "split.add-column"
+            | "split.show-in-new-tile"
+            | "split.move-tile-left"
+            | "split.move-tile-right"
+            | "split.move-tile-up"
+            | "split.move-tile-down"
+            | "split.focus-left"
+            | "split.focus-right"
+            | "split.focus-up"
+            | "split.focus-down" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "tab.open-in-own-tab" => window.open_in_own_tab(),
+                    "group.split" => window.group_split(),
+                    "group.add-tab" => {
+                        if let Some(index) = number_argument(&invocation, "index") {
+                            window.group_add_tab(index);
+                        }
+                    }
+                    "group.close" => window.group_close(),
+                    "group.rename" => {
+                        if let Some(name) = text_argument(&invocation, "name") {
+                            window.group_rename(name);
+                        }
+                    }
+                    "split.add-column" => window.add_column(),
+                    "split.show-in-new-tile" => window.show_in_new_tile(),
+                    "split.move-tile-left" => window.move_tile(FocusDir::Left),
+                    "split.move-tile-right" => window.move_tile(FocusDir::Right),
+                    "split.move-tile-up" => window.move_tile(FocusDir::Up),
+                    "split.move-tile-down" => window.move_tile(FocusDir::Down),
+                    "split.focus-left" => window.focus_tile(FocusDir::Left),
+                    "split.focus-right" => window.focus_tile(FocusDir::Right),
+                    "split.focus-up" => window.focus_tile(FocusDir::Up),
+                    "split.focus-down" => window.focus_tile(FocusDir::Down),
                     _ => {}
                 }
             }

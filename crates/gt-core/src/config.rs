@@ -85,6 +85,14 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
         &["<Control>minus", "<Control>KP_Subtract"],
     ),
     ("view.text-zoom-reset", &["<Control>0"]),
+    ("split.focus-left", &["<Control><Alt>Left"]),
+    ("split.focus-right", &["<Control><Alt>Right"]),
+    ("split.focus-up", &["<Control><Alt>Up"]),
+    ("split.focus-down", &["<Control><Alt>Down"]),
+    ("split.move-tile-left", &["<Control><Alt><Shift>Left"]),
+    ("split.move-tile-right", &["<Control><Alt><Shift>Right"]),
+    ("split.move-tile-up", &["<Control><Alt><Shift>Up"]),
+    ("split.move-tile-down", &["<Control><Alt><Shift>Down"]),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
