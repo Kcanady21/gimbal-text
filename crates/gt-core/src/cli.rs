@@ -14,14 +14,15 @@ use crate::paths;
 
 pub const HELP: &str = "\
 Usage:
-  gimbal-text [OPTION…] [FILE[:LINE[:COL]]]…
+  gimbal-text [OPTION…] [FOLDER] [FILE[:LINE[:COL]]]…
 
-  Opens each FILE as a tab in the running window, or starts Gimbal Text.
+  A FOLDER becomes the window's project and is shown in the sidebar.
+  Each FILE opens as a tab in the running window, or starts Gimbal Text.
   A FILE may be followed by a 1-based line and column, as in FILE:12:3.
   A +LINE before a FILE puts the cursor on that line, as in Vim.
 
 Options:
-  -n, --new-window   Open the files in a new window
+  -n, --new-window   Open the folder and files in a new window
   -w, --wait         Wait until the opened tabs are closed
   -h, --help         Show this help and exit
   -V, --version      Show the version and exit
@@ -42,6 +43,8 @@ pub struct CommandLine {
     pub version: bool,
     pub new_window: bool,
     pub wait: bool,
+    /// The first directory argument, which becomes the window's project.
+    pub folder: Option<PathBuf>,
     pub files: Vec<OpenRequest>,
 }
 
@@ -66,12 +69,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parse with the real filesystem deciding ambiguous names.
+/// Parse with the real filesystem deciding ambiguous names and directories.
 pub fn parse(args: &[OsString]) -> Result<CommandLine, Error> {
-    parse_with(args, |path| path.exists())
+    parse_with_dirs(args, |path| path.exists(), |path| path.is_dir())
 }
 
-/// Parse with a caller-supplied existence test.
+/// Parse with a caller-supplied existence test; every existing name is a file.
 ///
 /// An argument that names an existing file is a path even when it contains
 /// `:` (or a `+` line would otherwise claim it). Otherwise the last one or two
@@ -82,6 +85,16 @@ pub fn parse(args: &[OsString]) -> Result<CommandLine, Error> {
 ///   exists;
 /// - `notes:` and `notes:12:x` are paths.
 pub fn parse_with(args: &[OsString], exists: impl Fn(&Path) -> bool) -> Result<CommandLine, Error> {
+    parse_with_dirs(args, exists, |_| false)
+}
+
+/// Parse with both tests. An argument classified as a directory becomes the
+/// window's project; the first one wins, and later folders are ignored.
+pub fn parse_with_dirs(
+    args: &[OsString],
+    exists: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<CommandLine, Error> {
     let mut command_line = CommandLine::default();
     let mut pending_line = None;
     let mut options = true;
@@ -125,6 +138,14 @@ pub fn parse_with(args: &[OsString], exists: impl Fn(&Path) -> bool) -> Result<C
         }
 
         let (path, line, column) = split_position(argument, &exists)?;
+        if is_dir(&path) {
+            if command_line.folder.is_none() {
+                command_line.folder = Some(path);
+            }
+            // A line has no meaning for a folder; drop it rather than fail.
+            pending_line = None;
+            continue;
+        }
         let line = line.or(pending_line.take());
         command_line.files.push(OpenRequest { path, line, column });
     }
@@ -345,5 +366,40 @@ mod tests {
     fn a_relative_path_is_left_for_the_app_to_resolve() {
         let command_line = parse_with(&args(&["notes.md"]), nothing).unwrap();
         assert!(command_line.files[0].path.is_relative());
+    }
+
+    #[test]
+    fn an_existing_directory_becomes_the_project() {
+        let exists = |path: &Path| path == Path::new("/work");
+        let is_dir = |path: &Path| path == Path::new("/work");
+        let command_line =
+            parse_with_dirs(&args(&["/work", "/work/a.txt"]), exists, is_dir).unwrap();
+        assert_eq!(command_line.folder, Some(PathBuf::from("/work")));
+        assert_eq!(command_line.files.len(), 1);
+        assert_eq!(command_line.files[0].path, Path::new("/work/a.txt"));
+    }
+
+    #[test]
+    fn only_the_first_folder_wins() {
+        let is_dir = |path: &Path| path == Path::new("/one") || path == Path::new("/two");
+        let command_line = parse_with_dirs(&args(&["/one", "/two"]), |_| true, is_dir).unwrap();
+        assert_eq!(command_line.folder, Some(PathBuf::from("/one")));
+        assert!(command_line.files.is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_a_numeric_suffix_is_still_a_folder() {
+        let is_dir = |path: &Path| path == Path::new("/tmp/v2");
+        let command_line = parse_with_dirs(&args(&["/tmp/v2:12"]), |_| false, is_dir).unwrap();
+        assert_eq!(command_line.folder, Some(PathBuf::from("/tmp/v2")));
+        assert!(command_line.files.is_empty());
+    }
+
+    #[test]
+    fn new_window_applies_to_a_folder_too() {
+        let is_dir = |path: &Path| path == Path::new("/work");
+        let command_line = parse_with_dirs(&args(&["-n", "/work"]), |_| true, is_dir).unwrap();
+        assert!(command_line.new_window);
+        assert_eq!(command_line.folder, Some(PathBuf::from("/work")));
     }
 }

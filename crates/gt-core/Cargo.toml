@@ -12,6 +12,7 @@ repository.workspace = true
 toml_edit.workspace = true
 ec4rs.workspace = true
 rustix.workspace = true
+ignore.workspace = true
 
 [lints]
 workspace = true

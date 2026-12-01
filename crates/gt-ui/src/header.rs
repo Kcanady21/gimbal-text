@@ -566,7 +566,51 @@ impl Header {
         menu.append(&self.menu_item(&ui, "Close Tab", "tab.close", &popover));
 
         menu.append(&rule());
+        menu.append(&heading("Project"));
+        menu.append(&self.menu_item(&ui, "Open Folder…", "project.open-dialog", &popover));
+        if let Some(root) = ui.project_root() {
+            menu.append(&note(&root.to_string_lossy()));
+            menu.append(&self.menu_item(
+                &ui,
+                "Reveal Active File",
+                "project.reveal-active-file",
+                &popover,
+            ));
+            menu.append(&self.menu_item(&ui, "Close Folder", "project.close", &popover));
+        }
+        let recent_folders = ui.recent_folders();
+        if !recent_folders.is_empty() {
+            menu.append(&note("Recent Folders"));
+            for (name, path) in recent_folders {
+                menu.append(
+                    &self.menu_invocation(
+                        &ui,
+                        &name,
+                        Invocation::new("project.open")
+                            .arg("path", path.to_string_lossy().into_owned()),
+                        &popover,
+                        None,
+                    ),
+                );
+            }
+        }
+
+        menu.append(&rule());
         menu.append(&heading("View"));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Sidebar",
+            "view.sidebar",
+            config.sidebar_visible,
+            &popover,
+        ));
+        menu.append(&self.menu_toggle(
+            &ui,
+            "Show Ignored Files",
+            "view.show-ignored",
+            config.show_ignored,
+            &popover,
+        ));
         menu.append(&self.menu_item(&ui, "Scale Up", "view.scale-up", &popover));
         menu.append(&self.menu_item(&ui, "Scale Down", "view.scale-down", &popover));
         menu.append(&self.menu_item(&ui, "Reset Scale", "view.scale-reset", &popover));

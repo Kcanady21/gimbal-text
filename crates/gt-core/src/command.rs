@@ -89,6 +89,117 @@ pub const COMMANDS: &[CommandSpec] = &[
         }],
     },
     CommandSpec {
+        name: "project.open",
+        summary: "Open a folder as the window's project.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "project.open-dialog",
+        summary: "Choose a folder to open as the project.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "project.close",
+        summary: "Close the window's project folder.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "project.reveal-active-file",
+        summary: "Show the active file in the sidebar tree.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.sidebar",
+        summary: "Toggle the project sidebar.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.focus-sidebar",
+        summary: "Move focus to the project sidebar.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.show-ignored",
+        summary: "Toggle showing files that .gitignore hides.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "tree.open",
+        summary: "Open a tree item: a file as a tab, a folder expanded or collapsed.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.open-new-window",
+        summary: "Open a tree file in a new window.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.copy-path",
+        summary: "Copy a tree item's path to the clipboard.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.show-in-files",
+        summary: "Show a tree item in Gimbal Files.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.new-file",
+        summary: "Create a file in a tree folder.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.new-folder",
+        summary: "Create a folder in a tree folder.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.rename",
+        summary: "Rename a tree item.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "tree.trash",
+        summary: "Move a tree item to the trash.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
         name: "file.save",
         summary: "Save the current file.",
         args: &[],
@@ -663,6 +774,34 @@ mod tests {
         validate(&Invocation::new("spell.language").arg("language", "en_US"))
             .expect("a spelling language");
         validate(&Invocation::new("file.open-path").arg("path", "/tmp/notes.md")).expect("a path");
+    }
+
+    #[test]
+    fn the_project_tree_commands_validate() {
+        for name in [
+            "project.open-dialog",
+            "project.close",
+            "project.reveal-active-file",
+            "view.sidebar",
+            "view.focus-sidebar",
+            "view.show-ignored",
+        ] {
+            validate(&Invocation::new(name)).unwrap_or_else(|error| panic!("{error}"));
+        }
+        validate(&Invocation::new("project.open").arg("path", "/tmp/work")).expect("project.open");
+        for name in [
+            "tree.open",
+            "tree.open-new-window",
+            "tree.copy-path",
+            "tree.show-in-files",
+            "tree.new-file",
+            "tree.new-folder",
+            "tree.rename",
+            "tree.trash",
+        ] {
+            validate(&Invocation::new(name).arg("path", "/tmp/work/a.txt"))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
     }
 
     #[test]

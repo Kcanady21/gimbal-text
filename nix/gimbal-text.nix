@@ -14,6 +14,11 @@ let
     (lib.splitString "\n" (builtins.readFile desktopFile));
   mimeTypes = lib.filter (type: type != "")
     (lib.splitString ";" (lib.removePrefix "MimeType=" mimeLine));
+
+  # text/html stays in the desktop file so Gimbal Files' "Open With" can offer
+  # Gimbal Text, but it must not become the system's HTML handler: a browser
+  # owns that type. Keep this list for xdg.mime.defaultApplications only.
+  defaultMimeTypes = lib.filter (type: type != "text/html") mimeTypes;
 in
 {
   options.programs.gimbal-text = {
@@ -50,6 +55,6 @@ in
     # types fall back to Gimbal Text.
     xdg.mime.defaultApplications =
       lib.mkIf cfg.defaultForMimeTypes
-        (lib.genAttrs mimeTypes (_: lib.mkDefault "${app}.desktop"));
+        (lib.genAttrs defaultMimeTypes (_: lib.mkDefault "${app}.desktop"));
   };
 }

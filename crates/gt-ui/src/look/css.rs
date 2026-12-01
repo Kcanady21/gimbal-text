@@ -67,6 +67,8 @@ fn css_impl(
         p(TEXT_SMALL),
     );
     let (itc, inav, ismall) = (p(ICON_TAB_CLOSE), p(ICON_NAV), p(ICON_HEADER_SMALL));
+    let (dirrow, titem, ipin) = (p(DIR_ROW_H), p(TEXT_ITEM), p(ICON_PIN));
+    let irow = p(ICON_NAV);
     let editor_size = scaled(TEXT_EDITOR * editor_zoom, scale);
     let dot = p(GAP_S);
     let status_h = p(STATUS_H);
@@ -153,7 +155,25 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-status {{ min-height: {status_h}px; padding: 0 {gm}px; }}
 .gl-status label {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
 .gl-status-bar {{ color: {FG}; }}
-.gl-menu-scroll, .gl-menu-scroll > viewport {{ background-color: transparent; }}",
+.gl-menu-scroll, .gl-menu-scroll > viewport {{ background-color: transparent; }}
+.gl-icon-slot {{ min-width: {irow}px; min-height: {irow}px; padding: {gs}px; }}
+.gl-panel {{ border: {mid}px solid {OUTLINE}; border-radius: {r}px; padding: {gm}px; }}
+.gl-panel.gl-anim {{ border-color: transparent; }}
+.gl-panel-outline {{ all: unset; border: {mid}px solid {OUTLINE}; border-radius: {r}px; }}
+.gl-tree, .gl-tree listview, .gl-tree listview > row, .gl-tree scrolledwindow, .gl-tree viewport {{ background-color: transparent; }}
+.gl-tree listview > row {{ min-height: {dirrow}px; border-radius: {ri}px; }}
+.gl-tree listview > row:selected {{ background-color: alpha(@accent_bg_color, 0.45); }}
+.gl-tree listview > row:hover {{ background-color: {HOVER}; }}
+.gl-tree-row {{ min-height: {dirrow}px; padding: 0 {gs}px; }}
+.gl-tree-row label {{ font-size: {titem}px; color: {FG}; }}
+.gl-tree-row image {{ -gtk-icon-size: {ipin}px; color: {FG}; }}
+.gl-tree-row.dim label, .gl-tree-row.dim image {{ color: alpha({FG}, 0.55); }}
+.gl-tree-expander {{ all: unset; min-width: {tsmall}px; min-height: {tsmall}px; -gtk-icon-size: {tsmall}px; color: alpha({FG}, 0.75); border-radius: {ri}px; }}
+.gl-tree-expander:hover {{ background-color: {HOVER}; }}
+.gl-tree-empty {{ padding: {gm}px; font-size: {trow}px; color: alpha({FG}, 0.75); }}
+.gl-sidebar-open {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border: {thin}px solid {OUTLINE}; border-radius: {rp}px; color: {FG}; font-size: {trow}px; }}
+.gl-sidebar-open:hover {{ background-color: {HOVER}; }}
+.gl-sidebar-open:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}",
         float_palette = FLOAT_PALETTE,
         mono_family = if use_mono {
             format!("font-family: {mono};")

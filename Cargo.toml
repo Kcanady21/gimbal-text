@@ -27,6 +27,10 @@ libspelling = "=0.5.0"
 # ec4rs 1.2 is a pure-Rust EditorConfig core: no C, no unsafe, no
 # dependencies. 2.0 is still a release candidate, so 1.2 is pinned.
 ec4rs = "=1.2.0"
+# ignore 0.4.33 is ripgrep's gitignore engine (MIT/Unlicense). M2a needs the
+# same matching rules git uses for .gitignore files, including nested ones and
+# negations; writing a partial matcher by hand would get those wrong.
+ignore = "=0.4.33"
 gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }

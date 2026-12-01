@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
+use gtk::glib::variant::ToVariant;
 use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
@@ -15,8 +16,10 @@ use crate::app::State;
 use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
-use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
+use crate::look::tokens::{DEFAULT_H, DEFAULT_W, SIDEBAR_MIN, scaled};
 use crate::root;
+use crate::sidebar::Sidebar;
+use crate::sidebar_layout;
 use crate::spell;
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
@@ -24,6 +27,7 @@ use gt_core::document;
 use gt_core::editorconfig::EditorSettings;
 use gt_core::format::LineEnding;
 use gt_core::paths;
+use gt_core::project::{Project, ProjectSlot, moved_path};
 use gt_core::recovery::{self, Meta, Recovered};
 
 /// What the header needs to draw one tab.
@@ -187,6 +191,11 @@ impl Tab {
         };
         self.buffer.place_cursor(&iter);
         self.view.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
+        // When the command line opens a file partway down, the first scroll
+        // often runs before the window and header have their final height;
+        // line 1 then sits a few pixels under the header. Scroll once more as
+        // soon as the view is mapped and laid out.
+        scroll_to_cursor_when_mapped(&self.view, &self.buffer);
     }
 }
 
@@ -298,10 +307,25 @@ impl Banner {
     }
 }
 
+/// One collapse or expand run. The generation cell outside makes the old
+/// animation's frames and completion harmless when a second toggle arrives.
+struct SidebarAnim {
+    _animation: adw::TimedAnimation,
+}
+
 pub struct EditorWindow {
     window: adw::ApplicationWindow,
     state: Rc<State>,
     header: Rc<Header>,
+    sidebar: Rc<Sidebar>,
+    paned: gtk::Paned,
+    project: RefCell<ProjectSlot>,
+    sidebar_collapsed: Cell<bool>,
+    sidebar_width: Cell<f64>,
+    sidebar_anim: RefCell<Option<SidebarAnim>>,
+    sidebar_generation: Cell<u64>,
+    applying_layout: Cell<bool>,
+    pointer_down: Cell<bool>,
     find: Rc<FindBar>,
     banner: Rc<Banner>,
     search_prefs: RefCell<SearchPrefs>,
@@ -355,10 +379,22 @@ impl EditorWindow {
         stack.set_transition_duration(crate::look::motion::ms(120));
         stack.set_hexpand(true);
         stack.set_vexpand(true);
+
+        let sidebar = Sidebar::new();
+        sidebar.set_scale(scale);
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.add_css_class("gl-body-paned");
+        paned.set_resize_start_child(false);
+        paned.set_resize_end_child(true);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(true);
+        paned.set_start_child(Some(sidebar.widget()));
+        paned.set_end_child(Some(&stack));
+
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("gl-body");
         body.set_vexpand(true);
-        body.append(&stack);
+        body.append(&paned);
         root.append(&body);
 
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -401,10 +437,23 @@ impl EditorWindow {
             state.look.opacity(),
         );
 
+        let (sidebar_width, sidebar_collapsed) = {
+            let config = state.config();
+            (f64::from(config.sidebar_width), !config.sidebar_visible)
+        };
         let ui = Rc::new(Self {
             window,
             state: state.clone(),
             header: header.clone(),
+            sidebar,
+            paned,
+            project: RefCell::new(ProjectSlot::default()),
+            sidebar_collapsed: Cell::new(sidebar_collapsed),
+            sidebar_width: Cell::new(sidebar_width),
+            sidebar_anim: RefCell::new(None),
+            sidebar_generation: Cell::new(0),
+            applying_layout: Cell::new(false),
+            pointer_down: Cell::new(false),
             find: find.clone(),
             banner: banner.clone(),
             search_prefs: RefCell::new(SearchPrefs::default()),
@@ -473,6 +522,36 @@ impl EditorWindow {
         header.wire(&ui);
         find.wire(&ui);
         banner.wire(&ui);
+        ui.sidebar.wire(&ui);
+        ui.sidebar.set_show_ignored(ui.state.config().show_ignored);
+        ui.apply_sidebar_layout();
+        let weak = Rc::downgrade(&ui);
+        ui.paned
+            .connect_notify_local(Some("position"), move |paned, _| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.sidebar_dragged(paned.position());
+                }
+            });
+        // GtkPaned has no drag-end signal. A capture-phase legacy controller
+        // sees the button events without claiming the handle's own gesture, so
+        // a window resize never looks like a width drag.
+        let release = gtk::EventControllerLegacy::new();
+        release.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&ui);
+        release.connect_event(move |_, event| {
+            if let Some(ui) = weak.upgrade() {
+                match event.event_type() {
+                    gdk::EventType::ButtonPress => ui.pointer_down.set(true),
+                    gdk::EventType::ButtonRelease => {
+                        ui.pointer_down.set(false);
+                        ui.finish_sidebar_drag();
+                    }
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        ui.paned.add_controller(release);
 
         let recovered = state.take_recovery();
         if recovered.is_empty() {
@@ -585,20 +664,72 @@ impl EditorWindow {
         index: usize,
         after: Box<dyn FnOnce()>,
     ) {
+        let weak = Rc::downgrade(self);
+        let finish: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.proceed_close();
+            }
+            after();
+        });
+        self.save_tabs_then(tabs, index, finish);
+    }
+
+    /// Save the modified tabs one at a time, then run `after`. Used by the
+    /// window close and by replacing the project folder.
+    fn save_tabs_then(self: &Rc<Self>, tabs: Vec<Rc<Tab>>, index: usize, after: Box<dyn FnOnce()>) {
         if index >= tabs.len() {
-            self.proceed_close();
             after();
             return;
         }
         let tab = tabs[index].clone();
         if !tab.is_modified() {
-            self.save_tabs_then_close(tabs, index + 1, after);
+            self.save_tabs_then(tabs, index + 1, after);
             return;
         }
         let done: SaveDone = Box::new(move |ui, _tab| {
-            ui.save_tabs_then_close(tabs, index + 1, after);
+            ui.save_tabs_then(tabs, index + 1, after);
         });
         self.save_tab_then(&tab, false, done);
+    }
+
+    /// Ask the same Save All / Discard All / Cancel question before a project
+    /// switch. Unlike the close dialog, choosing Save All does not close the
+    /// window.
+    fn confirm_save_all(self: &Rc<Self>, modified: Vec<Rc<Tab>>, after: Box<dyn FnOnce()>) {
+        let names: Vec<String> = modified
+            .iter()
+            .map(|tab| tab.name.borrow().clone())
+            .collect();
+        let dialog = adw::AlertDialog::new(Some("Save changes?"), Some(&close_dialog_body(&names)));
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("discard", "Discard All"),
+            ("save", "Save All"),
+        ]);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                match close_answer(response.as_str()) {
+                    CloseAnswer::SaveAll => ui.save_tabs_then(modified, 0, after),
+                    CloseAnswer::DiscardAll => {
+                        for tab in &modified {
+                            forget_recovery(tab);
+                        }
+                        after();
+                    }
+                    CloseAnswer::Cancel => {}
+                }
+            },
+        );
     }
 
     pub fn present(&self) {
@@ -606,9 +737,582 @@ impl EditorWindow {
     }
 
     /// The scale changed: the stylesheet is regenerated once by `Look`; the
-    /// blur's corner radius is the per-window part.
-    pub fn set_scale(&self, scale: f64) {
-        self.blur.borrow().set_scale(scale);
+    /// blur's corner radius and the sidebar's widths are the per-window part.
+    pub fn set_scale(self: &Rc<Self>, scale: f64) {
+        self.blur.borrow_mut().set_scale(scale);
+        self.sidebar.set_scale(scale);
+        if self.sidebar_anim.borrow().is_some() {
+            self.start_sidebar_animation();
+        } else {
+            self.apply_sidebar_layout();
+        }
+    }
+
+    // ----- project and sidebar ------------------------------------------
+
+    pub fn project_root(&self) -> Option<PathBuf> {
+        self.project.borrow().root().map(Path::to_path_buf)
+    }
+
+    pub fn open_project_dialog(self: &Rc<Self>) {
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title("Open Folder");
+        dialog.set_accept_label(Some("Open"));
+        let parent = self.window.clone();
+        let weak = Rc::downgrade(self);
+        dialog.select_folder(Some(&parent), None::<&gio::Cancellable>, move |result| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(file) => match file.path() {
+                    Some(path) => ui.open_project(&path),
+                    None => ui.toast("Only local folders can be opened."),
+                },
+                Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {}
+                Err(error) => {
+                    crate::log!("project", "folder dialog: {error}");
+                    ui.toast(&format!("Cannot open the folder: {error}"));
+                }
+            }
+        });
+    }
+
+    /// Open `path` as this window's project. A different project replaces the
+    /// old one only after this window's modified tabs are saved or discarded.
+    pub fn open_project(self: &Rc<Self>, path: &Path) {
+        let project = match Project::open(path) {
+            Ok(project) => project,
+            Err(error) => {
+                crate::log!("project", "{error}");
+                self.toast(&error.to_string());
+                return;
+            }
+        };
+        if self.project.borrow().root() == Some(project.root()) {
+            crate::log!("project", "{} is already open", project.root().display());
+            return;
+        }
+        let modified = self.modified_tabs();
+        if modified.is_empty() {
+            self.install_project(project);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let after: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.install_project(project);
+            }
+        });
+        self.confirm_save_all(modified, after);
+    }
+
+    fn install_project(self: &Rc<Self>, project: Project) {
+        let root = project.root().to_path_buf();
+        let opened = self.project.borrow_mut().open(project);
+        match &opened {
+            gt_core::project::Opened::Replaced(old) => crate::log!(
+                "project",
+                "replaced {} with {}",
+                old.root().display(),
+                root.display()
+            ),
+            gt_core::project::Opened::First => {
+                crate::log!("project", "opened {}", root.display())
+            }
+            gt_core::project::Opened::Same => {}
+        }
+        let show_ignored = self.state.config().show_ignored;
+        self.sidebar.set_project(Some(root.clone()), show_ignored);
+        self.add_recent(&Some(root));
+        self.apply_sidebar_layout();
+    }
+
+    pub fn close_project(self: &Rc<Self>) {
+        let closed = self.project.borrow_mut().close();
+        let show_ignored = self.state.config().show_ignored;
+        self.sidebar.set_project(None, show_ignored);
+        if let Some(project) = closed {
+            crate::log!("project", "closed {}", project.root().display());
+        }
+    }
+
+    pub fn toggle_sidebar(self: &Rc<Self>, animate: bool) {
+        let collapsed = !self.sidebar_collapsed.get();
+        self.sidebar_collapsed.set(collapsed);
+        self.state.set_sidebar_visible(!collapsed);
+        crate::log!(
+            "sidebar",
+            "{}",
+            if collapsed { "collapsing" } else { "expanding" }
+        );
+        if animate {
+            self.start_sidebar_animation();
+        } else {
+            self.apply_sidebar_layout();
+        }
+    }
+
+    /// Reposition the panel from the saved width without animating. Called at
+    /// startup, after a scale change and after an animation finishes.
+    fn apply_sidebar_layout(&self) {
+        let scale = self.state.scale();
+        self.sidebar.set_scale(scale);
+        let width = self.expanded_sidebar_px();
+        let collapsed = self.sidebar_collapsed.get();
+        let visible = if collapsed {
+            sidebar_layout::strip_width(scale)
+        } else {
+            width
+        };
+        self.applying_layout.set(true);
+        self.paned
+            .set_position(sidebar_layout::left_position(visible, scale));
+        self.applying_layout.set(false);
+        self.sidebar.set_rest(collapsed);
+    }
+
+    fn expanded_sidebar_px(&self) -> i32 {
+        let design = self.sidebar_width.get().round().max(0.0) as u32;
+        sidebar_layout::expanded_width(design, self.state.scale())
+    }
+
+    fn start_sidebar_animation(self: &Rc<Self>) {
+        let scale = self.state.scale();
+        let width = self.expanded_sidebar_px();
+        let strip = sidebar_layout::strip_width(scale);
+        let collapsed = self.sidebar_collapsed.get();
+        let start = sidebar_layout::left_from_position(self.paned.position(), scale).max(1);
+        let end = if collapsed { strip } else { width };
+        let generation = self.sidebar_generation.get() + 1;
+        self.sidebar_generation.set(generation);
+        self.sidebar.frame(start, width);
+        self.applying_layout.set(true);
+        self.paned
+            .set_position(sidebar_layout::left_position(start, scale));
+        self.applying_layout.set(false);
+
+        let weak = Rc::downgrade(self);
+        let target = adw::CallbackAnimationTarget::new(move |value| {
+            if let Some(ui) = weak.upgrade()
+                && ui.sidebar_generation.get() == generation
+            {
+                let frame = sidebar_layout::motion_width(start, end, value);
+                ui.frame_sidebar(frame, width);
+            }
+        });
+        let duration = if start == end {
+            1
+        } else {
+            crate::look::motion::ms(200)
+        };
+        let animation = adw::TimedAnimation::new(&self.window, 0.0, 1.0, duration, target);
+        let weak = Rc::downgrade(self);
+        animation.connect_done(move |_| {
+            if let Some(ui) = weak.upgrade()
+                && ui.sidebar_generation.get() == generation
+            {
+                ui.finish_sidebar();
+            }
+        });
+        *self.sidebar_anim.borrow_mut() = Some(SidebarAnim {
+            _animation: animation.clone(),
+        });
+        animation.play();
+    }
+
+    fn frame_sidebar(&self, width: i32, expanded: i32) {
+        self.applying_layout.set(true);
+        self.paned
+            .set_position(sidebar_layout::left_position(width, self.state.scale()));
+        self.applying_layout.set(false);
+        self.sidebar.frame(width, expanded);
+    }
+
+    fn finish_sidebar(&self) {
+        let Some(_anim) = self.sidebar_anim.borrow_mut().take() else {
+            return;
+        };
+        self.apply_sidebar_layout();
+        crate::log!(
+            "sidebar",
+            "{} (panel {} px)",
+            if self.sidebar_collapsed.get() {
+                "collapsed"
+            } else {
+                "expanded"
+            },
+            self.expanded_sidebar_px()
+        );
+    }
+
+    fn sidebar_dragged(&self, position: i32) {
+        if !self.pointer_down.get() {
+            return;
+        }
+        self.record_sidebar_width(position);
+    }
+
+    fn finish_sidebar_drag(&self) {
+        self.record_sidebar_width(self.paned.position());
+    }
+
+    fn record_sidebar_width(&self, position: i32) {
+        if self.applying_layout.get() || self.sidebar_anim.borrow().is_some() {
+            return;
+        }
+        if self.sidebar_collapsed.get() {
+            return;
+        }
+        let scale = self.state.scale();
+        let screen = sidebar_layout::left_from_position(position, scale);
+        if position <= 0 {
+            return;
+        }
+        let minimum = scaled(SIDEBAR_MIN, scale);
+        if screen < minimum {
+            self.applying_layout.set(true);
+            self.paned
+                .set_position(sidebar_layout::left_position(minimum, scale));
+            self.applying_layout.set(false);
+            return;
+        }
+        let design = sidebar_layout::design_width(screen, scale).clamp(
+            gt_core::config::MIN_SIDEBAR_WIDTH,
+            gt_core::config::MAX_SIDEBAR_WIDTH,
+        );
+        if (f64::from(design) - self.sidebar_width.get()).abs() < f64::EPSILON {
+            return;
+        }
+        self.sidebar_width.set(f64::from(design));
+        self.state.set_sidebar_width(design);
+        crate::log!("sidebar", "width {design} at scale {scale:.2}");
+    }
+
+    pub fn reveal_active_file(&self) {
+        let Some(path) = self.current_path() else {
+            self.toast("No file is active.");
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            self.toast("No folder is open.");
+            return;
+        };
+        if !path.starts_with(&root) {
+            self.toast("The active file is outside the project folder.");
+            return;
+        }
+        self.sidebar.reveal_path(&path);
+    }
+
+    pub fn focus_sidebar(&self) {
+        self.sidebar.focus();
+    }
+
+    pub fn focus_editor(&self) {
+        if let Some(tab) = self.current_tab() {
+            tab.view.grab_focus();
+        }
+    }
+
+    pub fn show_ignored_changed(&self) {
+        self.sidebar
+            .set_show_ignored(self.state.config().show_ignored);
+    }
+
+    pub fn tree_open(self: &Rc<Self>, path: &Path) {
+        if path.is_dir() {
+            self.sidebar.toggle_path(path);
+        } else {
+            self.open_path(path);
+        }
+    }
+
+    pub fn tree_open_new_window(self: &Rc<Self>, path: &Path) {
+        if path.is_dir() {
+            let window = self.state.new_window();
+            window.open_project(path);
+        } else {
+            let request = gt_core::cli::OpenRequest {
+                path: path.to_path_buf(),
+                line: None,
+                column: None,
+            };
+            let folder = self.project_root().filter(|root| path.starts_with(root));
+            self.state.open_with_project(&[request], folder, true);
+        }
+    }
+
+    pub fn copy_path(&self, path: &Path) {
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&path.to_string_lossy());
+            self.toast("Path copied.");
+        }
+    }
+
+    pub fn show_in_files(self: &Rc<Self>, path: &Path) {
+        let uri = gio::File::for_path(path).uri();
+        let parameters = (vec![uri.to_string()], String::new()).to_variant();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let connection = match gio::bus_get_future(gio::BusType::Session).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    crate::log!("project", "no session bus: {error}");
+                    if let Some(ui) = weak.upgrade() {
+                        ui.toast("Gimbal Files is not available.");
+                    }
+                    return;
+                }
+            };
+            let result = connection
+                .call_future(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1",
+                    "ShowItems",
+                    Some(&parameters),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    -1,
+                )
+                .await;
+            if let Err(error) = result {
+                crate::log!("project", "ShowItems: {error}");
+                if let Some(ui) = weak.upgrade() {
+                    ui.toast("Gimbal Files could not show the item.");
+                }
+            }
+        });
+    }
+
+    pub fn new_file_dialog(self: &Rc<Self>, folder: &Path) {
+        self.name_dialog("New File", "Name the new file.", "", {
+            let weak = Rc::downgrade(self);
+            let folder = folder.to_path_buf();
+            move |name| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let target = folder.join(&name);
+                let file = gio::File::for_path(&target);
+                match file.create(gio::FileCreateFlags::NONE, None::<&gio::Cancellable>) {
+                    Ok(stream) => {
+                        let closed = stream.close(None::<&gio::Cancellable>);
+                        if let Err(error) = closed {
+                            ui.toast(&format!("Cannot close the new file: {error}"));
+                            return;
+                        }
+                        crate::log!("project", "created {}", target.display());
+                        ui.sidebar.refresh_dir(&folder);
+                    }
+                    Err(error) => ui.toast(&format!("Cannot create the file: {error}")),
+                }
+            }
+        });
+    }
+
+    pub fn new_folder_dialog(self: &Rc<Self>, folder: &Path) {
+        self.name_dialog("New Folder", "Name the new folder.", "", {
+            let weak = Rc::downgrade(self);
+            let folder = folder.to_path_buf();
+            move |name| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let target = folder.join(&name);
+                match gio::File::for_path(&target).make_directory(None::<&gio::Cancellable>) {
+                    Ok(()) => {
+                        crate::log!("project", "created folder {}", target.display());
+                        ui.sidebar.refresh_dir(&folder);
+                    }
+                    Err(error) => ui.toast(&format!("Cannot create the folder: {error}")),
+                }
+            }
+        });
+    }
+
+    pub fn rename_dialog(self: &Rc<Self>, path: &Path) {
+        let current = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if current.is_empty() {
+            return;
+        }
+        let original = current.clone();
+        self.name_dialog("Rename", "Choose a new name.", &current, {
+            let weak = Rc::downgrade(self);
+            let path = path.to_path_buf();
+            move |name| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if name == original {
+                    return;
+                }
+                if let Some(parent) = path.parent() {
+                    let target = parent.join(&name);
+                    if target != path && target.exists() {
+                        ui.toast(&format!("“{name}” already exists."));
+                        return;
+                    }
+                }
+                match gio::File::for_path(&path).set_display_name(&name, None::<&gio::Cancellable>)
+                {
+                    Ok(file) => {
+                        if let Some(new_path) = file.path() {
+                            crate::log!(
+                                "project",
+                                "renamed {} to {}",
+                                path.display(),
+                                new_path.display()
+                            );
+                            ui.renamed_path(&path, &new_path);
+                            ui.sidebar.refresh();
+                        }
+                    }
+                    Err(error) => ui.toast(&format!("Cannot rename the item: {error}")),
+                }
+            }
+        });
+    }
+
+    /// Name input for New File, New Folder and Rename. The dialog is
+    /// deliberately small: one entry and Create/OK.
+    fn name_dialog(
+        self: &Rc<Self>,
+        title: &str,
+        body: &str,
+        initial: &str,
+        run: impl Fn(String) + 'static,
+    ) {
+        let dialog = adw::AlertDialog::new(Some(title), Some(body));
+        dialog.add_responses(&[("cancel", "Cancel"), ("ok", "OK")]);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("ok"));
+        dialog.set_close_response("cancel");
+        let entry = gtk::Entry::new();
+        entry.set_text(initial);
+        entry.set_activates_default(true);
+        let gap = sidebar_layout::inset(self.state.scale());
+        entry.set_margin_top(gap);
+        entry.set_margin_bottom(gap);
+        entry.set_margin_start(gap);
+        entry.set_margin_end(gap);
+        dialog.set_extra_child(Some(&entry));
+        let run = std::rc::Rc::new(RefCell::new(Some(run)));
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() != "ok" {
+                    return;
+                }
+                let name = entry.text().to_string();
+                if !valid_name(&name) {
+                    if !name.is_empty()
+                        && let Some(ui) = weak.upgrade()
+                    {
+                        ui.toast("A name can't contain “/” or be “.” or “..”.");
+                    }
+                    return;
+                }
+                if let Some(run) = run.borrow_mut().take() {
+                    run(name);
+                }
+            },
+        );
+    }
+
+    pub fn trash_dialog(self: &Rc<Self>, path: &Path) {
+        if path.is_dir() {
+            let dialog = adw::AlertDialog::new(
+                Some("Move folder to Trash?"),
+                Some("The folder and everything inside it will move to the Trash."),
+            );
+            dialog.add_responses(&[("cancel", "Cancel"), ("trash", "Move to Trash")]);
+            dialog.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
+            dialog.set_close_response("cancel");
+            let weak = Rc::downgrade(self);
+            let path = path.to_path_buf();
+            dialog.choose(
+                Some(&self.window),
+                None::<&gio::Cancellable>,
+                move |response| {
+                    if response.as_str() == "trash"
+                        && let Some(ui) = weak.upgrade()
+                    {
+                        ui.trash_path(&path);
+                    }
+                },
+            );
+        } else {
+            self.trash_path(path);
+        }
+    }
+
+    fn trash_path(self: &Rc<Self>, path: &Path) {
+        if path == Path::new("/") || self.project.borrow().root() == Some(path) {
+            self.toast("The project folder itself cannot be moved to the Trash.");
+            return;
+        }
+        let was_dir = path.is_dir();
+        match gio::File::for_path(path).trash(None::<&gio::Cancellable>) {
+            Ok(()) => {
+                crate::log!("project", "trashed {}", path.display());
+                self.mark_deleted(path, was_dir);
+                self.sidebar.refresh();
+                self.toast("Moved to the Trash.");
+            }
+            Err(error) => {
+                crate::log!("project", "cannot trash {}: {error}", path.display());
+                self.toast(&format!("Cannot move the item to the Trash: {error}"));
+            }
+        }
+    }
+
+    fn renamed_path(self: &Rc<Self>, old: &Path, new: &Path) {
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
+        let active = self.active.get();
+        let mut active_moved = false;
+        for (index, tab) in tabs.iter().enumerate() {
+            let Some(old_path) = tab.path.borrow().clone() else {
+                continue;
+            };
+            let Some(mapped) = moved_path(&old_path, old, new) else {
+                continue;
+            };
+            *tab.path.borrow_mut() = Some(mapped.clone());
+            *tab.file.borrow_mut() = Some(gio::File::for_path(&mapped));
+            *tab.name.borrow_mut() = document::title_for_path(&mapped);
+            self.watch_monitor(tab);
+            if index == active {
+                active_moved = true;
+            }
+        }
+        self.header.refresh(self);
+        self.update_title();
+        self.update_status();
+        if active_moved {
+            self.add_recent(&self.current_path());
+        }
+    }
+
+    fn mark_deleted(self: &Rc<Self>, path: &Path, was_dir: bool) {
+        let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            let Some(tab_path) = tab.path.borrow().clone() else {
+                continue;
+            };
+            let matches = tab_path == path || (was_dir && tab_path.starts_with(path));
+            if matches {
+                tab.notice.set(Notice::Deleted);
+            }
+        }
+        self.sync_banner();
+        self.header.refresh(self);
     }
 
     pub fn tab_count(&self) -> usize {
@@ -641,12 +1345,39 @@ impl EditorWindow {
             .filter(|info| info.is_local())
             .filter_map(|info| {
                 let path = gio::File::for_uri(&info.uri()).path()?;
+                if path.is_dir() {
+                    return None;
+                }
                 let name = info.display_name().to_string();
                 Some((info.modified(), name, path))
             })
             .collect();
         files.sort_by_key(|(modified, _, _)| std::cmp::Reverse(modified.to_unix()));
         files
+            .into_iter()
+            .take(10)
+            .map(|(_, name, path)| (name, path))
+            .collect()
+    }
+
+    /// Recent folders are the recent-manager entries that still name a
+    /// directory; opening a project adds its root there.
+    pub fn recent_folders(&self) -> Vec<(String, PathBuf)> {
+        let mut folders: Vec<(glib::DateTime, String, PathBuf)> = gtk::RecentManager::default()
+            .items()
+            .into_iter()
+            .filter(|info| info.is_local())
+            .filter_map(|info| {
+                let path = gio::File::for_uri(&info.uri()).path()?;
+                if !path.is_dir() {
+                    return None;
+                }
+                let name = info.display_name().to_string();
+                Some((info.modified(), name, path))
+            })
+            .collect();
+        folders.sort_by_key(|(modified, _, _)| std::cmp::Reverse(modified.to_unix()));
+        folders
             .into_iter()
             .take(10)
             .map(|(_, name, path)| (name, path))
@@ -1911,6 +2642,8 @@ impl EditorWindow {
         if let Some((line, column)) = restore {
             tab.put_cursor(line, column);
         }
+        let current = self.current_path();
+        self.sidebar.highlight_path(current.as_deref());
         crate::log!(
             "file",
             "loaded {} ({}, {})",
@@ -2401,6 +3134,8 @@ impl EditorWindow {
         if self.find.is_open() {
             self.refresh_find();
         }
+        let path = self.current_path();
+        self.sidebar.highlight_path(path.as_deref());
     }
 
     fn update_title(&self) {
@@ -2573,6 +3308,33 @@ fn close_answer(response: &str) -> CloseAnswer {
 }
 
 /// The body of the window-wide close dialog, naming every modified tab.
+/// Scroll the insert mark to the viewport top once the view has been mapped
+/// and allocated. Re-arms itself briefly while the window is still settling.
+fn scroll_to_cursor_when_mapped(view: &sourceview5::View, buffer: &sourceview5::Buffer) {
+    scroll_to_cursor_step(view.clone(), buffer.clone(), 0);
+}
+
+fn scroll_to_cursor_step(view: sourceview5::View, buffer: sourceview5::Buffer, tries: u32) {
+    if view.is_mapped() {
+        glib::idle_add_local_once(move || {
+            view.scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.0);
+        });
+        return;
+    }
+    if tries >= 200 {
+        return;
+    }
+    glib::timeout_add_local_once(Duration::from_millis(10), move || {
+        scroll_to_cursor_step(view, buffer, tries + 1);
+    });
+}
+
+/// A name for New File, New Folder or Rename. A slash would silently create a
+/// path below the folder; `.` and `..` are the folder itself or its parent.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
 fn close_dialog_body(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -2735,6 +3497,17 @@ mod tests {
             "3 tabs have unsaved changes:\n• notes.md\n• Untitled 2\n• /etc/hosts"
         );
         assert!(close_dialog_body(&[]).is_empty());
+    }
+
+    #[test]
+    fn tree_names_reject_paths_and_dot_names() {
+        assert!(valid_name("notes.md"));
+        assert!(valid_name(".editorconfig"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("."));
+        assert!(!valid_name(".."));
+        assert!(!valid_name("sub/a.txt"));
+        assert!(!valid_name("a\0b"));
     }
 
     #[test]

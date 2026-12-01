@@ -25,6 +25,11 @@ pub const RADIUS: f64 = 12.0;
 pub const RADIUS_PILL: f64 = 999.0;
 pub const RADIUS_ICON: f64 = 4.0;
 
+// The body's rows, panels and grid cells.
+pub const DIR_ROW_H: f64 = 32.0;
+pub const SIDEBAR_W: f64 = 348.0;
+pub const SIDEBAR_MIN: f64 = 300.0;
+
 // The header's controls.
 pub const PILL_W: f64 = 270.0;
 pub const DEFAULT_W: i32 = 2560;
@@ -51,6 +56,7 @@ pub const MENU_MAX_H: f64 = 320.0;
 pub const ICON_TAB_CLOSE: f64 = 28.0;
 pub const ICON_NAV: f64 = 32.0;
 pub const ICON_HEADER_SMALL: f64 = 24.0;
+pub const ICON_PIN: f64 = 24.0;
 
 // Colour roles. Every colour is a theme colour or a GTK colour function of
 // one; no literal colour appears anywhere in the generated stylesheet.
@@ -108,7 +114,12 @@ mod tests {
             (TEXT_TITLE, 32.0),
             (TEXT_CONTROL, 24.0),
             (TEXT_ROW, 20.0),
+            (TEXT_ITEM, 22.0),
+            (DIR_ROW_H, 32.0),
+            (SIDEBAR_W, 348.0),
+            (SIDEBAR_MIN, 300.0),
             (ICON_TAB_CLOSE, 28.0),
+            (ICON_PIN, 24.0),
             (PILL_W, 270.0),
             (ICON_NAV, 32.0),
             (ICON_HEADER_SMALL, 24.0),

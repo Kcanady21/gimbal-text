@@ -280,6 +280,17 @@ impl State {
     /// Open command-line files as tabs in the focused window (or a new one).
     /// The returned tab ids let `--wait` follow those tabs.
     pub fn open_files(self: &Rc<Self>, files: &[OpenRequest], new_window: bool) -> Vec<u64> {
+        self.open_with_project(files, None, new_window)
+    }
+
+    /// Open a project folder first, then the files, in one window. This is the
+    /// command line's `gimbal-text <folder> [file…]` path.
+    pub fn open_with_project(
+        self: &Rc<Self>,
+        files: &[OpenRequest],
+        folder: Option<PathBuf>,
+        new_window: bool,
+    ) -> Vec<u64> {
         let window = if new_window {
             self.new_window()
         } else {
@@ -291,6 +302,9 @@ impl State {
                 None => self.new_window(),
             }
         };
+        if let Some(folder) = folder {
+            window.open_project(&folder);
+        }
         let mut tabs = Vec::new();
         for file in files {
             let admin = file.path.to_str().and_then(paths::admin_path);
@@ -475,6 +489,44 @@ impl State {
         self.apply_editor_options();
     }
 
+    /// Persist the sidebar's open/closed state. Each window keeps its own
+    /// in-memory state; the config holds the last one the user chose.
+    pub fn set_sidebar_visible(&self, visible: bool) {
+        if self.config.borrow().sidebar_visible == visible {
+            return;
+        }
+        self.config.borrow_mut().sidebar_visible = visible;
+        self.with_path(|path| config::write_bool(path, "sidebar_visible", visible));
+    }
+
+    /// Persist a dragged sidebar width in design pixels.
+    pub fn set_sidebar_width(&self, width: u32) {
+        let width = width.clamp(config::MIN_SIDEBAR_WIDTH, config::MAX_SIDEBAR_WIDTH);
+        if self.config.borrow().sidebar_width == width {
+            return;
+        }
+        self.config.borrow_mut().sidebar_width = width;
+        self.with_path(|path| config::write_sidebar_width(path, width));
+    }
+
+    /// The ☰ toggle. Every window's sidebar follows the one setting.
+    fn toggle_show_ignored(&self) {
+        let value = {
+            let mut config = self.config.borrow_mut();
+            config.show_ignored = !config.show_ignored;
+            config.show_ignored
+        };
+        self.with_path(|path| config::write_bool(path, "show_ignored", value));
+        for window in self.window_list() {
+            window.show_ignored_changed();
+        }
+        crate::log!(
+            "project",
+            "ignored files are {}",
+            if value { "shown" } else { "hidden" }
+        );
+    }
+
     fn cycle_word_wrap(&self) {
         let value = {
             let mut config = self.config.borrow_mut();
@@ -585,6 +637,80 @@ impl State {
             "window.new" => {
                 self.new_window();
             }
+            "project.open"
+            | "project.open-dialog"
+            | "project.close"
+            | "project.reveal-active-file"
+            | "view.sidebar"
+            | "view.focus-sidebar"
+            | "tree.open"
+            | "tree.open-new-window"
+            | "tree.copy-path"
+            | "tree.show-in-files"
+            | "tree.new-file"
+            | "tree.new-folder"
+            | "tree.rename"
+            | "tree.trash" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                let path = text_argument(&invocation, "path").map(Path::new);
+                match invocation.name() {
+                    "project.open" => {
+                        if let Some(path) = path {
+                            window.open_project(path);
+                        }
+                    }
+                    "project.open-dialog" => window.open_project_dialog(),
+                    "project.close" => window.close_project(),
+                    "project.reveal-active-file" => window.reveal_active_file(),
+                    "view.sidebar" => window.toggle_sidebar(true),
+                    "view.focus-sidebar" => window.focus_sidebar(),
+                    "tree.open" => {
+                        if let Some(path) = path {
+                            window.tree_open(path);
+                        }
+                    }
+                    "tree.open-new-window" => {
+                        if let Some(path) = path {
+                            window.tree_open_new_window(path);
+                        }
+                    }
+                    "tree.copy-path" => {
+                        if let Some(path) = path {
+                            window.copy_path(path);
+                        }
+                    }
+                    "tree.show-in-files" => {
+                        if let Some(path) = path {
+                            window.show_in_files(path);
+                        }
+                    }
+                    "tree.new-file" => {
+                        if let Some(path) = path {
+                            window.new_file_dialog(path);
+                        }
+                    }
+                    "tree.new-folder" => {
+                        if let Some(path) = path {
+                            window.new_folder_dialog(path);
+                        }
+                    }
+                    "tree.rename" => {
+                        if let Some(path) = path {
+                            window.rename_dialog(path);
+                        }
+                    }
+                    "tree.trash" => {
+                        if let Some(path) = path {
+                            window.trash_dialog(path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "view.show-ignored" => self.toggle_show_ignored(),
             "view.scale-up" => self.set_scale(self.scale.get() + SCALE_STEP),
             "view.scale-down" => self.set_scale(self.scale.get() - SCALE_STEP),
             "view.scale-reset" => self.set_scale(1.0),
@@ -726,6 +852,13 @@ impl State {
 fn number_argument(invocation: &Invocation, name: &str) -> Option<usize> {
     match invocation.get(name) {
         Some(ArgValue::Number(value)) if *value >= 0 => Some(*value as usize),
+        _ => None,
+    }
+}
+
+fn text_argument<'a>(invocation: &'a Invocation, name: &str) -> Option<&'a str> {
+    match invocation.get(name) {
+        Some(ArgValue::Text(value)) => Some(value),
         _ => None,
     }
 }

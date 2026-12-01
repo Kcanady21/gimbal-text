@@ -24,6 +24,13 @@ pub const DEFAULT_EDITOR_ZOOM: f64 = 1.00;
 pub const DEFAULT_TAB_WIDTH: u32 = 4;
 pub const MAX_TAB_WIDTH: u32 = 16;
 
+/// The sidebar's saved width, in design pixels at scale 1.00. The minimum is
+/// Gimbal Files' `sidebar-min`; the maximum leaves room for the editor on a
+/// normal window.
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 348;
+pub const MIN_SIDEBAR_WIDTH: u32 = 300;
+pub const MAX_SIDEBAR_WIDTH: u32 = 1200;
+
 /// The `color_scheme` value that means "generate the scheme from the theme".
 pub const FOLLOW_DESKTOP: &str = "follow";
 
@@ -53,6 +60,8 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("edit.find-next", &["<Control>g"]),
     ("edit.find-previous", &["<Control><Shift>g"]),
     ("view.goto-line", &["<Control>i"]),
+    ("view.sidebar", &["F9"]),
+    ("view.focus-sidebar", &["<Control><Shift>e"]),
     (
         "view.text-zoom-in",
         &["<Control>equal", "<Control>plus", "<Control>KP_Add"],
@@ -100,6 +109,12 @@ pub struct Config {
     pub spelling_files: BTreeMap<String, String>,
     /// Command name → GTK accelerator strings. Empty means the defaults.
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// Whether the project sidebar starts expanded.
+    pub sidebar_visible: bool,
+    /// The saved sidebar width in design pixels, before the scale setting.
+    pub sidebar_width: u32,
+    /// Show entries that `.gitignore` hides, dimmed.
+    pub show_ignored: bool,
 }
 
 impl Default for Config {
@@ -124,6 +139,9 @@ impl Default for Config {
             spelling_language: String::new(),
             spelling_files: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            sidebar_visible: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            show_ignored: false,
         }
     }
 }
@@ -330,6 +348,22 @@ pub fn parse(text: &str) -> Loaded {
                 );
             }
             "shortcuts" => shortcuts(item, &mut loaded.config.shortcuts, &mut loaded.warnings),
+            "sidebar_visible" => {
+                loaded.config.sidebar_visible = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "sidebar_width" => {
+                loaded.config.sidebar_width = count(
+                    key,
+                    item,
+                    MIN_SIDEBAR_WIDTH,
+                    MAX_SIDEBAR_WIDTH,
+                    DEFAULT_SIDEBAR_WIDTH,
+                    &mut loaded.warnings,
+                );
+            }
+            "show_ignored" => {
+                loaded.config.show_ignored = boolean(key, item, false, &mut loaded.warnings);
+            }
             other => loaded
                 .warnings
                 .push(format!("{other}: unknown key, ignored")),
@@ -624,6 +658,13 @@ pub fn write_string(path: &Path, key: &str, value: &str) -> std::io::Result<()> 
     write_key(path, key, toml_edit::value(value))
 }
 
+/// Save the dragged sidebar width. It is a whole number of design pixels, not
+/// the current screen width, so the scale setting can change later.
+pub fn write_sidebar_width(path: &Path, width: u32) -> std::io::Result<()> {
+    let width = width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    write_key(path, "sidebar_width", toml_edit::value(i64::from(width)))
+}
+
 /// Write `auto`, `on` or `off`, the same three values the parser accepts.
 pub fn write_word_wrap(path: &Path, value: Option<bool>) -> std::io::Result<()> {
     let text = match value {
@@ -660,6 +701,9 @@ mod tests {
         assert!(config.spelling_language.is_empty());
         assert!(config.spelling_files.is_empty());
         assert!(config.shortcuts.is_empty());
+        assert!(config.sidebar_visible);
+        assert_eq!(config.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert!(!config.show_ignored);
         assert_eq!(
             config.accelerator("app.quit").as_deref(),
             Some("<Control>q")
@@ -699,6 +743,21 @@ mod tests {
                 "{command} has no text-zoom accelerator"
             );
         }
+    }
+
+    #[test]
+    fn the_sidebar_shortcuts_are_free_and_unique() {
+        let mut owner: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+        for (command, shortcuts) in DEFAULT_SHORTCUTS {
+            for shortcut in *shortcuts {
+                let key = shortcut.to_ascii_lowercase();
+                if let Some(earlier) = owner.insert(key.clone(), command) {
+                    panic!("{key} is both {earlier}'s and {command}'s");
+                }
+            }
+        }
+        assert_eq!(owner.get("f9"), Some(&"view.sidebar"));
+        assert_eq!(owner.get("<control><shift>e"), Some(&"view.focus-sidebar"));
     }
 
     #[test]
@@ -751,6 +810,9 @@ mod tests {
             vim_mode = true
             spelling = true
             spelling_language = "en_GB"
+            sidebar_visible = false
+            sidebar_width = 420
+            show_ignored = true
             [spelling_files]
             markdown = "en_US"
             rust = "off"
@@ -777,6 +839,9 @@ mod tests {
         assert!(loaded.config.vim_mode);
         assert!(loaded.config.spelling);
         assert_eq!(loaded.config.spelling_language, "en_GB");
+        assert!(!loaded.config.sidebar_visible);
+        assert_eq!(loaded.config.sidebar_width, 420);
+        assert!(loaded.config.show_ignored);
         assert_eq!(
             loaded
                 .config
@@ -825,6 +890,8 @@ mod tests {
             ("editor_zoom = 9", "editor_zoom"),
             ("tab_width = 0", "tab_width"),
             ("tab_width = 99", "tab_width"),
+            ("sidebar_width = 10", "sidebar_width"),
+            ("sidebar_width = 9999", "sidebar_width"),
         ] {
             let loaded = parse(text);
             assert_eq!(loaded.warnings.len(), 1, "{text}: {:?}", loaded.warnings);
@@ -834,6 +901,7 @@ mod tests {
             assert_eq!(loaded.config.opacity, defaults.opacity);
             assert_eq!(loaded.config.editor_zoom, defaults.editor_zoom);
             assert_eq!(loaded.config.tab_width, defaults.tab_width);
+            assert_eq!(loaded.config.sidebar_width, defaults.sidebar_width);
         }
     }
 
@@ -937,6 +1005,7 @@ mod tests {
         write_bool(&path, "vim_mode", true).unwrap();
         write_string(&path, "color_scheme", "Adwaita").unwrap();
         write_word_wrap(&path, Some(false)).unwrap();
+        write_sidebar_width(&path, 420).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Kyle's notes"), "{text}");
         assert!(text.contains("opacity = 0.7"), "{text}");
@@ -950,6 +1019,7 @@ mod tests {
         assert!(loaded.config.vim_mode);
         assert_eq!(loaded.config.color_scheme, "Adwaita");
         assert_eq!(loaded.config.word_wrap, Some(false));
+        assert_eq!(loaded.config.sidebar_width, 420);
         assert_eq!(loaded.config.opacity, 0.7);
         assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();

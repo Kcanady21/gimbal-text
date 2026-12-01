@@ -8,6 +8,8 @@ mod log;
 mod look;
 mod platform;
 mod root;
+mod sidebar;
+mod sidebar_layout;
 mod spell;
 mod window;
 
@@ -96,13 +98,23 @@ fn command_line(
     let cwd = command_line.cwd();
     // A name with `:` is a path when the whole argument exists. Test it
     // against the caller's working directory, not the running instance's.
-    let parsed = match cli::parse_with(&arguments, |path| {
-        let path = match &cwd {
-            Some(cwd) if path.is_relative() => cwd.join(path),
-            _ => path.to_path_buf(),
-        };
-        path.exists()
-    }) {
+    let parsed = match cli::parse_with_dirs(
+        &arguments,
+        |path| {
+            let path = match &cwd {
+                Some(cwd) if path.is_relative() => cwd.join(path),
+                _ => path.to_path_buf(),
+            };
+            path.exists()
+        },
+        |path| {
+            let path = match &cwd {
+                Some(cwd) if path.is_relative() => cwd.join(path),
+                _ => path.to_path_buf(),
+            };
+            path.is_dir()
+        },
+    ) {
         Ok(parsed) => parsed,
         Err(error) => {
             command_line.printerr_literal(&format!(
@@ -121,19 +133,20 @@ fn command_line(
     }
 
     let state = state_for(application);
+    let folder = parsed.folder.map(|path| resolve_path(path, cwd.as_deref()));
     let targets: Vec<OpenRequest> = parsed
         .files
         .into_iter()
         .map(|file| resolve_against(file, cwd.as_deref()))
         .collect();
-    if targets.is_empty() {
+    if targets.is_empty() && folder.is_none() {
         if parsed.new_window {
             state.new_window();
         } else {
             state.show_window();
         }
     } else {
-        let tabs = state.open_files(&targets, parsed.new_window);
+        let tabs = state.open_with_project(&targets, folder, parsed.new_window);
         if parsed.wait {
             // No nested loop: record the waiter and return. GIO keeps the
             // launcher waiting until the tab closes and `done()` runs.
@@ -175,6 +188,14 @@ fn resolve_against(file: OpenRequest, cwd: Option<&std::path::Path>) -> OpenRequ
     OpenRequest {
         path: cwd.join(&file.path),
         ..file
+    }
+}
+
+/// A project folder argument resolved against the caller's directory.
+fn resolve_path(path: std::path::PathBuf, cwd: Option<&std::path::Path>) -> std::path::PathBuf {
+    match cwd {
+        Some(cwd) if path.is_relative() => cwd.join(path),
+        _ => path,
     }
 }
 
@@ -238,5 +259,15 @@ mod tests {
     fn without_a_caller_directory_a_relative_path_stays_relative() {
         let resolved = resolve_against(request("notes.md", None), None);
         assert!(resolved.path.is_relative());
+    }
+
+    #[test]
+    fn a_relative_folder_uses_the_callers_working_directory() {
+        let folder = super::resolve_path(PathBuf::from("work"), Some(Path::new("/home")));
+        assert_eq!(folder, Path::new("/home/work"));
+        let absolute = super::resolve_path(PathBuf::from("/work"), Some(Path::new("/home")));
+        assert_eq!(absolute, Path::new("/work"));
+        let nowhere = super::resolve_path(PathBuf::from("work"), None);
+        assert!(nowhere.is_relative());
     }
 }
