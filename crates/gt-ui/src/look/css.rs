@@ -180,6 +180,13 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-session-button:hover {{ background-color: {HOVER}; }}
 .gl-session-button.suggested {{ background-color: {SELECTED}; }}
 .gl-session-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+/* The Settings dialog and its Keyboard Shortcuts page (M2e). */
+.gl-settings-dialog {{ background-color: {BG}; color: {FG}; }}
+.gl-settings-row {{ min-height: {menu_h}px; }}
+.gl-settings-name {{ color: {FG}; font-size: {trow}px; }}
+.gl-settings-dialog .gl-segments {{ margin-left: {gs}px; }}
+.gl-shortcut-name {{ color: {FG}; font-size: {trow}px; }}
+.gl-shortcut-chip {{ padding: 0 {gs}px; border-radius: {rp}px; background-color: {RECESSED}; }}
 /* A compact −/value/+ row in the ☰ menu's View section. It borrows the menu
    row's start padding and vertical padding so its label lines up with every
    other row; the −/value/+ group sits at the right like a shortcut hint. */
@@ -268,6 +275,12 @@ window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl
 .gl-segment:hover {{ background-color: {HOVER}; }}
 .gl-segment:checked {{ background-color: {SELECTED}; }}
 .gl-segment:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+/* The Settings header's page switcher (M2e r1): the same segment row as the
+   sidebar's Files | Search, with no leading margin when HeaderBar centres it.
+   It sits in a scroller so a narrow dialog scrolls instead of cutting a
+   label; the scroller itself is invisible. */
+.gl-segments.gl-settings-switcher {{ margin-left: 0; }}
+.gl-settings-switcher-scroll {{ background-color: transparent; }}
 .gl-search-summary-row {{ margin-top: {gs}px; }}
 .gl-search-summary {{ color: {FG}; font-size: {tsmall}px; }}
 .gl-search-error {{ color: {ERROR}; font-size: {tsmall}px; margin-top: {gs}px; }}
@@ -576,6 +589,25 @@ mod tests {
         assert!(
             big.contains(".gl-opacity-scale value { color: @window_fg_color; font-size: 40px; }")
         );
+    }
+
+    #[test]
+    fn the_settings_and_shortcut_rows_use_the_shared_tokens() {
+        let plain = css(1.0, None, PLAIN);
+        for rule in [
+            ".gl-settings-dialog { background-color: @window_bg_color; color: @window_fg_color; }",
+            ".gl-settings-row { min-height: 50px; }",
+            ".gl-settings-name { color: @window_fg_color; font-size: 20px; }",
+            ".gl-settings-dialog .gl-segments { margin-left: 8px; }",
+            ".gl-segments.gl-settings-switcher { margin-left: 0; }",
+            ".gl-settings-switcher-scroll { background-color: transparent; }",
+            ".gl-shortcut-chip { padding: 0 8px; border-radius: 999px; background-color: shade(@window_bg_color, 0.8); }",
+        ] {
+            assert!(plain.contains(rule), "missing {rule:?}");
+        }
+        let big = css_with_mono(1.0, None, None, PLAIN, 1.0, 2.0);
+        assert!(big.contains(".gl-settings-name { color: @window_fg_color; font-size: 40px; }"));
+        assert!(big.contains(".gl-settings-row { min-height: 54px;"));
     }
 
     #[test]

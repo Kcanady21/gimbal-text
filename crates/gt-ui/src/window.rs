@@ -24,6 +24,10 @@ use crate::sidebar::Sidebar;
 use crate::sidebar_layout;
 use crate::spell;
 use crate::split;
+use crate::title_bar::{
+    TitleBarShell, WindowDecoration, compositor_draws_title_bars, gtk_client_decorated,
+    title_bar_shell, window_decoration,
+};
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
 use gt_core::document;
@@ -470,7 +474,13 @@ struct SidebarAnim {
 }
 
 pub struct EditorWindow {
-    window: adw::ApplicationWindow,
+    window: gtk::ApplicationWindow,
+    /// The setting and compositor answer this window was built with. A later
+    /// change applies to new windows; this one keeps what it has.
+    title_bar_mode: gt_core::config::TitleBarMode,
+    compositor_can_draw: bool,
+    /// One log line if a desktop-mode window came out client-decorated.
+    title_bar_fallback_logged: Cell<bool>,
     state: Rc<State>,
     header: Rc<Header>,
     sidebar: Rc<Sidebar>,
@@ -525,10 +535,23 @@ impl EditorWindow {
 
     fn build(state: &Rc<State>, application: &adw::Application, initial: bool) -> Rc<Self> {
         let scale = state.scale();
-        let window = adw::ApplicationWindow::builder()
-            .application(application)
-            .title(gt_core::APP_NAME)
-            .build();
+        let title_bar_mode = state.title_bar_mode();
+        let compositor_can_draw = compositor_draws_title_bars();
+        let title_bar = title_bar_shell(title_bar_mode, compositor_can_draw);
+        let window = if title_bar == TitleBarShell::Gimbal {
+            adw::ApplicationWindow::builder()
+                .application(application)
+                .title(gt_core::APP_NAME)
+                .build()
+                .upcast::<gtk::ApplicationWindow>()
+        } else {
+            // No titlebar of its own: GTK leaves the decoration to the
+            // compositor, which Mango draws from its KDE decoration manager.
+            gtk::ApplicationWindow::builder()
+                .application(application)
+                .title(gt_core::APP_NAME)
+                .build()
+        };
         window.set_default_size(
             scaled(f64::from(DEFAULT_W), scale),
             scaled(f64::from(DEFAULT_H), scale),
@@ -538,7 +561,11 @@ impl EditorWindow {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let toast = adw::ToastOverlay::new();
         toast.set_child(Some(&root));
-        window.set_content(Some(&toast));
+        if let Some(adw_window) = window.downcast_ref::<adw::ApplicationWindow>() {
+            adw_window.set_content(Some(&toast));
+        } else {
+            window.set_child(Some(&toast));
+        }
 
         let header = Header::new();
         root.append(header.widget());
@@ -627,6 +654,9 @@ impl EditorWindow {
         };
         let ui = Rc::new(Self {
             window,
+            title_bar_mode,
+            compositor_can_draw,
+            title_bar_fallback_logged: Cell::new(false),
             state: state.clone(),
             header: header.clone(),
             sidebar,
@@ -749,6 +779,17 @@ impl EditorWindow {
                 }
             });
 
+        // GTK decides client- or server-decorated as the window is realised;
+        // a desktop-mode window that still came out client-decorated says so
+        // once and keeps Gimbal Text's buttons (the header's own realise
+        // handler rebuilds them after this).
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_realize(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.note_title_bar_fallback();
+            }
+        });
+
         if initial {
             let recovered = state.take_recovery();
             if recovered.is_empty() {
@@ -759,12 +800,52 @@ impl EditorWindow {
                 }
             }
         }
+        crate::log!(
+            "title-bar",
+            "built {title_bar:?} shell for {:?} (compositor can draw: {compositor_can_draw})",
+            title_bar_mode.as_str()
+        );
         crate::log!("window", "opened a window at scale {scale:.2}");
         ui
     }
 
-    pub fn gtk_window(&self) -> &adw::ApplicationWindow {
+    pub fn gtk_window(&self) -> &gtk::ApplicationWindow {
         &self.window
+    }
+
+    /// Whether Gimbal Text's own Minimize, Maximize and Close belong in the
+    /// header. A desktop-mode window on which GTK went client-decorated gets
+    /// them back as the fallback.
+    pub fn shows_gimbal_window_buttons(&self) -> bool {
+        matches!(
+            window_decoration(
+                self.title_bar_mode,
+                self.compositor_can_draw,
+                gtk_client_decorated(self.window.upcast_ref::<gtk::Window>()),
+            ),
+            WindowDecoration::GimbalButtons | WindowDecoration::FallbackButtons
+        )
+    }
+
+    /// True when the desktop was asked for the bar but GTK still drew the
+    /// window's decorations itself, so Gimbal Text's buttons are the fallback.
+    pub fn title_bar_fell_back(&self) -> bool {
+        window_decoration(
+            self.title_bar_mode,
+            self.compositor_can_draw,
+            gtk_client_decorated(self.window.upcast_ref::<gtk::Window>()),
+        ) == WindowDecoration::FallbackButtons
+    }
+
+    /// Log once if a desktop-mode window came out client-decorated. The window
+    /// still shows Gimbal Text's buttons; this line says why.
+    fn note_title_bar_fallback(&self) {
+        if self.title_bar_fell_back() && !self.title_bar_fallback_logged.replace(true) {
+            crate::log!(
+                "title-bar",
+                "desktop was asked for, but GTK marked this window client-decorated; showing Gimbal Text's own buttons"
+            );
+        }
     }
 
     pub fn state(&self) -> &Rc<State> {
@@ -4470,17 +4551,21 @@ impl EditorWindow {
 
     /// Apply the `.editorconfig` transforms immediately before a save, keeping
     /// one undo step (M1c r1). Both the normal and administrator paths use it.
-    fn prepare_buffer_for_save(tab: &Tab) -> EditorSettings {
+    /// The config's own trim and final-newline choices apply only where the
+    /// file's `.editorconfig` says nothing.
+    fn prepare_buffer_for_save(&self, tab: &Tab) -> EditorSettings {
         let editorconfig = tab.editorconfig.borrow().clone();
+        let config = self.state.config();
+        let trim = editorconfig
+            .trim_trailing_whitespace
+            .unwrap_or(config.trim_trailing_spaces);
+        let final_newline = editorconfig.final_newline.or(config.final_newline);
+        drop(config);
         let text = tab
             .buffer
             .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
             .to_string();
-        let edits = gt_core::format::prepare_for_save(
-            &text,
-            editorconfig.trim_trailing_whitespace.unwrap_or(false),
-            editorconfig.final_newline,
-        );
+        let edits = gt_core::format::prepare_for_save(&text, trim, final_newline);
         if !edits.is_empty() {
             let cursor = tab.buffer.cursor_position().max(0) as usize;
             let cursor = gt_core::format::cursor_after_edits(cursor, &edits);
@@ -4536,7 +4621,7 @@ impl EditorWindow {
             self.toast("This document has no file to save as administrator.");
             return;
         };
-        let editorconfig = Self::prepare_buffer_for_save(tab);
+        let editorconfig = self.prepare_buffer_for_save(tab);
         let text = tab
             .buffer
             .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
@@ -4625,7 +4710,7 @@ impl EditorWindow {
     }
 
     fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
-        let editorconfig = Self::prepare_buffer_for_save(tab);
+        let editorconfig = self.prepare_buffer_for_save(tab);
 
         let source = sourceview5::File::new();
         if let Some(existing) = tab.file.borrow().clone() {

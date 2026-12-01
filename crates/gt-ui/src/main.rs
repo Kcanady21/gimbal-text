@@ -10,10 +10,13 @@ mod platform;
 mod quick_open;
 mod root;
 mod session_picker;
+mod settings;
+mod shortcuts;
 mod sidebar;
 mod sidebar_layout;
 mod spell;
 mod split;
+mod title_bar;
 mod window;
 
 use std::cell::RefCell;

@@ -48,6 +48,17 @@ pub const MAX_SIDEBAR_WIDTH: u32 = 1200;
 /// The `color_scheme` value that means "generate the scheme from the theme".
 pub const FOLLOW_DESKTOP: &str = "follow";
 
+/// The two title-bar choices (M2e, copied from Gimbal Files' P2bb):
+/// `gimbal` is today's own bar, `desktop` asks the compositor to draw one.
+pub const TITLE_BAR_GIMBAL: &str = "gimbal";
+pub const TITLE_BAR_DESKTOP: &str = "desktop";
+pub const TITLE_BAR_MODES: &[&str] = &[TITLE_BAR_GIMBAL, TITLE_BAR_DESKTOP];
+pub const DEFAULT_TITLE_BAR: &str = TITLE_BAR_GIMBAL;
+
+/// Whether a save trims trailing spaces and tabs on every line. The file's
+/// `.editorconfig` entry still wins when it has one.
+pub const DEFAULT_TRIM_TRAILING_SPACES: bool = false;
+
 /// The values `reading_colors` accepts. `theme` follows the theme and the
 /// `color_scheme` choice; `gray` and `paper` force a high-contrast editor
 /// scheme with a fixed, opaque background.
@@ -71,6 +82,7 @@ pub const SPELLING_OFF: &str = "off";
 /// scale commands have no default; `<Control>plus` needs Shift on a US layout.
 pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("app.quit", &["<Control>q"]),
+    ("app.settings", &["<Control>comma"]),
     ("file.open", &["<Control>o"]),
     ("file.save", &["<Control>s"]),
     ("file.save-as", &["<Control><Shift>s"]),
@@ -110,6 +122,32 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("split.move-tile-up", &["<Control><Alt><Shift>Up"]),
     ("split.move-tile-down", &["<Control><Alt><Shift>Down"]),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TitleBarMode {
+    /// Gimbal Text's own header carries Minimize, Maximize and Close.
+    #[default]
+    Gimbal,
+    /// The compositor draws the bar; Gimbal Text draws no window buttons.
+    Desktop,
+}
+
+impl TitleBarMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            TITLE_BAR_GIMBAL => Some(Self::Gimbal),
+            TITLE_BAR_DESKTOP => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gimbal => TITLE_BAR_GIMBAL,
+            Self::Desktop => TITLE_BAR_DESKTOP,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -163,6 +201,16 @@ pub struct Config {
     /// The gap between split panes and the split's outer margin, in design
     /// pixels. 0 makes the panes' outlines touch.
     pub split_gap: u32,
+    /// `gimbal` (today's own bar) or `desktop` (the compositor draws it).
+    pub title_bar: TitleBarMode,
+    /// Restore the last session at start. When off, the app starts with an
+    /// empty window; sessions still save.
+    pub restore_session: bool,
+    /// Trim trailing spaces and tabs on save. A file's `.editorconfig` entry
+    /// wins when it has one.
+    pub trim_trailing_spaces: bool,
+    /// Make every saved file end in a newline. `None` follows the file.
+    pub final_newline: Option<bool>,
 }
 
 impl Default for Config {
@@ -193,15 +241,18 @@ impl Default for Config {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             show_ignored: false,
             split_gap: DEFAULT_SPLIT_GAP,
+            title_bar: TitleBarMode::Gimbal,
+            restore_session: true,
+            trim_trailing_spaces: DEFAULT_TRIM_TRAILING_SPACES,
+            final_newline: None,
         }
     }
 }
 
 impl Config {
     /// Every accelerator for `command`: the config's list, else the defaults.
-    /// An empty list in the config still means "no shortcut": an explicit
-    /// empty array is refused with a warning at parse time, so it cannot
-    /// arrive here.
+    /// An empty list in the config means "no shortcut"; that is how the
+    /// keybinding editor records a removed key without its default returning.
     pub fn accelerators(&self, command: &str) -> Vec<String> {
         self.shortcuts.get(command).cloned().unwrap_or_else(|| {
             default_shortcuts(command)
@@ -444,6 +495,23 @@ pub fn parse(text: &str) -> Loaded {
                     &mut loaded.warnings,
                 );
             }
+            "title_bar" => {
+                loaded.config.title_bar = title_bar(key, item, &mut loaded.warnings);
+            }
+            "restore_session" => {
+                loaded.config.restore_session = boolean(key, item, true, &mut loaded.warnings);
+            }
+            "trim_trailing_spaces" => {
+                loaded.config.trim_trailing_spaces = boolean(
+                    key,
+                    item,
+                    DEFAULT_TRIM_TRAILING_SPACES,
+                    &mut loaded.warnings,
+                );
+            }
+            "final_newline" => {
+                loaded.config.final_newline = tri_state(key, item, &mut loaded.warnings);
+            }
             other => loaded
                 .warnings
                 .push(format!("{other}: unknown key, ignored")),
@@ -609,8 +677,13 @@ fn spelling_files(item: &Item, out: &mut BTreeMap<String, String>, warnings: &mu
 }
 
 /// `auto`, `on` or `off`; `true`/`false` also work for a hand-written file.
-/// `None` is automatic.
+/// `None` means automatic.
 fn word_wrap(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<bool> {
+    tri_state(key, item, warnings)
+}
+
+/// The three-state shape `word_wrap` and `final_newline` share.
+fn tri_state(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<bool> {
     if let Some(value) = item.as_bool() {
         return Some(value);
     }
@@ -627,6 +700,26 @@ fn word_wrap(key: &str, item: &Item, warnings: &mut Vec<String>) -> Option<bool>
     }
     warnings.push(format!("{key}: expected auto, on or off, using auto"));
     None
+}
+
+/// `gimbal` or `desktop`; anything else is `gimbal` with one warning.
+fn title_bar(key: &str, item: &Item, warnings: &mut Vec<String>) -> TitleBarMode {
+    let Some(text) = item.as_str() else {
+        warnings.push(format!(
+            "{key}: expected a string, using {DEFAULT_TITLE_BAR}"
+        ));
+        return TitleBarMode::Gimbal;
+    };
+    match TitleBarMode::parse(text) {
+        Some(mode) => mode,
+        None => {
+            warnings.push(format!(
+                "{key}: {text:?} is not one of {}, using {DEFAULT_TITLE_BAR}",
+                TITLE_BAR_MODES.join(", ")
+            ));
+            TitleBarMode::Gimbal
+        }
+    }
 }
 
 fn shortcuts(item: &Item, out: &mut BTreeMap<String, Vec<String>>, warnings: &mut Vec<String>) {
@@ -688,7 +781,13 @@ fn collect_shortcuts(
             .filter(|value| !value.is_empty())
             .collect();
         if values.is_empty() {
-            warnings.push(format!("shortcuts.{command}: empty shortcut, ignored"));
+            // `command = []` is how the keybinding editor writes "no
+            // shortcut"; an absent entry would bring the defaults back.
+            if item.as_array().is_some() {
+                out.insert(command, Vec::new());
+            } else {
+                warnings.push(format!("shortcuts.{command}: empty shortcut, ignored"));
+            }
             continue;
         }
         if crate::command::spec(&command).is_none() {
@@ -792,12 +891,180 @@ pub fn write_sidebar_width(path: &Path, width: u32) -> std::io::Result<()> {
 
 /// Write `auto`, `on` or `off`, the same three values the parser accepts.
 pub fn write_word_wrap(path: &Path, value: Option<bool>) -> std::io::Result<()> {
+    write_tri_state(path, "word_wrap", value)
+}
+
+/// Write `auto`, `on` or `off` for `key`.
+pub fn write_tri_state(path: &Path, key: &str, value: Option<bool>) -> std::io::Result<()> {
     let text = match value {
         None => "auto",
         Some(true) => "on",
         Some(false) => "off",
     };
-    write_string(path, "word_wrap", text)
+    write_string(path, key, text)
+}
+
+pub fn write_title_bar(path: &Path, mode: TitleBarMode) -> std::io::Result<()> {
+    write_string(path, "title_bar", mode.as_str())
+}
+
+/// Write or clear one font override. `None` writes no key at all, so
+/// "Desktop default" leaves the file as if the user never set it.
+pub fn write_font(path: &Path, key: &str, font: Option<&str>) -> std::io::Result<()> {
+    match font {
+        Some(font) if !font.trim().is_empty() => write_string(path, key, font.trim()),
+        _ => remove_key(path, key),
+    }
+}
+
+/// Remove one top-level key, keeping everything else and its comments.
+pub fn remove_key(path: &Path, key: &str) -> std::io::Result<()> {
+    let mut document = read_document(path)?;
+    document.as_table_mut().remove(key);
+    write_document(path, &document)
+}
+
+/// Replace the whole `[shortcuts]` table with `shortcuts`: command name →
+/// accelerators. A command missing from the map has no entry, so its defaults
+/// apply again; an entry with an empty list is written as `[]` and means "no
+/// shortcut".
+///
+/// Every other key and its comments are kept. An entry is updated in place,
+/// so its own comment and the comments above it survive; the nested
+/// `[shortcuts.app]` dotted form a hand-written file may use is kept too. A
+/// command with no entry yet is added as one quoted key.
+pub fn write_shortcuts(
+    path: &Path,
+    shortcuts: &BTreeMap<String, Vec<String>>,
+) -> std::io::Result<()> {
+    let mut document = read_document(path)?;
+    if shortcuts.is_empty() {
+        document.as_table_mut().remove("shortcuts");
+        return write_document(path, &document);
+    }
+
+    if document.get("shortcuts").is_none() {
+        document["shortcuts"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let Some(table) = document
+        .get_mut("shortcuts")
+        .and_then(toml_edit::Item::as_table_mut)
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "shortcuts is not a table",
+        ));
+    };
+
+    for (command, accelerators) in shortcuts {
+        write_one_shortcut(table, command, accelerators);
+    }
+    let mut existing = Vec::new();
+    collect_shortcut_paths("", table, &mut existing);
+    for command in existing {
+        if !shortcuts.contains_key(&command) {
+            remove_shortcut_path(table, &command);
+        }
+    }
+    prune_empty_tables(table);
+    write_document(path, &document)
+}
+
+/// Set one command's entry. An empty list is written as `[]`: an absent entry
+/// would mean "use the defaults" and bring a removed key back.
+fn write_one_shortcut(table: &mut toml_edit::Table, command: &str, accelerators: &[String]) {
+    if let Some(item) = shortcut_item_mut(table, command) {
+        if shortcut_values(item) == accelerators {
+            return;
+        }
+        let decor = item
+            .as_value()
+            .map(|value| value.decor().clone())
+            .unwrap_or_default();
+        let mut value = toml_edit::Value::Array(shortcut_array(accelerators));
+        *value.decor_mut() = decor;
+        *item = toml_edit::Item::Value(value);
+        return;
+    }
+    table.insert(
+        command,
+        toml_edit::Item::Value(toml_edit::Value::Array(shortcut_array(accelerators))),
+    );
+}
+
+fn shortcut_array(accelerators: &[String]) -> toml_edit::Array {
+    let mut array = toml_edit::Array::new();
+    for accelerator in accelerators {
+        array.push(accelerator.as_str());
+    }
+    array
+}
+
+/// Find a dotted command inside the table: `app.quit` is either the key
+/// `"app.quit"` or the nested `app` → `quit` a hand-written file may use.
+fn shortcut_item_mut<'a>(table: &'a mut toml_edit::Table, command: &str) -> Option<&'a mut Item> {
+    if table.contains_key(command) {
+        return table.get_mut(command);
+    }
+    let (head, rest) = command.split_once('.')?;
+    match table.get_mut(head)? {
+        Item::Table(nested) => shortcut_item_mut(nested, rest),
+        _ => None,
+    }
+}
+
+fn remove_shortcut_path(table: &mut toml_edit::Table, command: &str) -> bool {
+    if table.remove(command).is_some() {
+        return true;
+    }
+    let Some((head, rest)) = command.split_once('.') else {
+        return false;
+    };
+    let Some(Item::Table(nested)) = table.get_mut(head) else {
+        return false;
+    };
+    remove_shortcut_path(nested, rest)
+}
+
+/// A nested table left empty by a removal would render as `[shortcuts.app]`
+/// with nothing in it; drop it.
+fn prune_empty_tables(table: &mut toml_edit::Table) {
+    let empty: Vec<String> = table
+        .iter()
+        .filter(|(_, item)| item.as_table().is_some_and(|table| table.is_empty()))
+        .map(|(key, _)| key.to_string())
+        .collect();
+    for key in empty {
+        table.remove(&key);
+    }
+}
+
+fn collect_shortcut_paths(prefix: &str, table: &toml_edit::Table, out: &mut Vec<String>) {
+    for (key, item) in table.iter() {
+        let command = if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match item {
+            Item::Table(nested) => collect_shortcut_paths(&command, nested, out),
+            _ => out.push(command),
+        }
+    }
+}
+
+fn shortcut_values(item: &Item) -> Vec<String> {
+    let mut values = Vec::new();
+    if let Some(value) = item.as_str() {
+        values.push(value.trim().to_string());
+    } else if let Some(array) = item.as_array() {
+        for value in array {
+            if let Some(value) = value.as_str() {
+                values.push(value.trim().to_string());
+            }
+        }
+    }
+    values
 }
 
 #[cfg(test)]
@@ -832,6 +1099,14 @@ mod tests {
         assert_eq!(config.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert!(!config.show_ignored);
         assert_eq!(config.split_gap, DEFAULT_SPLIT_GAP);
+        assert_eq!(config.title_bar, TitleBarMode::Gimbal);
+        assert!(config.restore_session);
+        assert!(!config.trim_trailing_spaces);
+        assert_eq!(config.final_newline, None);
+        assert_eq!(
+            config.accelerator("app.settings").as_deref(),
+            Some("<Control>comma")
+        );
         assert_eq!(
             config.accelerator("app.quit").as_deref(),
             Some("<Control>q")
@@ -957,6 +1232,10 @@ mod tests {
             sidebar_width = 420
             show_ignored = true
             split_gap = 48
+            title_bar = "desktop"
+            restore_session = false
+            trim_trailing_spaces = true
+            final_newline = "on"
             [spelling_files]
             markdown = "en_US"
             rust = "off"
@@ -989,6 +1268,10 @@ mod tests {
         assert_eq!(loaded.config.sidebar_width, 420);
         assert!(loaded.config.show_ignored);
         assert_eq!(loaded.config.split_gap, 48);
+        assert_eq!(loaded.config.title_bar, TitleBarMode::Desktop);
+        assert!(!loaded.config.restore_session);
+        assert!(loaded.config.trim_trailing_spaces);
+        assert_eq!(loaded.config.final_newline, Some(true));
         assert_eq!(
             loaded
                 .config
@@ -1126,6 +1409,189 @@ mod tests {
         let loaded = parse("word_wrap = 7");
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
         assert_eq!(loaded.config.word_wrap, None);
+    }
+
+    #[test]
+    fn final_newline_uses_the_same_three_values_as_word_wrap() {
+        for (text, expected) in [
+            ("final_newline = \"auto\"", None),
+            ("final_newline = \"on\"", Some(true)),
+            ("final_newline = \"off\"", Some(false)),
+            ("final_newline = true", Some(true)),
+            ("final_newline = false", Some(false)),
+        ] {
+            let loaded = parse(text);
+            assert!(loaded.warnings.is_empty(), "{text}: {:?}", loaded.warnings);
+            assert_eq!(loaded.config.final_newline, expected, "{text}");
+        }
+        let loaded = parse("final_newline = 7");
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert_eq!(loaded.config.final_newline, None);
+    }
+
+    #[test]
+    fn title_bar_round_trips_and_an_unknown_value_falls_back_to_gimbal() {
+        for mode in [TitleBarMode::Gimbal, TitleBarMode::Desktop] {
+            let loaded = parse(&format!("title_bar = \"{}\"", mode.as_str()));
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            assert_eq!(loaded.config.title_bar, mode);
+            assert_eq!(TitleBarMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(TitleBarMode::parse("Mango"), None);
+        assert_eq!(TitleBarMode::default(), TitleBarMode::Gimbal);
+        let loaded = parse("title_bar = \"mango\"");
+        assert_eq!(loaded.config.title_bar, TitleBarMode::Gimbal);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("title_bar")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn restore_session_defaults_on_and_can_be_turned_off() {
+        assert!(Config::default().restore_session);
+        let loaded = parse("restore_session = false");
+        assert!(loaded.warnings.is_empty());
+        assert!(!loaded.config.restore_session);
+        let loaded = parse("restore_session = \"no\"");
+        assert!(loaded.config.restore_session);
+        assert_eq!(loaded.warnings.len(), 1);
+    }
+
+    #[test]
+    fn the_new_settings_are_written_back_with_the_rest_of_the_file_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-m2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep me\nscale = 1.0\ntitle_bar = \"gimbal\"\nfont = \"Fira Sans\"\n",
+        )
+        .unwrap();
+        write_title_bar(&path, TitleBarMode::Desktop).unwrap();
+        write_bool(&path, "restore_session", false).unwrap();
+        write_bool(&path, "trim_trailing_spaces", true).unwrap();
+        write_tri_state(&path, "final_newline", Some(false)).unwrap();
+        write_font(&path, "font", None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(text.contains("title_bar = \"desktop\""), "{text}");
+        assert!(text.contains("restore_session = false"), "{text}");
+        assert!(text.contains("trim_trailing_spaces = true"), "{text}");
+        assert!(text.contains("final_newline = \"off\""), "{text}");
+        assert!(!text.contains("font"), "{text}");
+        let loaded = load(Some(&path));
+        assert_eq!(loaded.config.title_bar, TitleBarMode::Desktop);
+        assert!(!loaded.config.restore_session);
+        assert!(loaded.config.trim_trailing_spaces);
+        assert_eq!(loaded.config.final_newline, Some(false));
+        assert!(loaded.config.font.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_shortcuts_keeps_the_other_comments_and_unchanged_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-shortcuts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "# Kyle's keys\nscale = 1.0\n\n# my table\n[shortcuts]\n\
+             # keep this row\napp.quit = [\"<Control>q\"]\ntab.new = [\"<Control>t\"]\n",
+        )
+        .unwrap();
+        let mut shortcuts = BTreeMap::new();
+        shortcuts.insert("app.quit".to_string(), vec!["<Control>q".to_string()]);
+        shortcuts.insert(
+            "tab.new".to_string(),
+            vec!["<Control>t".to_string(), "<Control>j".to_string()],
+        );
+        shortcuts.insert(
+            "file.save".to_string(),
+            vec!["<Control><Shift>s".to_string()],
+        );
+        write_shortcuts(&path, &shortcuts).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Kyle's keys"), "{text}");
+        assert!(text.contains("# my table"), "{text}");
+        assert!(text.contains("# keep this row"), "{text}");
+        assert!(text.contains("tab.new"), "{text}");
+        assert!(text.contains("<Control>j"), "{text}");
+        assert!(text.contains("file.save"), "{text}");
+        let loaded = load(Some(&path));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(
+            loaded.config.accelerators("tab.new"),
+            ["<Control>t", "<Control>j"]
+        );
+        assert_eq!(
+            loaded.config.accelerator("file.save").as_deref(),
+            Some("<Control><Shift>s")
+        );
+
+        // An empty list removes the entry again, so defaults apply.
+        let mut reset = shortcuts.clone();
+        reset.remove("tab.new");
+        write_shortcuts(&path, &reset).unwrap();
+        let loaded = load(Some(&path));
+        assert_eq!(
+            loaded.config.accelerators("tab.new"),
+            ["<Control>t", "<Control>n"]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Kyle's keys"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_empty_array_means_no_shortcut() {
+        let loaded = parse("[shortcuts]\ntab.new = []\n");
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.config.accelerators("tab.new").is_empty());
+        assert_eq!(loaded.config.accelerator("tab.new"), None);
+        // An absent entry still means the defaults.
+        assert_eq!(
+            Config::default().accelerators("tab.new"),
+            ["<Control>t", "<Control>n"]
+        );
+    }
+
+    #[test]
+    fn writing_an_empty_list_keeps_the_key_with_no_shortcut() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-text-config-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut shortcuts = BTreeMap::new();
+        shortcuts.insert("tab.new".to_string(), Vec::new());
+        write_shortcuts(&path, &shortcuts).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"tab.new\" = []"), "{text}");
+        let loaded = load(Some(&path));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.config.accelerators("tab.new").is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

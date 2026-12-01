@@ -89,6 +89,50 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "app.settings",
+        summary: "Open Settings.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "shortcut.set",
+        summary: "Bind an accelerator to a command, taking it from any command that has it.",
+        args: &[
+            ArgSpec {
+                name: "accelerator",
+                kind: ArgKind::Text,
+                required: true,
+            },
+            ArgSpec {
+                name: "command",
+                kind: ArgKind::Text,
+                required: true,
+            },
+        ],
+    },
+    CommandSpec {
+        name: "shortcut.remove",
+        summary: "Remove one accelerator from whichever command has it.",
+        args: &[ArgSpec {
+            name: "accelerator",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "shortcut.reset",
+        summary: "Restore one command's default shortcuts.",
+        args: &[ArgSpec {
+            name: "command",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "shortcut.reset-all",
+        summary: "Restore every bindable command's default shortcuts.",
+        args: &[],
+    },
+    CommandSpec {
         name: "window.new",
         summary: "Open a new window.",
         args: &[],
@@ -552,6 +596,71 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.title-bar",
+        summary: "Choose Gimbal Text's own title bar or the desktop's.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(crate::config::TITLE_BAR_MODES),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.restore-session",
+        summary: "Toggle restoring the last session at start.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.trim-trailing-spaces",
+        summary: "Toggle trimming trailing spaces on save.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.final-newline",
+        summary: "Choose whether saved files end in a newline: auto, on or off.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(&["auto", "on", "off"]),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.set-word-wrap",
+        summary: "Set word wrap to automatic, on or off.",
+        args: &[ArgSpec {
+            name: "value",
+            kind: ArgKind::Choice(&["auto", "on", "off"]),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.interface-font",
+        summary: "Set the interface font.",
+        args: &[ArgSpec {
+            name: "font",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.interface-font-default",
+        summary: "Use the desktop's interface font.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.editor-font",
+        summary: "Set the editor font.",
+        args: &[ArgSpec {
+            name: "font",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "view.editor-font-default",
+        summary: "Use the desktop's monospace font.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.line-numbers",
         summary: "Toggle line numbers.",
         args: &[],
@@ -729,10 +838,48 @@ pub const COMMANDS: &[CommandSpec] = &[
             required: true,
         }],
     },
+    CommandSpec {
+        name: "spell.enabled",
+        summary: "Turn spell checking on or off for every file type.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "spell.default-language",
+        summary: "Set the default spell-check language.",
+        args: &[ArgSpec {
+            name: "language",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "spell.default-language-reset",
+        summary: "Use the dictionary provider's default spell-check language.",
+        args: &[],
+    },
 ];
 
 pub fn spec(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// Every command a shortcut may run: no required argument, and not one of
+/// the keybinding editor's own writes (Gimbal Files' `bindable_commands`
+/// rule, P2as). A shortcut supplies no arguments, so a command that needs one
+/// could never run.
+pub fn bindable_commands() -> Vec<&'static str> {
+    COMMANDS
+        .iter()
+        .filter(|command| {
+            command.args.iter().all(|argument| !argument.required)
+                && !command.name.starts_with("shortcut.")
+        })
+        .map(|command| command.name)
+        .collect()
+}
+
+pub fn is_bindable(name: &str) -> bool {
+    bindable_commands().contains(&name)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -965,6 +1112,36 @@ mod tests {
             for accelerator in *accelerators {
                 assert!(!accelerator.is_empty(), "{name} has an empty shortcut");
             }
+        }
+    }
+
+    #[test]
+    fn a_bindable_command_takes_no_required_argument() {
+        let bindable = bindable_commands();
+        assert!(bindable.contains(&"app.settings"));
+        assert!(!bindable.contains(&"project.open"));
+        assert!(!bindable.contains(&"shortcut.set"));
+        for name in bindable {
+            let command = spec(name).expect("a catalogue entry");
+            assert!(
+                command.args.iter().all(|argument| !argument.required),
+                "{name} takes a required argument"
+            );
+            assert!(!name.starts_with("shortcut."), "{name} writes shortcuts");
+        }
+    }
+
+    #[test]
+    fn every_bindable_command_has_an_action_to_run() {
+        // `install_actions` installs one GAction per no-argument command, so a
+        // bindable command with an optional-only argument would have a
+        // shortcut that never fires.
+        for name in bindable_commands() {
+            let command = spec(name).expect("a catalogue entry");
+            assert!(
+                command.args.is_empty(),
+                "{name} is bindable but has no installed action"
+            );
         }
     }
 

@@ -21,10 +21,9 @@ use crate::look::css;
 use crate::look::icons::{self, MockupIcon};
 use crate::look::tokens::{GAP_L, GAP_S, HEADER_INSET, MENU_MAX_H, scaled};
 use crate::platform;
-use crate::spell;
 use crate::window::{EditorWindow, GroupView, TabView};
 use gt_core::command::{Caller, Invocation};
-use gt_core::config::{FOLLOW_DESKTOP, READING_COLORS, READING_GRAY, READING_PAPER, READING_THEME};
+use gt_core::config::{READING_GRAY, READING_PAPER};
 use gt_core::format::LineEnding;
 
 #[derive(Clone, Copy)]
@@ -39,7 +38,7 @@ struct DragState {
 /// The three size rows in the ☰ menu's View section. Each row changes one
 /// setting and updates its own percentage without closing the menu.
 #[derive(Clone, Copy)]
-enum SizeKind {
+pub(crate) enum SizeKind {
     Scale,
     UiText,
     Editor,
@@ -88,7 +87,7 @@ impl SizeKind {
 }
 
 /// `1.0` → `100 %`.
-fn size_percent(value: f64) -> String {
+pub(crate) fn size_percent(value: f64) -> String {
     format!("{:.0} %", value * 100.0)
 }
 
@@ -651,9 +650,6 @@ impl Header {
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
         let config = ui.state().config();
-        let language_id = ui.current_language_id();
-        let spelling_on = config.spelling_enabled_for(language_id.as_deref());
-        let spelling_language = config.spelling_language_for(language_id.as_deref());
 
         menu.append(&heading("Gimbal Text"));
         menu.append(&self.menu_item(&ui, "New Tab", "tab.new", &popover));
@@ -742,73 +738,6 @@ impl Header {
             config.sidebar_visible,
             &popover,
         ));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Show Ignored Files",
-            "view.show-ignored",
-            config.show_ignored,
-            &popover,
-        ));
-        menu.append(&subheading("Appearance"));
-        menu.append(&self.size_row(&ui, SizeKind::Scale));
-        menu.append(&self.size_row(&ui, SizeKind::UiText));
-        menu.append(&self.size_row(&ui, SizeKind::Editor));
-        menu.append(&self.gap_row(&ui));
-        menu.append(&self.opacity_row(&ui));
-        menu.append(&self.reading_row(&ui));
-
-        menu.append(&rule());
-        menu.append(&heading("Split"));
-        menu.append(&self.menu_item(&ui, "Split View", "group.split", &popover));
-        menu.append(&self.menu_item(&ui, "Add Column", "split.add-column", &popover));
-        menu.append(&self.menu_item(&ui, "Show in New Tile", "split.show-in-new-tile", &popover));
-        menu.append(&self.menu_item(&ui, "Open in Own Tab", "tab.open-in-own-tab", &popover));
-        menu.append(&self.menu_item(&ui, "Focus Left", "split.focus-left", &popover));
-        menu.append(&self.menu_item(&ui, "Focus Right", "split.focus-right", &popover));
-        menu.append(&self.menu_item(&ui, "Focus Up", "split.focus-up", &popover));
-        menu.append(&self.menu_item(&ui, "Focus Down", "split.focus-down", &popover));
-        menu.append(&self.menu_item(&ui, "Move Tile Left", "split.move-tile-left", &popover));
-        menu.append(&self.menu_item(&ui, "Move Tile Right", "split.move-tile-right", &popover));
-        menu.append(&self.menu_item(&ui, "Move Tile Up", "split.move-tile-up", &popover));
-        menu.append(&self.menu_item(&ui, "Move Tile Down", "split.move-tile-down", &popover));
-
-        menu.append(&rule());
-        menu.append(&heading("Editor"));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Line Numbers",
-            "view.line-numbers",
-            config.line_numbers,
-            &popover,
-        ));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Current Line",
-            "view.current-line",
-            config.highlight_current_line,
-            &popover,
-        ));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Bracket Matching",
-            "view.bracket-match",
-            config.highlight_matching_brackets,
-            &popover,
-        ));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Auto Indent",
-            "view.auto-indent",
-            config.auto_indent,
-            &popover,
-        ));
-        menu.append(&self.menu_toggle(
-            &ui,
-            "Show Whitespace",
-            "view.show-whitespace",
-            config.show_whitespace,
-            &popover,
-        ));
         let wrap = match config.word_wrap {
             None => "Automatic",
             Some(true) => "On",
@@ -824,9 +753,35 @@ impl Header {
             &popover,
             wrap_hint,
         ));
+        let reading = match config.reading_colors.as_str() {
+            READING_GRAY => "Light on Gray",
+            READING_PAPER => "Dark on White",
+            _ => "Theme",
+        };
+        menu.append(&self.menu_invocation(
+            &ui,
+            &format!("Reading Colours: {reading}"),
+            Invocation::new("view.reading-colors-next"),
+            &popover,
+            None,
+        ));
         menu.append(&self.menu_item(&ui, "Go to Line…", "view.goto-line", &popover));
-        menu.append(&self.menu_toggle(&ui, "Vim Mode", "view.vim-mode", config.vim_mode, &popover));
         drop(config);
+
+        menu.append(&rule());
+        menu.append(&heading("Split"));
+        menu.append(&self.menu_item(&ui, "Split View", "group.split", &popover));
+        menu.append(&self.menu_item(&ui, "Add Column", "split.add-column", &popover));
+        menu.append(&self.menu_item(&ui, "Show in New Tile", "split.show-in-new-tile", &popover));
+        menu.append(&self.menu_item(&ui, "Open in Own Tab", "tab.open-in-own-tab", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Left", "split.focus-left", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Right", "split.focus-right", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Up", "split.focus-up", &popover));
+        menu.append(&self.menu_item(&ui, "Focus Down", "split.focus-down", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Left", "split.move-tile-left", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Right", "split.move-tile-right", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Up", "split.move-tile-up", &popover));
+        menu.append(&self.menu_item(&ui, "Move Tile Down", "split.move-tile-down", &popover));
 
         menu.append(&rule());
         menu.append(&heading("Search"));
@@ -872,75 +827,7 @@ impl Header {
         menu.append(&encoding_scroller);
 
         menu.append(&rule());
-        menu.append(&heading("Spelling"));
-        menu.append(&self.menu_invocation(
-            &ui,
-            "Spell Check",
-            Invocation::new("spell.toggle"),
-            &popover,
-            Some(if spelling_on { "On" } else { "Off" }.to_string()),
-        ));
-        let languages = spell::languages();
-        if languages.is_empty() {
-            menu.append(&note("No dictionaries found."));
-        } else {
-            let language_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let default = spell::default_language();
-            if let Some(default) = &default {
-                let current = spelling_language.as_deref() == Some(default.as_str());
-                language_box.append(&self.menu_spell_language(
-                    &ui,
-                    &format!("Default ({default})"),
-                    default,
-                    current,
-                    &popover,
-                ));
-            }
-            for (code, name) in languages {
-                if default.as_deref() == Some(code.as_str()) {
-                    continue;
-                }
-                let current = spelling_language.as_deref() == Some(code.as_str());
-                language_box
-                    .append(&self.menu_spell_language(&ui, &name, &code, current, &popover));
-            }
-            let language_scroller = menu_scroller(ui.state().scale());
-            language_scroller.set_child(Some(&language_box));
-            menu.append(&language_scroller);
-        }
-
-        menu.append(&rule());
-        menu.append(&heading("Syntax Colours"));
-        let current = ui.state().look.color_scheme();
-        let reading_on = ui.state().look.reading().is_reading();
-        menu.append(&self.menu_scheme(
-            &ui,
-            "Follow desktop",
-            FOLLOW_DESKTOP,
-            current == FOLLOW_DESKTOP,
-            !reading_on,
-            &popover,
-        ));
-        let scheme_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        for (id, name) in ui.state().look.scheme_ids() {
-            scheme_box.append(&self.menu_scheme(
-                &ui,
-                &name,
-                &id,
-                current.as_str() == id,
-                !reading_on,
-                &popover,
-            ));
-        }
-        let scheme_scroller = gtk::ScrolledWindow::new();
-        scheme_scroller.add_css_class("gl-menu-scroll");
-        scheme_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scheme_scroller.set_propagate_natural_height(true);
-        scheme_scroller.set_max_content_height(scaled(MENU_MAX_H, ui.state().scale()));
-        scheme_scroller.set_child(Some(&scheme_box));
-        menu.append(&scheme_scroller);
-
-        menu.append(&rule());
+        menu.append(&self.menu_item(&ui, "Settings…", "app.settings", &popover));
         menu.append(&self.menu_item(&ui, "Quit", "app.quit", &popover));
 
         // The whole menu scrolls inside the window: at scale 2.00 and text
@@ -960,239 +847,191 @@ impl Header {
         popover.connect_closed(|popover| popover.unparent());
         popover.popup();
     }
+}
 
-    /// One −/value/+ row for the View section. The buttons dispatch the named
-    /// commands; none of them pops the menu down, so a size can be stepped
-    /// several times. The percentage resets its setting to 100 %.
-    fn size_row(self: &Rc<Self>, ui: &Rc<EditorWindow>, kind: SizeKind) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.add_css_class("gl-size-row");
+/// One −/value/+ row for the Settings Appearance page. The buttons dispatch
+/// the named commands; the percentage resets its setting to 100 %.
+pub(crate) fn size_row(ui: &Rc<EditorWindow>, kind: SizeKind) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-size-row");
 
-        let name = gtk::Label::new(Some(kind.label()));
-        name.add_css_class("gl-size-name");
-        name.set_xalign(0.0);
-        row.append(&name);
+    let name = gtk::Label::new(Some(kind.label()));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
 
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        row.append(&spacer);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
 
-        let minus = size_button("−", &format!("Smaller {}", kind.label()));
-        let value = gtk::Button::with_label(&size_percent(kind.value(ui)));
-        value.add_css_class("gl-size-value");
-        value.set_tooltip_text(Some(&format!("Reset {} to 100 %", kind.label())));
-        value.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Reset {} to 100 percent",
-            kind.label()
-        ))]);
-        let plus = size_button("+", &format!("Larger {}", kind.label()));
-        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        group.add_css_class("gl-size-group");
-        group.set_halign(gtk::Align::End);
-        group.append(&minus);
-        group.append(&value);
-        group.append(&plus);
-        row.append(&group);
+    let minus = size_button("−", &format!("Smaller {}", kind.label()));
+    let value = gtk::Button::with_label(&size_percent(kind.value(ui)));
+    value.add_css_class("gl-size-value");
+    value.set_tooltip_text(Some(&format!("Reset {} to 100 %", kind.label())));
+    value.update_property(&[gtk::accessible::Property::Label(&format!(
+        "Reset {} to 100 percent",
+        kind.label()
+    ))]);
+    let plus = size_button("+", &format!("Larger {}", kind.label()));
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("gl-size-group");
+    group.set_halign(gtk::Align::End);
+    group.append(&minus);
+    group.append(&value);
+    group.append(&plus);
+    row.append(&group);
 
-        for (button, command) in [(&minus, kind.smaller()), (&plus, kind.larger())] {
-            let weak = Rc::downgrade(ui);
-            let value = value.clone();
-            button.connect_clicked(move |_| {
-                let Some(ui) = weak.upgrade() else {
-                    return;
-                };
-                ui.state().dispatch(Caller::Ui, Invocation::new(command));
-                value.set_label(&size_percent(kind.value(&ui)));
-            });
-        }
+    for (button, command) in [(&minus, kind.smaller()), (&plus, kind.larger())] {
         let weak = Rc::downgrade(ui);
-        let value_label = value.clone();
-        value.connect_clicked(move |_| {
+        let value = value.clone();
+        button.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            ui.state()
-                .dispatch(Caller::Ui, Invocation::new(kind.reset()));
-            value_label.set_label(&size_percent(kind.value(&ui)));
+            ui.state().dispatch(Caller::Ui, Invocation::new(command));
+            value.set_label(&size_percent(kind.value(&ui)));
         });
-        row
     }
+    let weak = Rc::downgrade(ui);
+    let value_label = value.clone();
+    value.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.state()
+            .dispatch(Caller::Ui, Invocation::new(kind.reset()));
+        value_label.set_label(&size_percent(kind.value(&ui)));
+    });
+    row
+}
 
-    /// The Pane Gap row: the same −/value/+ shape as the size rows, in px.
-    /// The value resets to 16 px, and the menu stays open while stepping.
-    fn gap_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.add_css_class("gl-size-row");
+/// The Pane Gap row: the same −/value/+ shape as the size rows, in px.
+/// The value resets to 16 px, and the menu stays open while stepping.
+pub(crate) fn gap_row(ui: &Rc<EditorWindow>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-size-row");
 
-        let name = gtk::Label::new(Some("Pane Gap"));
-        name.add_css_class("gl-size-name");
-        name.set_xalign(0.0);
-        row.append(&name);
+    let name = gtk::Label::new(Some("Pane Gap"));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
 
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        row.append(&spacer);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
 
-        let minus = size_button("−", "Smaller Pane Gap");
-        let value = gtk::Button::with_label(&format!("{} px", ui.state().split_gap()));
-        value.add_css_class("gl-size-value");
-        value.set_tooltip_text(Some("Reset Pane Gap to 16 px"));
-        value.update_property(&[gtk::accessible::Property::Label(
-            "Reset Pane Gap to 16 pixels",
-        )]);
-        let plus = size_button("+", "Larger Pane Gap");
-        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        group.add_css_class("gl-size-group");
-        group.set_halign(gtk::Align::End);
-        group.append(&minus);
-        group.append(&value);
-        group.append(&plus);
-        row.append(&group);
+    let minus = size_button("−", "Smaller Pane Gap");
+    let value = gtk::Button::with_label(&format!("{} px", ui.state().split_gap()));
+    value.add_css_class("gl-size-value");
+    value.set_tooltip_text(Some("Reset Pane Gap to 16 px"));
+    value.update_property(&[gtk::accessible::Property::Label(
+        "Reset Pane Gap to 16 pixels",
+    )]);
+    let plus = size_button("+", "Larger Pane Gap");
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    group.add_css_class("gl-size-group");
+    group.set_halign(gtk::Align::End);
+    group.append(&minus);
+    group.append(&value);
+    group.append(&plus);
+    row.append(&group);
 
-        for (button, command) in [
-            (&minus, "view.split-gap-smaller"),
-            (&plus, "view.split-gap-larger"),
-        ] {
-            let weak = Rc::downgrade(ui);
-            let value = value.clone();
-            button.connect_clicked(move |_| {
-                let Some(ui) = weak.upgrade() else {
-                    return;
-                };
-                ui.state().dispatch(Caller::Ui, Invocation::new(command));
-                value.set_label(&format!("{} px", ui.state().split_gap()));
-            });
-        }
+    for (button, command) in [
+        (&minus, "view.split-gap-smaller"),
+        (&plus, "view.split-gap-larger"),
+    ] {
         let weak = Rc::downgrade(ui);
-        let value_label = value.clone();
-        value.connect_clicked(move |_| {
+        let value = value.clone();
+        button.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            ui.state()
-                .dispatch(Caller::Ui, Invocation::new("view.split-gap-reset"));
-            value_label.set_label(&format!("{} px", ui.state().split_gap()));
+            ui.state().dispatch(Caller::Ui, Invocation::new(command));
+            value.set_label(&format!("{} px", ui.state().split_gap()));
         });
-        row
     }
+    let weak = Rc::downgrade(ui);
+    let value_label = value.clone();
+    value.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        ui.state()
+            .dispatch(Caller::Ui, Invocation::new("view.split-gap-reset"));
+        value_label.set_label(&format!("{} px", ui.state().split_gap()));
+    });
+    row
+}
 
-    /// The Opacity row: a 50–100 % scale in 5 % steps. Moving it previews the
-    /// new translucency in every window at once; the value is persisted once the
-    /// movement settles, through `view.set-opacity` (5 % steps, the config's
-    /// range). A menu that closes mid-drag still saves the last value.
-    fn opacity_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.add_css_class("gl-opacity-row");
+/// The Opacity row: a 50–100 % scale in 5 % steps. Moving it previews the
+/// new translucency in every window at once; the value is persisted once the
+/// movement settles, through `view.set-opacity` (5 % steps, the config's
+/// range). A menu that closes mid-drag still saves the last value.
+pub(crate) fn opacity_row(ui: &Rc<EditorWindow>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.add_css_class("gl-opacity-row");
 
-        let name = gtk::Label::new(Some("Opacity"));
-        name.add_css_class("gl-size-name");
-        name.set_xalign(0.0);
-        row.append(&name);
+    let name = gtk::Label::new(Some("Opacity"));
+    name.add_css_class("gl-size-name");
+    name.set_xalign(0.0);
+    row.append(&name);
 
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        row.append(&spacer);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
 
-        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 50.0, 100.0, 5.0);
-        scale.add_css_class("gl-opacity-scale");
-        scale.set_draw_value(true);
-        scale.set_value_pos(gtk::PositionType::Right);
-        scale.set_digits(0);
-        scale.set_format_value_func(|_, value| format!("{value:.0} %"));
-        scale.set_size_request(scaled(200.0, ui.state().scale()), -1);
-        scale.set_value((ui.state().opacity() * 100.0).round());
-        scale.set_tooltip_text(Some("Window opacity"));
-        scale.update_property(&[gtk::accessible::Property::Label("Opacity")]);
-        row.append(&scale);
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 50.0, 100.0, 5.0);
+    scale.add_css_class("gl-opacity-scale");
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Right);
+    scale.set_digits(0);
+    scale.set_format_value_func(|_, value| format!("{value:.0} %"));
+    scale.set_size_request(scaled(200.0, ui.state().scale()), -1);
+    scale.set_value((ui.state().opacity() * 100.0).round());
+    scale.set_tooltip_text(Some("Window opacity"));
+    scale.update_property(&[gtk::accessible::Property::Label("Opacity")]);
+    row.append(&scale);
 
-        let weak = Rc::downgrade(ui);
-        scale.connect_value_changed(move |scale| {
+    let weak = Rc::downgrade(ui);
+    scale.connect_value_changed(move |scale| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let value = scale.value().round() / 100.0;
+        ui.state().preview_opacity(value);
+        // Only the last change of a drag persists: an earlier timeout
+        // sees a different slider value and does nothing.
+        let scale = scale.clone();
+        let weak = Rc::downgrade(&ui);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let value = scale.value().round() / 100.0;
-            ui.state().preview_opacity(value);
-            // Only the last change of a drag persists: an earlier timeout
-            // sees a different slider value and does nothing.
-            let scale = scale.clone();
-            let weak = Rc::downgrade(&ui);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-                let Some(ui) = weak.upgrade() else {
-                    return;
-                };
-                if (scale.value().round() / 100.0 - value).abs() > f64::EPSILON {
-                    return;
-                }
-                ui.state().dispatch(
-                    Caller::Ui,
-                    Invocation::new("view.set-opacity").arg("value", value),
-                );
-            });
-        });
-
-        // The other half of the debug hook above: moving the scale through
-        // `set_value` runs the same `value-changed` handler a drag does.
-        #[cfg(debug_assertions)]
-        if let Ok(percent) = std::env::var("GIMBAL_TEXT_TEST_OPACITY") {
-            let scale = scale.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-                if let Ok(percent) = percent.parse::<f64>() {
-                    scale.set_value(percent);
-                }
-            });
-        }
-        row
-    }
-
-    /// The Reading Colours row: the menu's segmented toggle look, so the
-    /// current choice is marked. The change is live and the menu stays open.
-    fn reading_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.add_css_class("gl-size-row");
-
-        let name = gtk::Label::new(Some("Reading Colours"));
-        name.add_css_class("gl-size-name");
-        name.set_xalign(0.0);
-        row.append(&name);
-
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        row.append(&spacer);
-
-        let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        segments.add_css_class("gl-segments");
-        let current = ui.state().reading_colors();
-        let mut group: Option<gtk::ToggleButton> = None;
-        for value in READING_COLORS {
-            let label = match *value {
-                READING_GRAY => "Light on Gray",
-                READING_PAPER => "Dark on White",
-                READING_THEME => "Theme",
-                _ => "Theme",
-            };
-            let button = gtk::ToggleButton::with_label(label);
-            button.add_css_class("gl-segment");
-            button.set_tooltip_text(Some(label));
-            button.update_property(&[gtk::accessible::Property::Label(label)]);
-            button.set_active(current == *value);
-            match &group {
-                Some(group) => button.set_group(Some(group)),
-                None => group = Some(button.clone()),
+            if (scale.value().round() / 100.0 - value).abs() > f64::EPSILON {
+                return;
             }
-            let state = ui.state().clone();
-            let value = *value;
-            button.connect_clicked(move |_| {
-                state.dispatch(
-                    Caller::Ui,
-                    Invocation::new("view.reading-colors").arg("value", value),
-                );
-            });
-            segments.append(&button);
-        }
-        row.append(&segments);
-        row
-    }
+            ui.state().dispatch(
+                Caller::Ui,
+                Invocation::new("view.set-opacity").arg("value", value),
+            );
+        });
+    });
 
+    // The other half of the debug hook above: moving the scale through
+    // `set_value` runs the same `value-changed` handler a drag does.
+    #[cfg(debug_assertions)]
+    if let Ok(percent) = std::env::var("GIMBAL_TEXT_TEST_OPACITY") {
+        let scale = scale.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+            if let Ok(percent) = percent.parse::<f64>() {
+                scale.set_value(percent);
+            }
+        });
+    }
+    row
+}
+
+impl Header {
     fn menu_item(
         self: &Rc<Self>,
         ui: &Rc<EditorWindow>,
@@ -1236,29 +1075,6 @@ impl Header {
         )
     }
 
-    fn menu_scheme(
-        self: &Rc<Self>,
-        ui: &Rc<EditorWindow>,
-        label: &str,
-        id: &str,
-        current: bool,
-        enabled: bool,
-        popover: &gtk::Popover,
-    ) -> gtk::Button {
-        let button = self.menu_invocation(
-            ui,
-            label,
-            Invocation::new("view.color-scheme").arg("scheme", id),
-            popover,
-            current.then(|| "•".to_string()),
-        );
-        if !enabled {
-            button.set_sensitive(false);
-            button.set_tooltip_text(Some("Reading colours are on"));
-        }
-        button
-    }
-
     fn menu_line_ending(
         self: &Rc<Self>,
         ui: &Rc<EditorWindow>,
@@ -1287,23 +1103,6 @@ impl Header {
             ui,
             label,
             Invocation::new("file.reopen-encoding").arg("encoding", charset),
-            popover,
-            current.then(|| "•".to_string()),
-        )
-    }
-
-    fn menu_spell_language(
-        self: &Rc<Self>,
-        ui: &Rc<EditorWindow>,
-        label: &str,
-        language: &str,
-        current: bool,
-        popover: &gtk::Popover,
-    ) -> gtk::Button {
-        self.menu_invocation(
-            ui,
-            label,
-            Invocation::new("spell.language").arg("language", language),
             popover,
             current.then(|| "•".to_string()),
         )
@@ -1350,6 +1149,17 @@ impl Header {
     /// Rebuild both window-button groups from the desktop's layout, the
     /// compositor's capabilities and the window's own state.
     fn rebuild_window_buttons(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
+        self.clear_window_buttons();
+        if !ui.shows_gimbal_window_buttons() {
+            self.win_button_total.set(0);
+            log::write_line(
+                "header",
+                format_args!("window buttons: none (the desktop draws the bar)"),
+                true,
+            );
+            self.refresh(ui);
+            return;
+        }
         let window = ui.gtk_window().clone();
         let layout = gtk::Settings::default()
             .and_then(|settings| settings.gtk_decoration_layout())
@@ -1607,15 +1417,6 @@ fn heading(text: &str) -> gtk::Label {
     label
 }
 
-/// A small grouping label inside a menu section (the View section's
-/// "Appearance"), quieter than a heading and not clickable.
-fn subheading(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("gl-menu-note");
-    label.set_xalign(0.0);
-    label
-}
-
 fn note(text: &str) -> gtk::Label {
     let label = gtk::Label::builder()
         .label(text)
@@ -1665,6 +1466,8 @@ pub fn accelerator_label(accelerator: &str) -> String {
             "KP_Subtract" => "−".to_string(),
             "Page_Up" => "PgUp".to_string(),
             "Page_Down" => "PgDn".to_string(),
+            "comma" => ",".to_string(),
+            "period" => ".".to_string(),
             _ => match part.chars().next() {
                 None => String::new(),
                 Some(first) => first.to_uppercase().collect::<String>() + &part[first.len_utf8()..],
@@ -1688,6 +1491,7 @@ mod tests {
         assert_eq!(accelerator_label("<Control>KP_Add"), "Ctrl++");
         assert_eq!(accelerator_label("<Control>Page_Up"), "Ctrl+PgUp");
         assert_eq!(accelerator_label("<Control>Page_Down"), "Ctrl+PgDn");
+        assert_eq!(accelerator_label("<Control>comma"), "Ctrl+,");
         assert_eq!(accelerator_label("<Control><Shift>s"), "Ctrl+Shift+S");
         assert_eq!(accelerator_label("<Alt>F4"), "Alt+F4");
     }

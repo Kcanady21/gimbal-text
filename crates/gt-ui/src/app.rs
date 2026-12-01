@@ -11,6 +11,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::look::Look;
+use crate::shortcuts::same_accelerator;
 use crate::window::EditorWindow;
 use gt_core::cli::OpenRequest;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
@@ -76,6 +77,10 @@ pub struct State {
     session_started: Cell<bool>,
     /// Session-restored files still loading. A save waits until this is zero.
     session_restore_loads: Cell<usize>,
+    /// A shortcut row is capturing, so the application accelerators are
+    /// cleared: GTK runs them before the dialog's Capture-phase controller
+    /// (M2e r2).
+    accelerators_suspended: Cell<bool>,
 }
 
 /// One `--wait` still in progress: the tabs it follows, the launching
@@ -139,6 +144,7 @@ impl State {
             session_switching: Cell::new(false),
             session_started: Cell::new(false),
             session_restore_loads: Cell::new(0),
+            accelerators_suspended: Cell::new(false),
         });
         state.install_actions();
         let weak = Rc::downgrade(&state);
@@ -242,11 +248,13 @@ impl State {
     }
 
     /// The first activation restores the working session. `--new-window`
-    /// skips the restore and only adds a window.
+    /// skips the restore and only adds a window; so does `restore_session =
+    /// false`, which still saves sessions but starts with an empty window.
     pub fn ensure_started(self: &Rc<Self>, restore: bool) {
         if self.session_started.replace(true) {
             return;
         }
+        let restore = restore && self.config.borrow().restore_session;
         if restore && self.session_paths.is_some() && self.window_list().is_empty() {
             self.restore_current_session();
         }
@@ -689,12 +697,66 @@ impl State {
             });
             self.application.add_action(&action);
         }
+        #[cfg(debug_assertions)]
+        {
+            // The Broadway live run cannot click: these drive M2e's Settings
+            // and shortcut writes through the same state methods the dialog
+            // and the commands use.
+            let action = gio::SimpleAction::new("settings-test", Some(glib::VariantTy::STRING));
+            let state = self.clone();
+            action.connect_activate(move |_, parameter| {
+                let Some(text) = parameter.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                crate::log!("settings", "debug action {text}");
+                if text == "open" {
+                    if let Some(window) = state.active_window() {
+                        crate::settings::show(&window);
+                    }
+                    return;
+                }
+                if let Some(name) = text.strip_prefix("page:") {
+                    if let Some(window) = state.active_window() {
+                        crate::settings::show_on(&window, Some(name));
+                    }
+                    return;
+                }
+                if let Some(rest) = text.strip_prefix("shortcut:") {
+                    let (command, accelerator) = rest.split_once('=').unwrap_or((rest, ""));
+                    if !command.is_empty() && !accelerator.is_empty() {
+                        state.set_shortcut(accelerator, command);
+                    }
+                    return;
+                }
+                if let Some(accelerator) = text.strip_prefix("remove:") {
+                    state.remove_shortcut(accelerator);
+                    return;
+                }
+                if text == "reset-all" {
+                    state.reset_all_shortcuts();
+                    return;
+                }
+                if let Some(mode) = text.strip_prefix("title-bar:") {
+                    state.set_title_bar(mode);
+                    return;
+                }
+                if let Some(value) = text.strip_prefix("restore:") {
+                    state.set_restore_session(value == "on");
+                }
+            });
+            self.application.add_action(&action);
+        }
         self.apply_shortcuts();
     }
 
     /// Install the configured accelerators, leaving the Vim-owned keys alone
     /// while Vim mode is on.
     fn apply_shortcuts(&self) {
+        // A capture owns the keyboard: do not reinstall the accelerators it
+        // just cleared (M2e r2).
+        if self.accelerators_suspended.get() {
+            return;
+        }
         let vim = self.config.borrow().vim_mode;
         for command in command::COMMANDS
             .iter()
@@ -714,6 +776,35 @@ impl State {
                 crate::log!("shortcut", "{} is {}", command.name, refs.join(", "));
             }
         }
+    }
+
+    /// Clear every application accelerator while a shortcut row is capturing.
+    /// GTK runs the application's accelerators before the Settings dialog's
+    /// Capture-phase key controller, so a bound key such as F9 would run its
+    /// command instead of reaching the capture (M2e r2).
+    pub fn suspend_shortcuts(&self) {
+        if self.accelerators_suspended.replace(true) {
+            return;
+        }
+        for command in command::COMMANDS
+            .iter()
+            .filter(|command| command.args.is_empty())
+        {
+            let action = format!("app.{}", action_name(command.name));
+            self.application.set_accels_for_action(&action, &[]);
+        }
+        crate::log!("shortcuts", "accelerators suspended");
+    }
+
+    /// Put the configured accelerators back after a capture ends. Idempotent:
+    /// a capture that already restored, or one that never suspended, is a
+    /// no-op.
+    pub fn restore_shortcuts(&self) {
+        if !self.accelerators_suspended.replace(false) {
+            return;
+        }
+        self.apply_shortcuts();
+        crate::log!("shortcuts", "accelerators restored");
     }
 
     pub fn scale(&self) -> f64 {
@@ -844,6 +935,248 @@ impl State {
         self.set_reading_colors(next);
     }
 
+    pub fn title_bar_mode(&self) -> gt_core::config::TitleBarMode {
+        self.config.borrow().title_bar
+    }
+
+    /// Save the title-bar choice. A window's type cannot change after it is
+    /// built, so this applies to windows opened afterwards (the Settings page
+    /// says so and offers no reopen, following Gimbal Files' choice).
+    pub fn set_title_bar(&self, value: &str) {
+        let Some(mode) = gt_core::config::TitleBarMode::parse(value) else {
+            crate::log!("command", "title bar {value:?} is not gimbal or desktop");
+            return;
+        };
+        if self.config.borrow().title_bar == mode {
+            return;
+        }
+        self.config.borrow_mut().title_bar = mode;
+        self.with_path(|path| config::write_title_bar(path, mode));
+        crate::log!("title-bar", "{} applies to new windows", mode.as_str());
+    }
+
+    /// The Settings toggle. Sessions keep saving either way; only the start
+    /// changes.
+    pub fn set_restore_session(&self, value: bool) {
+        if self.config.borrow().restore_session == value {
+            return;
+        }
+        self.config.borrow_mut().restore_session = value;
+        self.with_path(|path| config::write_bool(path, "restore_session", value));
+        crate::log!(
+            "session",
+            "restoring the last session at start is {}",
+            if value { "on" } else { "off" }
+        );
+    }
+
+    pub fn set_trim_trailing_spaces(&self, value: bool) {
+        if self.config.borrow().trim_trailing_spaces == value {
+            return;
+        }
+        self.config.borrow_mut().trim_trailing_spaces = value;
+        self.with_path(|path| config::write_bool(path, "trim_trailing_spaces", value));
+        crate::log!("file", "trim trailing spaces on save is {value}");
+    }
+
+    pub fn set_final_newline(&self, value: Option<bool>) {
+        if self.config.borrow().final_newline == value {
+            return;
+        }
+        self.config.borrow_mut().final_newline = value;
+        self.with_path(|path| config::write_tri_state(path, "final_newline", value));
+        let text = match value {
+            None => "auto",
+            Some(true) => "on",
+            Some(false) => "off",
+        };
+        crate::log!("file", "final newline on save is {text}");
+    }
+
+    /// Set word wrap from the three-way choice. `view.word-wrap` still cycles.
+    pub fn set_word_wrap(&self, value: &str) {
+        let value = match value {
+            "auto" => None,
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => {
+                crate::log!("command", "word wrap {value:?} is not auto, on or off");
+                return;
+            }
+        };
+        if self.config.borrow().word_wrap == value {
+            return;
+        }
+        self.config.borrow_mut().word_wrap = value;
+        self.with_path(|path| config::write_word_wrap(path, value));
+        self.apply_editor_options();
+    }
+
+    /// Set or clear one font override. `None` returns to the desktop's font.
+    pub fn set_font(&self, editor: bool, family: Option<&str>) {
+        let family = family.map(str::trim).filter(|family| !family.is_empty());
+        {
+            let mut config = self.config.borrow_mut();
+            if editor {
+                config.editor_font = family.map(str::to_string);
+            } else {
+                config.font = family.map(str::to_string);
+            }
+        }
+        let key = if editor { "editor_font" } else { "font" };
+        self.with_path(|path| config::write_font(path, key, family));
+        if editor {
+            self.look.set_editor_font(family);
+        } else {
+            self.look.set_font(family);
+        }
+        crate::log!(
+            "look",
+            "{} font: {}",
+            if editor { "editor" } else { "interface" },
+            family.unwrap_or("desktop default")
+        );
+    }
+
+    /// The master spell-check switch. Per-file-type entries stay as they are.
+    pub fn set_spelling_enabled(&self, value: bool) {
+        if self.config.borrow().spelling == value {
+            return;
+        }
+        self.config.borrow_mut().spelling = value;
+        self.with_path(|path| config::write_bool(path, "spelling", value));
+        for window in self.window_list() {
+            window.apply_spelling_options();
+        }
+        crate::log!(
+            "spell",
+            "spell check is {}",
+            if value { "on" } else { "off" }
+        );
+    }
+
+    /// The default libspelling language; `None` is the provider's own default.
+    pub fn set_default_spelling_language(&self, language: Option<&str>) {
+        let language = language.map(str::trim).filter(|code| !code.is_empty());
+        let saved = language.unwrap_or("").to_string();
+        if self.config.borrow().spelling_language == saved {
+            return;
+        }
+        self.with_path(|path| config::write_string(path, "spelling_language", &saved));
+        self.config.borrow_mut().spelling_language = saved;
+        for window in self.window_list() {
+            window.apply_spelling_options();
+        }
+        crate::log!(
+            "spell",
+            "default language: {}",
+            language.unwrap_or("the provider's default")
+        );
+    }
+
+    /// `shortcut.set`: bind one accelerator to `command`, taking it from any
+    /// command that already has it (Gimbal Files' Replace).
+    pub fn set_shortcut(self: &Rc<Self>, accelerator: &str, command: &str) {
+        if !command::is_bindable(command) {
+            crate::log!("shortcut", "{command} is not bindable");
+            return;
+        }
+        let mut shortcuts = self.config.borrow().shortcuts.clone();
+        for (name, accelerators) in shortcuts.iter_mut() {
+            accelerators.retain(|existing| !same_accelerator(existing, accelerator));
+            if name == command && !accelerators.iter().any(|existing| existing == accelerator) {
+                accelerators.push(accelerator.to_string());
+            }
+        }
+        if !shortcuts.contains_key(command) {
+            // The command still used its defaults: remove the captured key
+            // from those defaults by writing the whole list explicitly.
+            let mut accelerators = self.config.borrow().accelerators(command);
+            accelerators.retain(|existing| !same_accelerator(existing, accelerator));
+            accelerators.push(accelerator.to_string());
+            shortcuts.insert(command.to_string(), accelerators);
+        }
+        // A default owner is not in the map yet: take the key from it too,
+        // writing its remaining defaults explicitly.
+        for name in command::bindable_commands() {
+            if name == command || shortcuts.contains_key(name) {
+                continue;
+            }
+            let defaults = self.config.borrow().accelerators(name);
+            if defaults
+                .iter()
+                .any(|existing| same_accelerator(existing, accelerator))
+            {
+                let kept: Vec<String> = defaults
+                    .into_iter()
+                    .filter(|existing| !same_accelerator(existing, accelerator))
+                    .collect();
+                shortcuts.insert(name.to_string(), kept);
+            }
+        }
+        self.write_shortcuts(shortcuts);
+    }
+
+    /// `shortcut.remove`: remove one accelerator from whichever command has it.
+    /// The command keeps an explicit empty list, so its default key does not
+    /// come back on the next start.
+    pub fn remove_shortcut(self: &Rc<Self>, accelerator: &str) {
+        let mut shortcuts = self.config.borrow().shortcuts.clone();
+        for accelerators in shortcuts.values_mut() {
+            accelerators.retain(|existing| !same_accelerator(existing, accelerator));
+        }
+        for name in command::bindable_commands() {
+            if shortcuts.contains_key(name) {
+                continue;
+            }
+            let accelerators = self.config.borrow().accelerators(name);
+            if accelerators
+                .iter()
+                .any(|existing| same_accelerator(existing, accelerator))
+            {
+                let kept: Vec<String> = accelerators
+                    .into_iter()
+                    .filter(|existing| !same_accelerator(existing, accelerator))
+                    .collect();
+                shortcuts.insert(name.to_string(), kept);
+            }
+        }
+        self.write_shortcuts(shortcuts);
+    }
+
+    /// `shortcut.reset`: drop one command's entry, so its defaults apply.
+    pub fn reset_shortcut(self: &Rc<Self>, command: &str) {
+        if !command::is_bindable(command) {
+            crate::log!("shortcut", "{command} is not bindable");
+            return;
+        }
+        if !self.config.borrow().shortcuts.contains_key(command) {
+            return;
+        }
+        let mut shortcuts = self.config.borrow().shortcuts.clone();
+        shortcuts.remove(command);
+        self.write_shortcuts(shortcuts);
+    }
+
+    /// `shortcut.reset-all`: every bindable command back to its defaults.
+    /// Hand-written entries for commands the editor does not list stay.
+    pub fn reset_all_shortcuts(self: &Rc<Self>) {
+        let mut shortcuts = self.config.borrow().shortcuts.clone();
+        let bindable = command::bindable_commands();
+        shortcuts.retain(|name, _| !bindable.contains(&name.as_str()));
+        self.write_shortcuts(shortcuts);
+        crate::log!("shortcut", "reset every bindable command to its defaults");
+    }
+
+    fn write_shortcuts(
+        self: &Rc<Self>,
+        shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    ) {
+        self.config.borrow_mut().shortcuts = shortcuts.clone();
+        self.with_path(|path| config::write_shortcuts(path, &shortcuts));
+        self.apply_shortcuts();
+    }
+
     pub fn set_split_gap(&self, gap: u32) {
         let gap = gap.min(MAX_SPLIT_GAP);
         if gap == self.split_gap() {
@@ -866,7 +1199,7 @@ impl State {
 
     /// The window's `close-request` handler calls this once the close is
     /// certain; the `destroy` handler may repeat it harmlessly.
-    pub fn unregister_window(&self, window: &adw::ApplicationWindow) {
+    pub fn unregister_window(&self, window: &gtk::ApplicationWindow) {
         // Saving the last window must happen while it is still in the list;
         // the empty workspace rule then leaves that file alone afterwards.
         if self.windows.borrow().len() <= 1
@@ -1423,6 +1756,99 @@ impl State {
                 self.set_reading_colors(value);
             }
             "view.reading-colors-next" => self.cycle_reading_colors(),
+            "view.title-bar" => {
+                let Some(ArgValue::Text(value)) = invocation.get("value") else {
+                    crate::log!("command", "{caller}: view.title-bar has no value");
+                    return;
+                };
+                self.set_title_bar(value);
+            }
+            "view.restore-session" => {
+                let value = !self.config.borrow().restore_session;
+                self.set_restore_session(value);
+            }
+            "view.trim-trailing-spaces" => {
+                let value = !self.config.borrow().trim_trailing_spaces;
+                self.set_trim_trailing_spaces(value);
+            }
+            "view.final-newline" => {
+                let Some(ArgValue::Text(value)) = invocation.get("value") else {
+                    crate::log!("command", "{caller}: view.final-newline has no value");
+                    return;
+                };
+                let value = match value.as_str() {
+                    "auto" => None,
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => {
+                        crate::log!("command", "{caller}: final newline {value:?} is invalid");
+                        return;
+                    }
+                };
+                self.set_final_newline(value);
+            }
+            "view.set-word-wrap" => {
+                let Some(ArgValue::Text(value)) = invocation.get("value") else {
+                    crate::log!("command", "{caller}: view.set-word-wrap has no value");
+                    return;
+                };
+                self.set_word_wrap(value);
+            }
+            "view.interface-font" | "view.editor-font" => {
+                let Some(ArgValue::Text(font)) = invocation.get("font") else {
+                    crate::log!("command", "{caller}: {} has no font", invocation.name());
+                    return;
+                };
+                self.set_font(invocation.name() == "view.editor-font", Some(font));
+            }
+            "view.interface-font-default" => self.set_font(false, None),
+            "view.editor-font-default" => self.set_font(true, None),
+            "spell.enabled" => {
+                let value = !self.config.borrow().spelling;
+                self.set_spelling_enabled(value);
+            }
+            "spell.default-language" => {
+                let Some(ArgValue::Text(language)) = invocation.get("language") else {
+                    crate::log!(
+                        "command",
+                        "{caller}: spell.default-language has no language"
+                    );
+                    return;
+                };
+                self.set_default_spelling_language(Some(language));
+            }
+            "spell.default-language-reset" => self.set_default_spelling_language(None),
+            "app.settings" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                crate::settings::show(&window);
+            }
+            "shortcut.set" => {
+                let (Some(ArgValue::Text(accelerator)), Some(ArgValue::Text(command))) =
+                    (invocation.get("accelerator"), invocation.get("command"))
+                else {
+                    crate::log!("command", "{caller}: shortcut.set is missing an argument");
+                    return;
+                };
+                self.set_shortcut(accelerator, command);
+            }
+            "shortcut.remove" => {
+                let Some(ArgValue::Text(accelerator)) = invocation.get("accelerator") else {
+                    crate::log!("command", "{caller}: shortcut.remove has no accelerator");
+                    return;
+                };
+                self.remove_shortcut(accelerator);
+            }
+            "shortcut.reset" => {
+                let Some(ArgValue::Text(command)) = invocation.get("command") else {
+                    crate::log!("command", "{caller}: shortcut.reset has no command");
+                    return;
+                };
+                self.reset_shortcut(command);
+            }
+            "shortcut.reset-all" => self.reset_all_shortcuts(),
             "view.text-zoom-in" => self.set_editor_zoom(self.look.editor_zoom() + EDITOR_ZOOM_STEP),
             "view.text-zoom-out" => {
                 self.set_editor_zoom(self.look.editor_zoom() - EDITOR_ZOOM_STEP)

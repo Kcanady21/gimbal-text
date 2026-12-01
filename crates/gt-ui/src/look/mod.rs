@@ -32,9 +32,9 @@ pub struct Look {
     scale: Cell<f64>,
     ui_text_size: Cell<f64>,
     opacity: Cell<f64>,
-    font: Option<String>,
+    font: RefCell<Option<String>>,
     /// The config's editor font, if it overrides the desktop's monospace.
-    editor_font: Option<String>,
+    editor_font: RefCell<Option<String>>,
     editor_zoom: Cell<f64>,
     mono: RefCell<Option<String>>,
     /// The desktop's monospace setting. Dropping the settings object and its
@@ -98,8 +98,8 @@ impl Look {
             scale: Cell::new(scale),
             ui_text_size: Cell::new(ui_text_size),
             opacity: Cell::new(opacity),
-            font,
-            editor_font,
+            font: RefCell::new(font),
+            editor_font: RefCell::new(editor_font),
             editor_zoom: Cell::new(editor_zoom),
             mono: RefCell::new(None),
             mono_settings: RefCell::new(None),
@@ -122,15 +122,29 @@ impl Look {
     /// Regenerate the stylesheet on the same provider.
     pub fn reload(&self) {
         let mono = self.effective_mono();
+        let font = self.font.borrow().clone();
         let css = css_with_mono(
             self.scale.get(),
-            self.font.as_deref(),
+            font.as_deref(),
             mono.as_deref(),
             self.opacity.get(),
             self.editor_zoom.get(),
             self.ui_text_size.get(),
         );
         self.provider.load_from_string(&css);
+    }
+
+    /// Replace the interface font override; `None` follows the desktop.
+    pub fn set_font(&self, font: Option<&str>) {
+        *self.font.borrow_mut() = font.map(str::to_string);
+        self.reload();
+    }
+
+    /// Replace the editor font override; `None` follows the desktop's
+    /// monospace setting.
+    pub fn set_editor_font(&self, font: Option<&str>) {
+        *self.editor_font.borrow_mut() = font.map(str::to_string);
+        self.reload();
     }
 
     pub fn set_scale(&self, scale: f64) {
@@ -390,6 +404,7 @@ impl Look {
 
     fn effective_mono(&self) -> Option<String> {
         self.editor_font
+            .borrow()
             .clone()
             .or_else(|| self.mono.borrow().clone())
     }
