@@ -690,6 +690,7 @@ dependencies = [
  "libadwaita",
  "libspelling",
  "lsp-types",
+ "serde_json",
  "sourceview5",
  "wayland-client",
  "wayland-protocols",

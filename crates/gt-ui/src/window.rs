@@ -14,9 +14,12 @@ use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
 use crate::app::State;
+use crate::completion;
 use crate::diagnostics::{self, ProblemFile, ProblemFilter, Severity, UiDiagnostic};
+use crate::doc_markup;
 use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
+use crate::hover::HoverPopover;
 use crate::look::blur::Blur;
 use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
 use crate::preview::PreviewTile;
@@ -24,6 +27,7 @@ use crate::quick_open::QuickOpen;
 use crate::root;
 use crate::sidebar::Sidebar;
 use crate::sidebar_layout;
+use crate::signature::SignaturePopover;
 use crate::spell;
 use crate::split;
 use crate::title_bar::{
@@ -36,13 +40,14 @@ use gt_core::document;
 use gt_core::editorconfig::EditorSettings;
 use gt_core::format::LineEnding;
 use gt_core::lsp::{
-    self, ClientId, ClientState, ServerEvent, ServerKey, ServerSpec, SyncKind, TextEdit,
+    self, ClientId, ClientState, ServerEvent, ServerKey, ServerSpec, SyncKind, TextEdit, requests,
 };
 use gt_core::paths;
 use gt_core::project::{Project, ProjectSlot, moved_path};
 use gt_core::recovery::{self, Meta, Recovered};
 use gt_core::search::{self, ReplaceEdit, SearchOptions};
 use gt_core::workspace::{self, FocusDir, TabId};
+use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +127,9 @@ struct LspDoc {
     /// Set once the two buffer signals are connected, so a second view of the
     /// same document does not send every edit twice.
     wired: bool,
+    /// The hover popover owns the tooltip while it is open; the squiggle
+    /// tooltip yields to it.
+    hovering: Cell<bool>,
 }
 
 impl Default for LspDoc {
@@ -143,6 +151,7 @@ impl Default for LspDoc {
             pending: Vec::new(),
             timer: None,
             wired: false,
+            hovering: Cell::new(false),
         }
     }
 }
@@ -150,7 +159,7 @@ impl Default for LspDoc {
 /// One file: the buffer and everything that belongs to the file rather than
 /// to a view of it. Two [`Tab`]s may share one document, so an edit in one
 /// shows in the other and only the last view's close asks to save.
-pub(crate) struct Document {
+pub struct Document {
     name: RefCell<String>,
     buffer: sourceview5::Buffer,
     language: RefCell<Option<sourceview5::Language>>,
@@ -181,7 +190,7 @@ pub(crate) struct Document {
     lsp: RefCell<LspDoc>,
 }
 
-pub(crate) struct Tab {
+pub struct Tab {
     /// Stable for this tab's lifetime; `--wait` follows it until the tab
     /// closes.
     id: u64,
@@ -201,6 +210,39 @@ pub(crate) struct Tab {
     pending_restore: RefCell<Option<RestoreView>>,
     /// A scroll position to apply once the view has an allocation.
     pending_scroll: Cell<Option<(f64, f64)>>,
+    /// The server's completion provider (M3b), kept alive for the view.
+    completion_provider: RefCell<Option<completion::Provider>>,
+    /// GtkSourceView's word provider, below the server's results.
+    words_provider: RefCell<Option<sourceview5::CompletionWords>>,
+    /// The as-you-type pause before `completion.show()`.
+    completion_timer: RefCell<Option<glib::SourceId>>,
+    /// Whether GtkSourceView's completion popup is open, so the signature
+    /// popover can let Up and Down cycle overloads instead.
+    completion_visible: Cell<bool>,
+    /// The 500 ms hover pause and the word the pointer is resting on.
+    hover_timer: RefCell<Option<glib::SourceId>>,
+    hover_word: RefCell<Option<(i32, i32)>>,
+    /// GtkSourceCompletion is blocked while the trigger is Off, so even the
+    /// word provider waits for `editor.complete`.
+    completion_blocked: Cell<bool>,
+}
+
+/// A hover request waiting for its response.
+struct HoverRequest {
+    client: ClientId,
+    id: i64,
+    token: u64,
+    doc: Weak<Document>,
+    word: (i32, i32),
+    position: Position,
+}
+
+/// A signature-help request waiting for its response.
+struct SignatureRequest {
+    client: ClientId,
+    id: i64,
+    doc: Weak<Document>,
+    position: Position,
 }
 
 /// One view's saved session state: cursor, selection and scroll.
@@ -224,6 +266,21 @@ impl Document {
 
     pub(crate) fn title(&self) -> String {
         self.name.borrow().clone()
+    }
+
+    /// The server this document is attached to, if any.
+    pub(crate) fn lsp_client(&self) -> Option<ClientId> {
+        self.lsp.borrow().client
+    }
+
+    /// The document's `file://` URI, once a server is attached.
+    pub(crate) fn lsp_uri(&self) -> Option<String> {
+        self.lsp.borrow().uri.clone()
+    }
+
+    /// The server has this document open.
+    pub(crate) fn lsp_open(&self) -> bool {
+        self.lsp.borrow().open
     }
 
     fn new(name: &str, recovery_id: String) -> Rc<Self> {
@@ -614,6 +671,21 @@ pub struct EditorWindow {
     /// Set once the window is committed to closing, so a second
     /// `close-request` does not ask again.
     closing: Cell<bool>,
+    /// M3b's two popovers.
+    hover: Rc<HoverPopover>,
+    signature_popover: Rc<SignaturePopover>,
+    /// Completion and resolve responses waiting for their id.
+    completion_waiters: RefCell<HashMap<i64, async_channel::Sender<Option<serde_json::Value>>>>,
+    resolve_waiters: RefCell<HashMap<i64, async_channel::Sender<serde_json::Value>>>,
+    /// The hover request whose response should be shown, if it is still
+    /// current. A newer hover bumps `hover_token`.
+    hover_pending: RefCell<Option<HoverRequest>>,
+    hover_token: Cell<u64>,
+    /// The signature request and the result it produced.
+    signature_pending: RefCell<Option<SignatureRequest>>,
+    signature_help: RefCell<Option<SignatureHelp>>,
+    signature_index: Cell<usize>,
+    signature_tab: RefCell<Option<Weak<Tab>>>,
 }
 
 impl EditorWindow {
@@ -796,6 +868,16 @@ impl EditorWindow {
             toast,
             blur: RefCell::new(blur),
             closing: Cell::new(false),
+            hover: HoverPopover::new(),
+            signature_popover: SignaturePopover::new(),
+            completion_waiters: RefCell::new(HashMap::new()),
+            resolve_waiters: RefCell::new(HashMap::new()),
+            hover_pending: RefCell::new(None),
+            hover_token: Cell::new(0),
+            signature_pending: RefCell::new(None),
+            signature_help: RefCell::new(None),
+            signature_index: Cell::new(0),
+            signature_tab: RefCell::new(None),
         });
         // `destroy` runs after the window can no longer be closed and before
         // its GObject goes away. `close-request` is the reliable moment to ask
@@ -3785,6 +3867,7 @@ impl EditorWindow {
         let config = self.state.config();
         for tab in self.tabs.borrow().iter() {
             tab.apply_options(&config);
+            self.apply_word_completion(tab);
         }
     }
 
@@ -4311,6 +4394,7 @@ impl EditorWindow {
         // Without this the mark categories and their source marks exist but
         // GtkSourceView never draws the gutter's mark column.
         view.set_show_line_marks(true);
+        view.set_enable_snippets(true);
 
         let palette = self.state.look.diagnostic_palette();
         let icon_size =
@@ -4364,6 +4448,9 @@ impl EditorWindow {
                     return false;
                 };
                 let lsp = doc.lsp.borrow();
+                if lsp.hovering.get() {
+                    return false;
+                }
                 for tag in iter.tags() {
                     let Some(name) = tag.name() else {
                         continue;
@@ -4394,6 +4481,13 @@ impl EditorWindow {
             saved_selection: RefCell::new(None),
             pending_restore: RefCell::new(None),
             pending_scroll: Cell::new(None),
+            completion_provider: RefCell::new(None),
+            words_provider: RefCell::new(None),
+            completion_timer: RefCell::new(None),
+            completion_visible: Cell::new(false),
+            hover_timer: RefCell::new(None),
+            hover_word: RefCell::new(None),
+            completion_blocked: Cell::new(false),
         });
         doc.view_ids.borrow_mut().push(tab.id);
         {
@@ -4408,6 +4502,7 @@ impl EditorWindow {
     }
 
     fn wire_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
+        self.install_completion(tab);
         let weak = Rc::downgrade(self);
         tab.buffer.connect_modified_changed(move |buffer| {
             if let Some(ui) = weak.upgrade() {
@@ -6166,6 +6261,873 @@ impl EditorWindow {
             .find(|doc| doc.lsp.borrow().uri.as_deref() == Some(uri))
     }
 
+    // ----- M3b: completion, hover and signature help ---------------------
+
+    pub(crate) fn completion_as_you_type(&self) -> bool {
+        self.state.config().completion_trigger != "off"
+    }
+
+    fn completion_available(&self, tab: &Tab) -> bool {
+        if self.state.config().word_completion {
+            return true;
+        }
+        let lsp = tab.lsp.borrow();
+        lsp.open
+            && lsp
+                .client
+                .map(|client| self.state.lsp.borrow().features(client).completion)
+                .unwrap_or(false)
+    }
+
+    /// Add the server's provider and, when the setting asks for it, the word
+    /// provider. The view's own controllers for the pause, Escape, Up/Down and
+    /// the pointer's hover are installed here too.
+    fn install_completion(self: &Rc<Self>, tab: &Rc<Tab>) {
+        if tab.completion_provider.borrow().is_none() {
+            let provider = completion::Provider::new(self, tab);
+            tab.view.completion().add_provider(&provider);
+            *tab.completion_provider.borrow_mut() = Some(provider);
+        }
+        self.apply_word_completion(tab);
+
+        {
+            let weak_tab = Rc::downgrade(tab);
+            tab.view.completion().connect_show(move |_| {
+                if let Some(tab) = weak_tab.upgrade() {
+                    tab.completion_visible.set(true);
+                }
+            });
+            let weak_tab = Rc::downgrade(tab);
+            tab.view.completion().connect_hide(move |_| {
+                if let Some(tab) = weak_tab.upgrade() {
+                    tab.completion_visible.set(false);
+                }
+            });
+        }
+
+        // Escape closes both popovers; Up and Down cycle overloads while the
+        // signature is open and the completion list is not.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if key == gdk::Key::Escape {
+                let hover = ui.hover.is_visible();
+                let signature = ui.signature_popover.is_visible();
+                if hover || signature {
+                    ui.hide_hover();
+                    ui.hide_signature();
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+            let Some(tab) = weak_tab.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if ui.signature_popover.is_visible() && !tab.completion_visible.get() {
+                match key {
+                    gdk::Key::Up => {
+                        ui.cycle_signature(-1);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Down => {
+                        ui.cycle_signature(1);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        tab.view.add_controller(keys);
+
+        // The as-you-type pause. GtkSourceView's own `is_trigger` covers the
+        // server's trigger characters; identifiers get this debounce.
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        keys.connect_key_released(move |_, key, _, _| {
+            if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                ui.typed_key(&tab, key);
+            }
+        });
+        tab.view.add_controller(keys);
+
+        // The pointer's 500 ms hover pause.
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        motion.connect_motion(move |_, x, y| {
+            if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                ui.hover_motion(&tab, x, y);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        motion.connect_leave(move |_| {
+            if let (Some(ui), Some(_tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                ui.hover_left();
+            }
+        });
+        tab.view.add_controller(motion);
+
+        // Signature triggers arrive with the inserted text, before the buffer
+        // changes, so the cursor is still where the call is.
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        tab.buffer.connect_insert_text(move |_, _, text| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            if let Some(ch) = text.chars().next()
+                && text.chars().count() == 1
+            {
+                ui.signature_typed(&tab, ch);
+            }
+        });
+
+        // Typing and scrolling close the hover popover.
+        let weak = Rc::downgrade(self);
+        tab.buffer.connect_changed(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide_hover();
+            }
+        });
+        {
+            let adjustment = tab.scroller.vadjustment();
+            let weak = Rc::downgrade(self);
+            adjustment.connect_value_changed(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.hide_hover();
+                }
+            });
+        }
+
+        // The signature closes when the cursor leaves its call.
+        let weak = Rc::downgrade(self);
+        tab.buffer.connect_cursor_position_notify(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.signature_cursor_moved();
+            }
+        });
+    }
+
+    fn apply_word_completion(&self, tab: &Tab) {
+        let as_you_type = self.completion_as_you_type();
+        let blocked = tab.completion_blocked.get();
+        if as_you_type && blocked {
+            tab.view.completion().unblock_interactive();
+            tab.completion_blocked.set(false);
+        } else if !as_you_type && !blocked {
+            tab.view.completion().block_interactive();
+            tab.completion_blocked.set(true);
+        }
+        let wanted = self.state.config().word_completion;
+        let current = tab.words_provider.borrow().clone();
+        if wanted && current.is_none() {
+            let words = sourceview5::CompletionWords::new(Some("Words"));
+            words.set_priority(0);
+            words.set_minimum_word_size(3);
+            words.register(&tab.buffer);
+            tab.view.completion().add_provider(&words);
+            *tab.words_provider.borrow_mut() = Some(words);
+        } else if !wanted {
+            if let Some(words) = current {
+                tab.view.completion().remove_provider(&words);
+                words.unregister(&tab.buffer);
+            }
+            *tab.words_provider.borrow_mut() = None;
+        }
+    }
+
+    fn typed_key(self: &Rc<Self>, tab: &Rc<Tab>, key: gdk::Key) {
+        if !self.completion_as_you_type() {
+            return;
+        }
+        let Some(ch) = key.to_unicode() else {
+            return;
+        };
+        let features = tab
+            .lsp
+            .borrow()
+            .client
+            .map(|client| self.state.lsp.borrow().features(client))
+            .unwrap_or_default();
+        let identifier = ch.is_alphanumeric() || matches!(ch, '_' | '.' | ':');
+        if !identifier && !features.is_completion_trigger(ch) {
+            return;
+        }
+        if !self.completion_available(tab) {
+            return;
+        }
+        let delay = completion::debounce_delay(self.state.config().completion_delay);
+        if let Some(timer) = tab.completion_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        let timer = glib::timeout_add_local_once(delay, move || {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.completion_timer.borrow_mut().take();
+            }
+            if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade())
+                && ui.completion_available(&tab)
+                && !features.is_completion_trigger(ch)
+            {
+                tab.view.completion().show();
+            }
+        });
+        *tab.completion_timer.borrow_mut() = Some(timer);
+    }
+
+    /// `editor.complete`: show the list now.
+    pub fn show_completion(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        if self.completion_available(&tab) {
+            tab.view.completion().show();
+        }
+    }
+
+    /// `editor.signature-help`: ask for the signature at the cursor.
+    pub fn show_signature_help(self: &Rc<Self>) {
+        self.request_signature(None);
+    }
+
+    /// `lsp.hover`: show the hover at the cursor's word.
+    pub fn hover_at_cursor(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let buffer = tab.buffer();
+        let iter = buffer.iter_at_offset(buffer.cursor_position());
+        let Some((start, end)) = word_bounds(&iter) else {
+            return;
+        };
+        self.request_hover(&tab, start.offset(), end.offset());
+    }
+
+    // -- requests and responses -------------------------------------------
+
+    pub(crate) fn request_completion(
+        &self,
+        client: ClientId,
+        params: serde_json::Value,
+    ) -> Option<(i64, async_channel::Receiver<Option<serde_json::Value>>)> {
+        let (sender, receiver) = async_channel::unbounded();
+        let id = self
+            .state
+            .lsp
+            .borrow_mut()
+            .request(client, "textDocument/completion", params)?;
+        self.completion_waiters.borrow_mut().insert(id, sender);
+        Some((id, receiver))
+    }
+
+    pub(crate) fn request_resolve(
+        &self,
+        client: ClientId,
+        item: serde_json::Value,
+    ) -> Option<async_channel::Receiver<serde_json::Value>> {
+        let (sender, receiver) = async_channel::unbounded();
+        let id = self
+            .state
+            .lsp
+            .borrow_mut()
+            .request(client, "completionItem/resolve", item)?;
+        self.resolve_waiters.borrow_mut().insert(id, sender);
+        Some(receiver)
+    }
+
+    pub(crate) fn cancel_request(&self, client: ClientId, id: i64) {
+        self.completion_waiters.borrow_mut().remove(&id);
+        self.state.lsp.borrow().cancel_request(client, id);
+    }
+
+    /// A response to one of M3b's requests. Called for every window by
+    /// `State::handle_lsp_event`.
+    pub(crate) fn handle_lsp_response(
+        self: &Rc<Self>,
+        client: ClientId,
+        id: i64,
+        result: Option<serde_json::Value>,
+        error: Option<serde_json::Value>,
+    ) {
+        if let Some(sender) = self.completion_waiters.borrow_mut().remove(&id) {
+            let _ = sender.try_send(if error.is_some() { None } else { result });
+            return;
+        }
+        if let Some(sender) = self.resolve_waiters.borrow_mut().remove(&id) {
+            if let Some(result) = result {
+                let _ = sender.try_send(result);
+            }
+            return;
+        }
+        let hover = self.hover_pending.borrow().as_ref().map(|request| {
+            (
+                request.id,
+                request.client,
+                request.token,
+                request.doc.clone(),
+                request.word,
+                request.position,
+            )
+        });
+        if let Some((request_id, request_client, token, doc, word, position)) = hover
+            && request_id == id
+            && request_client == client
+        {
+            self.hover_pending.borrow_mut().take();
+            self.receive_hover(
+                doc,
+                token,
+                word,
+                position,
+                if error.is_some() { None } else { result },
+            );
+            return;
+        }
+        let signature = self.signature_pending.borrow().as_ref().map(|request| {
+            (
+                request.id,
+                request.client,
+                request.doc.clone(),
+                request.position,
+            )
+        });
+        if let Some((request_id, request_client, doc, position)) = signature
+            && request_id == id
+            && request_client == client
+        {
+            self.signature_pending.borrow_mut().take();
+            self.receive_signature(doc, position, if error.is_some() { None } else { result });
+        }
+    }
+
+    // -- accepting an item -------------------------------------------------
+
+    /// Apply one item's edits as one undo step: the main edit (or snippet)
+    /// and every `additionalTextEdit`, with positions in UTF-16.
+    pub(crate) fn accept_completion(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        item: &CompletionItem,
+        default: Range,
+    ) {
+        let edits = requests::item_edits(item, default);
+        crate::log!(
+            "completion",
+            "accepted {:?} (snippet {}, {} additional edit(s))",
+            item.label,
+            edits.snippet,
+            edits.additional.len()
+        );
+        let buffer = tab.buffer();
+        let Some(main_start) = offset_for(&buffer, edits.main.range.start) else {
+            return;
+        };
+        let Some(main_end) = offset_for(&buffer, edits.main.range.end) else {
+            return;
+        };
+        let (main_start, main_end) = (main_start.min(main_end), main_start.max(main_end));
+        let mut before_delta = 0i32;
+        buffer.begin_user_action();
+        // Edits after the main one first, then before, so every range still
+        // names the same text when it is applied.
+        let mut after: Vec<lsp_types::TextEdit> = edits
+            .additional
+            .iter()
+            .filter(|edit| offset_for(&buffer, edit.range.start).is_some_and(|at| at >= main_end))
+            .cloned()
+            .collect();
+        after.sort_by_key(|edit| {
+            std::cmp::Reverse((edit.range.start.line, edit.range.start.character))
+        });
+        for edit in &after {
+            apply_text_edit(&buffer, edit);
+        }
+        let mut before: Vec<lsp_types::TextEdit> = edits
+            .additional
+            .iter()
+            .filter(|edit| offset_for(&buffer, edit.range.start).is_some_and(|at| at <= main_start))
+            .cloned()
+            .collect();
+        before.sort_by_key(|edit| {
+            std::cmp::Reverse((edit.range.start.line, edit.range.start.character))
+        });
+        for edit in &before {
+            before_delta += apply_text_edit(&buffer, edit);
+        }
+        let start_at = main_start + before_delta;
+        let end_at = main_end + before_delta;
+        let (text, snippet) = completion::insertion_text(item);
+        let mut start_iter = buffer.iter_at_offset(start_at.max(0));
+        let mut end_iter = buffer.iter_at_offset(end_at.max(0));
+        if snippet {
+            buffer.delete(&mut start_iter, &mut end_iter);
+            match sourceview5::Snippet::new_parsed(&text) {
+                Ok(snippet) => {
+                    let mut location = buffer.iter_at_offset(start_at.max(0));
+                    tab.view.push_snippet(&snippet, Some(&mut location));
+                    crate::log_verbose!("completion", "accepted a snippet: {:?}", text);
+                }
+                Err(error) => {
+                    let plain = requests::strip_snippet_placeholders(&text);
+                    let mut location = buffer.iter_at_offset(start_at.max(0));
+                    buffer.insert(&mut location, &plain);
+                    crate::log!(
+                        "completion",
+                        "the snippet would not parse ({error}); inserted its plain text"
+                    );
+                }
+            }
+        } else {
+            buffer.delete(&mut start_iter, &mut end_iter);
+            let mut location = buffer.iter_at_offset(start_at.max(0));
+            buffer.insert(&mut location, &text);
+            buffer.place_cursor(&location);
+            crate::log_verbose!("completion", "accepted {:?}", text);
+        }
+        buffer.end_user_action();
+        self.hide_hover();
+        self.hide_signature();
+    }
+
+    // -- hover -------------------------------------------------------------
+
+    fn hover_motion(self: &Rc<Self>, tab: &Rc<Tab>, x: f64, y: f64) {
+        if self.hover.is_visible() && self.hover.is_pointer_inside() {
+            return;
+        }
+        let view = &tab.view;
+        let (x, y) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let Some(iter) = view.iter_at_location(x, y) else {
+            self.hide_hover();
+            return;
+        };
+        let Some((start, end)) = word_bounds(&iter) else {
+            self.hide_hover();
+            return;
+        };
+        let word = (start.offset(), end.offset());
+        if tab.hover_word.borrow().as_ref() == Some(&word) && self.hover.is_visible() {
+            return;
+        }
+        self.hide_hover();
+        *tab.hover_word.borrow_mut() = Some(word);
+        if let Some(timer) = tab.hover_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        let timer = glib::timeout_add_local_once(Duration::from_millis(500), move || {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.hover_timer.borrow_mut().take();
+                if let Some((start, end)) = *tab.hover_word.borrow()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    ui.request_hover(&tab, start, end);
+                }
+            }
+        });
+        *tab.hover_timer.borrow_mut() = Some(timer);
+    }
+
+    fn hover_left(self: &Rc<Self>) {
+        if self.hover.is_visible() && self.hover.is_pointer_inside() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if let Some(ui) = weak.upgrade()
+                && !ui.hover.is_pointer_inside()
+            {
+                ui.hide_hover();
+            }
+        });
+    }
+
+    fn request_hover(self: &Rc<Self>, tab: &Rc<Tab>, start: i32, end: i32) {
+        let (client, uri, features) = {
+            let lsp = tab.lsp.borrow();
+            let Some(client) = lsp.client else {
+                return;
+            };
+            if !lsp.open {
+                return;
+            }
+            let Some(uri) = lsp.uri.clone() else {
+                return;
+            };
+            (client, uri, self.state.lsp.borrow().features(client))
+        };
+        if !features.hover {
+            return;
+        }
+        if let Some(previous) = self.hover_pending.borrow_mut().take() {
+            self.state
+                .lsp
+                .borrow()
+                .cancel_request(previous.client, previous.id);
+        }
+        let buffer = tab.buffer();
+        // Hover at the last character of the word: a position before its first
+        // character is whitespace to a server and returns nothing.
+        let Some(position) = lsp_position(&buffer, end.saturating_sub(1).max(start)) else {
+            return;
+        };
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let token = self.hover_token.get() + 1;
+        self.hover_token.set(token);
+        let Some(id) = self
+            .state
+            .lsp
+            .borrow_mut()
+            .request(client, "textDocument/hover", params)
+        else {
+            return;
+        };
+        *self.hover_pending.borrow_mut() = Some(HoverRequest {
+            client,
+            id,
+            token,
+            doc: Rc::downgrade(&tab.doc),
+            word: (start, end),
+            position,
+        });
+        crate::log_verbose!(
+            "hover",
+            "requested id {id} at {}:{}",
+            position.line,
+            position.character
+        );
+    }
+
+    fn receive_hover(
+        self: &Rc<Self>,
+        doc: Weak<Document>,
+        token: u64,
+        word: (i32, i32),
+        position: Position,
+        result: Option<serde_json::Value>,
+    ) {
+        if token != self.hover_token.get() {
+            return;
+        }
+        let Some(doc) = doc.upgrade() else {
+            return;
+        };
+        let Some(markup) = requests::parse_hover(result.as_ref()) else {
+            if result.is_some() {
+                crate::log_verbose!(
+                    "hover",
+                    "no hover content at {}:{}",
+                    position.line,
+                    position.character
+                );
+            }
+            return;
+        };
+        let pango = doc_markup::pango(self, &markup);
+        let tab = self.tab_for_document(&doc);
+        let Some(tab) = tab else {
+            return;
+        };
+        let (start, end) = word;
+        let diagnostic = {
+            let buffer = doc.buffer();
+            let start_iter = buffer.iter_at_offset(start);
+            let line = start_iter.line().max(0) as u32;
+            let line_start = buffer.iter_at_line(start_iter.line());
+            let start_char = line_start
+                .map(|line_start| {
+                    buffer.text(&line_start, &start_iter, false).chars().count() as u32
+                })
+                .unwrap_or(0);
+            let end_char = start_char
+                + buffer
+                    .text(&start_iter, &buffer.iter_at_offset(end), false)
+                    .chars()
+                    .count() as u32;
+            doc.lsp
+                .borrow()
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    diagnostic.line == line
+                        && diagnostic.start < end_char
+                        && diagnostic.end > start_char
+                })
+                .map(|diagnostic| diagnostic.message.clone())
+        };
+        let markup = match diagnostic {
+            Some(message) => format!(
+                "<b>{}</b>\n\n<span size=\"smaller\">────</span>\n\n{}",
+                gt_core::markdown_pango::escape(&message),
+                pango
+            ),
+            None => pango,
+        };
+        let buffer = doc.buffer();
+        let start_iter = buffer.iter_at_offset(start);
+        let rect = word_rect(&tab.view, &start_iter, &buffer.iter_at_offset(end));
+        self.hover.show(&tab.view, rect, &markup);
+        doc.lsp.borrow_mut().hovering.set(true);
+        crate::log!(
+            "hover",
+            "shown for {:?}",
+            buffer
+                .text(&start_iter, &buffer.iter_at_offset(end), false)
+                .to_string()
+        );
+    }
+
+    fn hide_hover(self: &Rc<Self>) {
+        self.hover.hide();
+        if let Some(pending) = self.hover_pending.borrow_mut().take() {
+            self.state
+                .lsp
+                .borrow()
+                .cancel_request(pending.client, pending.id);
+        }
+        for doc in self.unique_documents() {
+            doc.lsp.borrow_mut().hovering.set(false);
+        }
+    }
+
+    // -- signature help ----------------------------------------------------
+
+    fn signature_typed(self: &Rc<Self>, tab: &Rc<Tab>, ch: char) {
+        if ch == ')' {
+            self.hide_signature();
+            return;
+        }
+        let features = tab
+            .lsp
+            .borrow()
+            .client
+            .map(|client| self.state.lsp.borrow().features(client))
+            .unwrap_or_default();
+        if !features.signature_help {
+            return;
+        }
+        if features.is_signature_trigger(ch) {
+            self.request_signature(Some(ch));
+        }
+    }
+
+    fn request_signature(self: &Rc<Self>, trigger: Option<char>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let (client, uri, features) = {
+            let lsp = tab.lsp.borrow();
+            let Some(client) = lsp.client else {
+                return;
+            };
+            if !lsp.open {
+                return;
+            }
+            let Some(uri) = lsp.uri.clone() else {
+                return;
+            };
+            (client, uri, self.state.lsp.borrow().features(client))
+        };
+        if !features.signature_help {
+            return;
+        }
+        if let Some(previous) = self.signature_pending.borrow_mut().take() {
+            self.state
+                .lsp
+                .borrow()
+                .cancel_request(previous.client, previous.id);
+        }
+        let buffer = tab.buffer();
+        let Some(position) = lsp_position(&buffer, buffer.cursor_position()) else {
+            return;
+        };
+        let context = match trigger {
+            Some(ch) => serde_json::json!({
+                "triggerKind": 2,
+                "triggerCharacter": ch.to_string(),
+                "isRetrigger": self.signature_popover.is_visible(),
+            }),
+            None => serde_json::json!({
+                "triggerKind": 1,
+                "isRetrigger": self.signature_popover.is_visible(),
+            }),
+        };
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+            "context": context,
+        });
+        let Some(id) =
+            self.state
+                .lsp
+                .borrow_mut()
+                .request(client, "textDocument/signatureHelp", params)
+        else {
+            return;
+        };
+        *self.signature_pending.borrow_mut() = Some(SignatureRequest {
+            client,
+            id,
+            doc: Rc::downgrade(&tab.doc),
+            position,
+        });
+        crate::log_verbose!("signature", "requested id {id}");
+    }
+
+    fn receive_signature(
+        self: &Rc<Self>,
+        doc: Weak<Document>,
+        position: Position,
+        result: Option<serde_json::Value>,
+    ) {
+        let Some(doc) = doc.upgrade() else {
+            return;
+        };
+        let help = requests::parse_signature_help(result.as_ref());
+        if result.is_some() && help.as_ref().is_none_or(|help| help.signatures.is_empty()) {
+            crate::log_verbose!(
+                "signature",
+                "no signature at {}:{}",
+                position.line,
+                position.character
+            );
+        }
+        let Some(help) = help else {
+            return;
+        };
+        let Some(tab) = self.tab_for_document(&doc) else {
+            return;
+        };
+        if help.signatures.is_empty() {
+            self.hide_signature();
+            return;
+        }
+        self.signature_index
+            .set(help.active_signature.unwrap_or(0) as usize);
+        *self.signature_help.borrow_mut() = Some(help);
+        *self.signature_tab.borrow_mut() = Some(Rc::downgrade(&tab));
+        self.render_signature();
+        crate::log!(
+            "signature",
+            "shown {} overload(s), parameter {:?}",
+            self.signature_help
+                .borrow()
+                .as_ref()
+                .map(|help| help.signatures.len())
+                .unwrap_or(0),
+            self.signature_help
+                .borrow()
+                .as_ref()
+                .and_then(|help| requests::active_signature(help)
+                    .and_then(|signature| requests::active_parameter(help, signature)))
+        );
+    }
+
+    fn render_signature(self: &Rc<Self>) {
+        let Some(tab) = self.signature_tab.borrow().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let help = self.signature_help.borrow().clone();
+        let Some(help) = help else {
+            return;
+        };
+        if help.signatures.is_empty() {
+            return;
+        }
+        let index = self.signature_index.get().min(help.signatures.len() - 1);
+        self.signature_index.set(index);
+        let signature = &help.signatures[index];
+        let mut markup = match requests::active_parameter(&help, signature)
+            .and_then(|active| signature.parameters.as_ref()?.get(active as usize))
+            .and_then(|parameter| requests::signature_parts(&signature.label, parameter))
+        {
+            Some(parts) => format!(
+                "{}<b>{}</b>{}",
+                gt_core::markdown_pango::escape(&parts.before),
+                gt_core::markdown_pango::escape(&parts.parameter),
+                gt_core::markdown_pango::escape(&parts.after)
+            ),
+            None => gt_core::markdown_pango::escape(&signature.label),
+        };
+        if let Some(documentation) = signature.documentation.as_ref() {
+            let documentation =
+                doc_markup::pango(self, &requests::documentation_markup(documentation));
+            if !documentation.is_empty() {
+                markup.push_str("\n\n");
+                markup.push_str(&documentation);
+            }
+        }
+        let footer = format!("{} of {}", index + 1, help.signatures.len());
+        let buffer = tab.buffer();
+        let iter = buffer.iter_at_offset(buffer.cursor_position());
+        let rect = line_rect(&tab.view, &iter);
+        self.signature_popover
+            .show(&tab.view, rect, &markup, &footer);
+    }
+
+    fn cycle_signature(self: &Rc<Self>, delta: i32) {
+        let count = self
+            .signature_help
+            .borrow()
+            .as_ref()
+            .map(|help| help.signatures.len())
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let current = self.signature_index.get() as i32;
+        let next = (current + delta).rem_euclid(count as i32) as usize;
+        self.signature_index.set(next);
+        self.render_signature();
+    }
+
+    fn signature_cursor_moved(self: &Rc<Self>) {
+        if !self.signature_popover.is_visible() {
+            return;
+        }
+        let Some(tab) = self.signature_tab.borrow().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let buffer = tab.buffer();
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        if !call_open(&text, buffer.cursor_position() as usize) {
+            self.hide_signature();
+        }
+    }
+
+    fn hide_signature(self: &Rc<Self>) {
+        self.signature_popover.hide();
+        if let Some(pending) = self.signature_pending.borrow_mut().take() {
+            self.state
+                .lsp
+                .borrow()
+                .cancel_request(pending.client, pending.id);
+        }
+    }
+
+    fn tab_for_document(&self, doc: &Rc<Document>) -> Option<Rc<Tab>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|tab| Rc::ptr_eq(&tab.doc, doc))
+            .cloned()
+    }
+
     /// Append one buffer edit and start the short debounce. The signals fire
     /// before GtkTextBuffer changes the text, so the edit's range is already in
     /// the pre-edit coordinates LSP wants.
@@ -6689,6 +7651,14 @@ impl EditorWindow {
                     }
                 }
             }
+            ServerEvent::Response {
+                client,
+                id,
+                result,
+                error,
+            } => {
+                self.handle_lsp_response(*client, *id, result.clone(), error.clone());
+            }
             ServerEvent::Traffic { .. }
             | ServerEvent::Stderr { .. }
             | ServerEvent::LogMessage { .. } => {}
@@ -7202,6 +8172,123 @@ fn language_for(
     sourceview5::LanguageManager::default().guess_language(filename, content_type)
 }
 
+/// The character offset of an LSP position in `buffer`.
+fn offset_for(buffer: &sourceview5::Buffer, position: lsp_types::Position) -> Option<i32> {
+    let line = position.line as i32;
+    let start = buffer.iter_at_line(line)?;
+    let end = buffer
+        .iter_at_line(line + 1)
+        .unwrap_or_else(|| buffer.end_iter());
+    let text = buffer.text(&start, &end, false);
+    let characters = lsp::position::utf16_to_char(&text, position.character);
+    Some(start.offset() + characters as i32)
+}
+
+/// One LSP position for a character offset.
+fn lsp_position(buffer: &sourceview5::Buffer, offset: i32) -> Option<Position> {
+    let iter = buffer.iter_at_offset(offset);
+    let line = iter.line().max(0);
+    let line_start = buffer.iter_at_line(line)?;
+    let prefix = buffer.text(&line_start, &iter, false);
+    Some(Position::new(
+        line as u32,
+        prefix.encode_utf16().count() as u32,
+    ))
+}
+
+/// Apply one plain text edit, returning the character delta it added.
+fn apply_text_edit(buffer: &sourceview5::Buffer, edit: &lsp_types::TextEdit) -> i32 {
+    let Some(start) = offset_for(buffer, edit.range.start) else {
+        return 0;
+    };
+    let Some(end) = offset_for(buffer, edit.range.end) else {
+        return 0;
+    };
+    let start = start.min(end).max(0);
+    let end = end.max(start).min(buffer.char_count());
+    let mut start_iter = buffer.iter_at_offset(start);
+    let mut end_iter = buffer.iter_at_offset(end);
+    buffer.delete(&mut start_iter, &mut end_iter);
+    let mut location = buffer.iter_at_offset(start);
+    buffer.insert(&mut location, &edit.new_text);
+    edit.new_text.chars().count() as i32 - (end - start)
+}
+
+/// The word around `iter`, or `None` on whitespace and punctuation.
+fn word_bounds(iter: &gtk::TextIter) -> Option<(gtk::TextIter, gtk::TextIter)> {
+    let mut probe = *iter;
+    if !probe.inside_word() {
+        // A cursor sits at the end boundary of the word it just typed.
+        if !probe.backward_char() || !probe.inside_word() {
+            return None;
+        }
+    }
+    let iter = &probe;
+    let mut start = *iter;
+    while !start.starts_word() {
+        if !start.backward_char() {
+            break;
+        }
+    }
+    let mut end = *iter;
+    while !end.ends_word() {
+        if !end.forward_char() {
+            break;
+        }
+    }
+    (end.offset() > start.offset()).then_some((start, end))
+}
+
+/// The rectangle a word covers in a view's widget coordinates.
+fn word_rect(
+    view: &sourceview5::View,
+    start: &gtk::TextIter,
+    end: &gtk::TextIter,
+) -> gdk::Rectangle {
+    let start_rect = view.iter_location(start);
+    let end_rect = view.iter_location(end);
+    let (_, height) = view.line_yrange(start);
+    gdk::Rectangle::new(
+        start_rect.x(),
+        start_rect.y(),
+        (end_rect.x() - start_rect.x()).max(1),
+        height.max(1),
+    )
+}
+
+/// The rectangle of the cursor's line, used to point the signature popover
+/// above it.
+fn line_rect(view: &sourceview5::View, iter: &gtk::TextIter) -> gdk::Rectangle {
+    let rect = view.iter_location(iter);
+    let (_, height) = view.line_yrange(iter);
+    gdk::Rectangle::new(rect.x(), rect.y(), 1, height.max(1))
+}
+
+/// Whether the cursor at `offset` is still inside a call: an unmatched `(`
+/// before it, with no intervening `)`.
+fn call_open(text: &str, offset: usize) -> bool {
+    let mut depth = 0usize;
+    for ch in text
+        .chars()
+        .take(offset)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7652,5 +8739,137 @@ mod tests {
 
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);
+    }
+}
+
+#[cfg(test)]
+mod m3b_tests {
+    use super::*;
+    use lsp_types::{CompletionItem, InsertTextFormat, TextEdit as LspTextEdit};
+
+    fn window_with_text(text: &str) -> (Rc<EditorWindow>, Rc<Tab>) {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.Test.M3b")
+            .build();
+        let state = State::new(&application);
+        let _ = state.take_recovery();
+        let ui = EditorWindow::new(&state, &application);
+        let tab = ui.current_tab().expect("an initial untitled tab");
+        tab.buffer.set_text(text);
+        (ui, tab)
+    }
+
+    #[gtk::test]
+    fn accepting_an_item_is_one_undo_step_with_its_extra_edits() {
+        let (ui, tab) = window_with_text("pri\n");
+        let item = CompletionItem {
+            label: "print".to_string(),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(LspTextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 0),
+                    lsp_types::Position::new(0, 3),
+                ),
+                new_text: "print".to_string(),
+            })),
+            additional_text_edits: Some(vec![LspTextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 0),
+                    lsp_types::Position::new(0, 0),
+                ),
+                new_text: "use x;\n".to_string(),
+            }]),
+            ..CompletionItem::default()
+        };
+        ui.accept_completion(
+            &tab,
+            &item,
+            lsp_types::Range::new(
+                lsp_types::Position::new(0, 0),
+                lsp_types::Position::new(0, 3),
+            ),
+        );
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        assert_eq!(text, "use x;\nprint\n");
+        assert!(tab.buffer.can_undo());
+        tab.buffer.undo();
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        assert_eq!(text, "pri\n", "one undo takes back both edits");
+        ui.gtk_window().destroy();
+    }
+
+    #[gtk::test]
+    fn an_edit_after_the_cursor_uses_utf16_columns() {
+        let (ui, tab) = window_with_text("😀 ERR\n");
+        let item = CompletionItem {
+            label: "OK".to_string(),
+            text_edit: Some(lsp_types::CompletionTextEdit::Edit(LspTextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 3),
+                    lsp_types::Position::new(0, 6),
+                ),
+                new_text: "OK".to_string(),
+            })),
+            ..CompletionItem::default()
+        };
+        ui.accept_completion(
+            &tab,
+            &item,
+            lsp_types::Range::new(
+                lsp_types::Position::new(0, 3),
+                lsp_types::Position::new(0, 6),
+            ),
+        );
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        assert_eq!(text, "😀 OK\n");
+        ui.gtk_window().destroy();
+    }
+
+    #[gtk::test]
+    fn a_snippet_is_inserted_without_its_placeholders() {
+        let (ui, tab) = window_with_text("");
+        let item = CompletionItem {
+            label: "fn".to_string(),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            insert_text: Some("fn ${1:name}(${2:arg}) {\n\t$0\n}".to_string()),
+            ..CompletionItem::default()
+        };
+        ui.accept_completion(
+            &tab,
+            &item,
+            lsp_types::Range::new(
+                lsp_types::Position::new(0, 0),
+                lsp_types::Position::new(0, 0),
+            ),
+        );
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        assert!(text.contains("fn name(arg) {"), "{text:?}");
+        assert!(!text.contains("${1"), "{text:?}");
+        ui.gtk_window().destroy();
+    }
+
+    #[gtk::test]
+    fn hostile_hover_markdown_is_escaped_for_pango() {
+        let (ui, _tab) = window_with_text("");
+        let markup = gt_core::lsp::Markup::Markdown(
+            "**bold** <b>hostile</b> & <script>x</script>".to_string(),
+        );
+        let pango = doc_markup::pango(&ui, &markup);
+        assert!(pango.contains("<b>bold</b>"), "{pango}");
+        assert!(pango.contains("&lt;b&gt;hostile&lt;/b&gt;"), "{pango}");
+        assert!(!pango.contains("<b>hostile"), "{pango}");
+        assert!(pango.contains("&amp;"), "{pango}");
+        ui.gtk_window().destroy();
     }
 }

@@ -7,14 +7,18 @@
 //! positions) and nothing else; M3b–M3d add their capabilities as they land.
 
 pub mod client;
+pub mod features;
 pub mod frame;
 pub mod position;
+pub mod requests;
 pub mod servers;
 pub mod sync;
 
 pub use client::{
     Backoff, ClientId, ClientState, LspManager, ServerEvent, ServerKey, ServerSpec, SyncKind,
 };
+pub use features::ServerFeatures;
+pub use requests::Markup;
 pub use sync::TextEdit;
 
 use std::path::Path;

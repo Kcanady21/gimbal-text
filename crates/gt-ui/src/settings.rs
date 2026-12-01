@@ -120,6 +120,14 @@ pub fn show_on(ui: &Rc<EditorWindow>, start: Option<&str>) -> adw::Dialog {
         "view.trim-trailing-spaces",
     ));
     editor.box_.append(&final_newline_row(ui));
+    editor.box_.append(&section_label("Completion"));
+    editor.box_.append(&completion_trigger_row(ui));
+    editor.box_.append(&switch_row(
+        ui,
+        "Word Completion",
+        |config| config.word_completion,
+        "editor.word-completion",
+    ));
     editor.box_.append(&section_label("Language Servers"));
     editor.box_.append(&lsp_rows(ui, scale));
     editor.box_.append(&note(
@@ -388,6 +396,18 @@ fn switch_row(
         });
     }
     row(label, &switch)
+}
+
+/// Off or As You Type: whether typing schedules the completion popup.
+fn completion_trigger_row(ui: &Rc<EditorWindow>) -> gtk::Box {
+    let current = ui.state().config().completion_trigger.clone();
+    let segmented = segments(
+        ui,
+        &[("off", "Off"), ("as-you-type", "As You Type")],
+        &current,
+        |value| Invocation::new("editor.completion-trigger").arg("trigger", value.to_string()),
+    );
+    row("Completion", &segmented)
 }
 
 /// Word wrap's three-way choice.

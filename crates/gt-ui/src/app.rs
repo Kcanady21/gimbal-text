@@ -295,6 +295,13 @@ impl State {
             ServerEvent::LogMessage { name, message, .. } => {
                 crate::log_verbose!("lsp", "{name}: {message}")
             }
+            ServerEvent::Response { id, error, .. } => {
+                if error.is_some() {
+                    crate::log_verbose!("lsp", "response id {id} is an error");
+                } else {
+                    crate::log_verbose!("lsp", "response id {id}");
+                }
+            }
         }
         for window in self.window_list() {
             window.handle_lsp_event(&event);
@@ -2037,6 +2044,34 @@ impl State {
             }
             "view.word-wrap" => self.cycle_word_wrap(),
             "view.vim-mode" => self.toggle_vim_mode(),
+            "editor.word-completion" => {
+                self.toggle_bool("word_completion", |config| &mut config.word_completion)
+            }
+            "editor.completion-trigger" => {
+                let Some(ArgValue::Text(trigger)) = invocation.get("trigger") else {
+                    crate::log!(
+                        "command",
+                        "{caller}: editor.completion-trigger has no trigger"
+                    );
+                    return;
+                };
+                let trigger = trigger.clone();
+                self.config.borrow_mut().completion_trigger = trigger.clone();
+                self.with_path(|path| config::write_string(path, "completion_trigger", &trigger));
+                self.apply_editor_options();
+            }
+            "editor.complete" | "editor.signature-help" | "lsp.hover" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "editor.complete" => window.show_completion(),
+                    "editor.signature-help" => window.show_signature_help(),
+                    "lsp.hover" => window.hover_at_cursor(),
+                    _ => {}
+                }
+            }
             "view.color-scheme" => {
                 let Some(ArgValue::Text(scheme)) = invocation.get("scheme") else {
                     crate::log!("command", "{caller}: view.color-scheme has no scheme");

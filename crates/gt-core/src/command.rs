@@ -706,6 +706,35 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "editor.complete",
+        summary: "Ask the language server for completions at the cursor.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.signature-help",
+        summary: "Ask the language server for the call's signature.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.word-completion",
+        summary: "Offer words from the open documents in the completion list.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.completion-trigger",
+        summary: "Choose when typing opens the completion list.",
+        args: &[ArgSpec {
+            name: "trigger",
+            kind: ArgKind::Choice(crate::config::COMPLETION_TRIGGERS),
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "lsp.hover",
+        summary: "Show the language server's hover information at the cursor.",
+        args: &[],
+    },
+    CommandSpec {
         name: "lsp.next-diagnostic",
         summary: "Move to the next diagnostic in the focused file.",
         args: &[],

@@ -67,6 +67,11 @@ pub const READING_THEME: &str = "theme";
 pub const READING_GRAY: &str = "gray";
 pub const READING_PAPER: &str = "paper";
 pub const READING_COLORS: &[&str] = &[READING_THEME, READING_GRAY, READING_PAPER];
+/// The completion trigger choices, in Settings order.
+pub const COMPLETION_TRIGGERS: &[&str] = &["off", "as-you-type"];
+pub const DEFAULT_COMPLETION_TRIGGER: &str = "as-you-type";
+pub const DEFAULT_COMPLETION_DELAY: i64 = 150;
+pub const MAX_COMPLETION_DELAY: i64 = 2000;
 pub const DEFAULT_READING_COLORS: &str = READING_THEME;
 
 /// A `[spelling_files]` entry that turns spell check off for one file type.
@@ -115,6 +120,8 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
         &["<Control>minus", "<Control>KP_Subtract"],
     ),
     ("view.text-zoom-reset", &["<Control>0"]),
+    ("editor.complete", &["<Control>space"]),
+    ("editor.signature-help", &["<Control><Shift>space"]),
     ("split.focus-left", &["<Control><Alt>Left"]),
     ("split.focus-right", &["<Control><Alt>Right"]),
     ("split.focus-up", &["<Control><Alt>Up"]),
@@ -194,6 +201,12 @@ pub struct Config {
     pub spelling_files: BTreeMap<String, String>,
     /// Command name → GTK accelerator strings. Empty means the defaults.
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// `off` or `as-you-type`: whether typing schedules the completion popup.
+    pub completion_trigger: String,
+    /// The as-you-type pause before the completion popup opens, in ms.
+    pub completion_delay: i64,
+    /// Offer words from the open documents below the server's completions.
+    pub word_completion: bool,
     /// Whether the project sidebar starts expanded.
     pub sidebar_visible: bool,
     /// The saved sidebar width in design pixels, before the scale setting.
@@ -256,6 +269,9 @@ impl Default for Config {
             spelling_language: String::new(),
             spelling_files: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            completion_trigger: DEFAULT_COMPLETION_TRIGGER.to_string(),
+            completion_delay: DEFAULT_COMPLETION_DELAY,
+            word_completion: true,
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             show_ignored: false,
@@ -489,6 +505,28 @@ pub fn parse(text: &str) -> Loaded {
                 );
             }
             "shortcuts" => shortcuts(item, &mut loaded.config.shortcuts, &mut loaded.warnings),
+            "completion_trigger" => {
+                loaded.config.completion_trigger = one_of(
+                    key,
+                    item,
+                    COMPLETION_TRIGGERS,
+                    DEFAULT_COMPLETION_TRIGGER,
+                    &mut loaded.warnings,
+                );
+            }
+            "completion_delay" => {
+                loaded.config.completion_delay = number(
+                    key,
+                    item,
+                    0.0,
+                    MAX_COMPLETION_DELAY as f64,
+                    DEFAULT_COMPLETION_DELAY as f64,
+                    &mut loaded.warnings,
+                ) as i64;
+            }
+            "word_completion" => {
+                loaded.config.word_completion = boolean(key, item, true, &mut loaded.warnings);
+            }
             "sidebar_visible" => {
                 loaded.config.sidebar_visible = boolean(key, item, true, &mut loaded.warnings);
             }

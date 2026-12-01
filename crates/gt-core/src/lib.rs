@@ -20,6 +20,7 @@ pub mod format;
 pub mod ignored;
 pub mod lsp;
 pub mod markdown;
+pub mod markdown_pango;
 pub mod paths;
 pub mod project;
 pub mod quick_open;

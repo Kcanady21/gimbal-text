@@ -24,6 +24,7 @@ use lsp_types::{
 };
 use serde_json::{Value, json};
 
+use super::features::ServerFeatures;
 use super::frame;
 use super::sync::TextEdit;
 use super::{file_uri, server_name};
@@ -32,6 +33,9 @@ pub type ClientId = u64;
 
 const INITIALIZE_ID: i64 = 1;
 const SHUTDOWN_ID: i64 = 2;
+/// The client's own ids end at 2; every UI request starts here, so a response
+/// can be told apart from initialize and shutdown without a table.
+const FIRST_REQUEST_ID: i64 = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// One server's identity: a language and the folder it roots at.
@@ -121,6 +125,7 @@ pub enum ServerEvent {
         name: String,
         sync: SyncKind,
         save_include_text: bool,
+        features: ServerFeatures,
     },
     Diagnostics {
         client: ClientId,
@@ -164,6 +169,14 @@ pub enum ServerEvent {
         name: String,
         message: String,
     },
+    /// A response to a request the UI sent (completion, hover, signature
+    /// help, resolve). `result` is `None` when the server sent an error.
+    Response {
+        client: ClientId,
+        id: i64,
+        result: Option<Value>,
+        error: Option<Value>,
+    },
 }
 
 enum Control {
@@ -184,6 +197,7 @@ pub struct LspManager {
     names: HashMap<ClientId, String>,
     keys: HashMap<ClientId, ServerKey>,
     sync: HashMap<ClientId, (SyncKind, bool)>,
+    features: HashMap<ClientId, ServerFeatures>,
     /// Per client: URI → how many windows have the document open.
     open: HashMap<ClientId, HashMap<String, usize>>,
     /// Per client generation: URIs already sent `didOpen` to this process.
@@ -191,6 +205,7 @@ pub struct LspManager {
     events: Sender<ServerEvent>,
     receiver: Receiver<ServerEvent>,
     next_id: ClientId,
+    next_request_id: i64,
     backoff: Backoff,
 }
 
@@ -213,11 +228,13 @@ impl LspManager {
             names: HashMap::new(),
             keys: HashMap::new(),
             sync: HashMap::new(),
+            features: HashMap::new(),
             open: HashMap::new(),
             sent: HashMap::new(),
             events,
             receiver,
             next_id: 1,
+            next_request_id: FIRST_REQUEST_ID,
             backoff,
         }
     }
@@ -292,10 +309,12 @@ impl LspManager {
                 client,
                 sync,
                 save_include_text,
+                features,
                 ..
             } => {
                 self.states.insert(*client, ClientState::Ready);
                 self.sync.insert(*client, (*sync, *save_include_text));
+                self.features.insert(*client, features.clone());
             }
             ServerEvent::Stopped { client, .. } => {
                 self.states.insert(*client, ClientState::Stopped);
@@ -333,6 +352,11 @@ impl LspManager {
 
     pub fn name(&self, client: ClientId) -> Option<&str> {
         self.names.get(&client).map(String::as_str)
+    }
+
+    /// What the server advertised at `Ready`; empty before that.
+    pub fn features(&self, client: ClientId) -> ServerFeatures {
+        self.features.get(&client).cloned().unwrap_or_default()
     }
 
     pub fn key(&self, client: ClientId) -> Option<&ServerKey> {
@@ -418,9 +442,25 @@ impl LspManager {
         self.notify(client, "textDocument/didSave", params);
     }
 
+    /// Send one request and return its JSON-RPC id. The response arrives as
+    /// [`ServerEvent::Response`]; the UI keeps the id to match it.
+    pub fn request(&mut self, client: ClientId, method: &str, params: Value) -> Option<i64> {
+        if !self.clients.values().any(|handle| handle.id == client) {
+            return None;
+        }
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send(client, &message.to_string());
+        Some(id)
+    }
+
     /// `$/cancelRequest` for a request the UI may later have outstanding.
-    /// M3a's only requests are the client's own initialize and shutdown, but
-    /// the transport covers the notification for M3b.
     pub fn cancel_request(&self, client: ClientId, id: i64) {
         self.notify(client, "$/cancelRequest", json!({ "id": id }));
     }
@@ -860,6 +900,7 @@ fn handle_incoming(
             Some(result) => match serde_json::from_value::<InitializeResult>(result) {
                 Ok(result) => {
                     let (sync, save_include_text) = capabilities(&result.capabilities);
+                    let features = ServerFeatures::from_capabilities(&result.capabilities);
                     let initialized = json!({
                         "jsonrpc": "2.0",
                         "method": "initialized",
@@ -872,6 +913,7 @@ fn handle_incoming(
                         name: name.to_string(),
                         sync,
                         save_include_text,
+                        features,
                     });
                 }
                 Err(error) => {
@@ -899,6 +941,13 @@ fn handle_incoming(
     } else if response_id == SHUTDOWN_ID {
         let exit = json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
         let _ = outgoing.try_send(frame::encode(&exit.to_string()));
+    } else if response_id >= FIRST_REQUEST_ID {
+        let _ = events.try_send(ServerEvent::Response {
+            client: id,
+            id: response_id,
+            result: value.get("result").cloned(),
+            error: value.get("error").cloned(),
+        });
     }
 }
 
@@ -950,7 +999,28 @@ fn initialize_message(spec: &ServerSpec) -> String {
                     "willSave": false,
                     "willSaveWaitUntil": false,
                     "didSave": true,
-                }
+                },
+                "completion": {
+                    "dynamicRegistration": false,
+                    "snippetSupport": true,
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "resolveSupport": { "properties": ["documentation", "detail"] },
+                    "insertReplaceSupport": true,
+                    "contextSupport": true,
+                },
+                "hover": {
+                    "dynamicRegistration": false,
+                    "contentFormat": ["markdown", "plaintext"],
+                },
+                "signatureHelp": {
+                    "dynamicRegistration": false,
+                    "contextSupport": true,
+                    "signatureInformation": {
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "parameterInformation": { "labelOffsetSupport": true },
+                        "activeParameterSupport": true,
+                    },
+                },
             },
             "workspace": {
                 "workspaceFolders": true,

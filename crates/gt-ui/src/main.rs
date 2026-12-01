@@ -2,9 +2,12 @@
 //! Gimbal Text: the GTK4 + libadwaita front end.
 
 mod app;
+mod completion;
 mod diagnostics;
+mod doc_markup;
 mod find;
 mod header;
+mod hover;
 mod log;
 mod look;
 mod platform;
@@ -16,6 +19,7 @@ mod settings;
 mod shortcuts;
 mod sidebar;
 mod sidebar_layout;
+mod signature;
 mod spell;
 mod split;
 mod title_bar;

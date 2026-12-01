@@ -234,3 +234,148 @@ fn a_full_sync_server_gets_the_whole_text() {
     });
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn completion_hover_signature_resolve_and_cancel_flow() {
+    use gt_core::lsp::requests;
+    use serde_json::json;
+
+    let root = scratch("m3b");
+    let mut manager = LspManager::with_backoff(Backoff::default());
+    let receiver = manager.receiver();
+    let id = manager.ensure(spec(&root, &[]));
+    let ServerEvent::Ready { features, .. } = wait_for(&mut manager, &receiver, "Ready", |event| {
+        matches!(event, ServerEvent::Ready { .. })
+    }) else {
+        unreachable!()
+    };
+    assert!(features.completion);
+    assert!(features.completion_resolve);
+    assert!(features.hover);
+    assert!(features.signature_help);
+    assert_eq!(features.completion_triggers, [".", ":", "("]);
+    assert_eq!(manager.features(id), features);
+
+    let uri = "file:///tmp/gimbal-text-lsp-fake/m3b.rs";
+    manager.did_open(id, uri, "rust", 1, "fn main() {\n    fake_call(1, \n}\n");
+    let position = json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": 1, "character": 16 },
+    });
+
+    // Completion.
+    let request_id = manager
+        .request(id, "textDocument/completion", position.clone())
+        .expect("a live client takes requests");
+    let event = wait_for(
+        &mut manager,
+        &receiver,
+        "the completion response",
+        |event| matches!(event, ServerEvent::Response { id: response, .. } if *response == request_id),
+    );
+    let ServerEvent::Response { result, error, .. } = event else {
+        unreachable!()
+    };
+    assert!(error.is_none());
+    let completions = requests::parse_completions(result.as_ref());
+    assert_eq!(completions.items.len(), 4);
+    assert!(!completions.incomplete);
+    assert!(
+        completions
+            .items
+            .iter()
+            .any(|item| item.label == "fake_snippet")
+    );
+    let import = completions
+        .items
+        .iter()
+        .find(|item| item.label == "fake_import")
+        .expect("the import item");
+    assert!(import.additional_text_edits.is_some());
+
+    // Resolve the first item.
+    let item = serde_json::to_value(&completions.items[0]).unwrap();
+    let resolve_id = manager
+        .request(id, "completionItem/resolve", item)
+        .expect("a live client takes requests");
+    let event = wait_for(
+        &mut manager,
+        &receiver,
+        "the resolve response",
+        |event| matches!(event, ServerEvent::Response { id: response, .. } if *response == resolve_id),
+    );
+    let ServerEvent::Response { result, .. } = event else {
+        unreachable!()
+    };
+    let resolved = result.expect("a result");
+    assert!(
+        resolved["documentation"].is_object(),
+        "resolve adds docs: {resolved}"
+    );
+
+    // Hover over `fake_call`.
+    let hover_position = json!({
+        "textDocument": { "uri": uri },
+        "position": { "line": 1, "character": 6 },
+    });
+    let hover_id = manager
+        .request(id, "textDocument/hover", hover_position)
+        .expect("a live client takes requests");
+    let event = wait_for(
+        &mut manager,
+        &receiver,
+        "the hover response",
+        |event| matches!(event, ServerEvent::Response { id: response, .. } if *response == hover_id),
+    );
+    let ServerEvent::Response { result, .. } = event else {
+        unreachable!()
+    };
+    let hover = requests::parse_hover(result.as_ref()).expect("hover content");
+    assert!(hover.text().contains("<b>hostile</b>"), "{}", hover.text());
+    assert!(hover.is_markdown());
+
+    // Signature help after one comma.
+    let signature_id = manager
+        .request(id, "textDocument/signatureHelp", position)
+        .expect("a live client takes requests");
+    let event = wait_for(
+        &mut manager,
+        &receiver,
+        "the signature response",
+        |event| matches!(event, ServerEvent::Response { id: response, .. } if *response == signature_id),
+    );
+    let ServerEvent::Response { result, .. } = event else {
+        unreachable!()
+    };
+    let help = requests::parse_signature_help(result.as_ref()).expect("signature help");
+    assert_eq!(help.signatures.len(), 2);
+    assert_eq!(help.active_parameter, Some(1));
+    let signature = requests::active_signature(&help).expect("an active signature");
+    let parameter = &signature.parameters.as_ref().expect("parameters")[1];
+    let parts =
+        requests::signature_parts(&signature.label, parameter).expect("the second parameter");
+    assert_eq!(parts.parameter, "count: i32");
+
+    // Cancelling a request reaches the server.
+    let cancelled = manager
+        .request(
+            id,
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 6 },
+            }),
+        )
+        .expect("a live client takes requests");
+    manager.cancel_request(id, cancelled);
+    wait_for(&mut manager, &receiver, "the cancellation", |event| {
+        matches!(event, ServerEvent::Stderr { line, .. }
+                if line.contains("fake: cancel") && line.contains(&cancelled.to_string()))
+    });
+
+    manager.stop_all();
+    wait_for(&mut manager, &receiver, "Stopped", |event| {
+        matches!(event, ServerEvent::Stopped { .. })
+    });
+    let _ = std::fs::remove_dir_all(root);
+}

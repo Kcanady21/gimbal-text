@@ -20,6 +20,15 @@ const CAPABILITIES: &str = r#"{
     "openClose": true,
     "change": 2,
     "save": { "includeText": true }
+  },
+  "completionProvider": {
+    "resolveProvider": true,
+    "triggerCharacters": [".", ":", "("]
+  },
+  "hoverProvider": true,
+  "signatureHelpProvider": {
+    "triggerCharacters": ["(", ","],
+    "retriggerCharacters": [","]
   }
 }"#;
 
@@ -149,6 +158,70 @@ fn main() {
                         publish(&mut output, &mut options, &uri, doc);
                     }
                 }
+                "textDocument/completion" => {
+                    let items = completion_items(&params);
+                    let incomplete = completion_is_incomplete(&params, &docs);
+                    log(
+                        &mut options,
+                        &format!(
+                            "fake: completion {} item(s), incomplete {incomplete}",
+                            items.len()
+                        ),
+                    );
+                    reply(
+                        &mut output,
+                        &mut options,
+                        id,
+                        json!({ "isIncomplete": incomplete, "items": items }),
+                    );
+                }
+                "completionItem/resolve" => {
+                    let mut item = params.clone();
+                    let label = text_of(&item, "label").to_string();
+                    item["detail"] = json!(format!("resolved detail for {label}"));
+                    item["documentation"] = json!({
+                        "kind": "markdown",
+                        "value": format!(
+                            "Resolved **docs** for `{label}`.\n\nA list:\n\n- one\n- two"
+                        ),
+                    });
+                    log(&mut options, &format!("fake: resolve {label}"));
+                    reply(&mut output, &mut options, id, item);
+                }
+                "textDocument/hover" => {
+                    let (line, character) = position_of(&params);
+                    let range = word_range(&docs, &params, line, character);
+                    let text = "**fake hover** with `<b>hostile</b> & <script>x</script>` markup";
+                    log(&mut options, &format!("fake: hover at {line}:{character}"));
+                    reply(
+                        &mut output,
+                        &mut options,
+                        id,
+                        json!({
+                            "contents": { "kind": "markdown", "value": text },
+                            "range": range,
+                        }),
+                    );
+                }
+                "textDocument/signatureHelp" => {
+                    let (line, character) = position_of(&params);
+                    let active = active_comma(&docs, &params, line, character);
+                    let help = signature_help(active);
+                    log(
+                        &mut options,
+                        &format!("fake: signature help at {line}:{character}, parameter {active}"),
+                    );
+                    reply(&mut output, &mut options, id, help);
+                }
+                "$/cancelRequest" => {
+                    log(
+                        &mut options,
+                        &format!(
+                            "fake: cancel {}",
+                            params.get("id").cloned().unwrap_or(Value::Null)
+                        ),
+                    );
+                }
                 "textDocument/didClose" => {
                     if let Some(document) = params.get("textDocument") {
                         let uri = text_of(document, "uri");
@@ -195,6 +268,215 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// The word up to the completion position: the label prefix a plain editor
+/// would insert over.
+fn completion_word(docs: &HashMap<String, Doc>, params: &Value) -> String {
+    let (line, character) = position_of(params);
+    let Some(doc) = document_for(docs, params) else {
+        return String::new();
+    };
+    let Some(text) = line_text(&doc.text, line) else {
+        return String::new();
+    };
+    let end = utf16_to_byte(text, character);
+    let before = &text[..end.min(text.len())];
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+        .map(|(index, _)| index)
+        .last()
+        .unwrap_or(before.len());
+    before[start..].to_string()
+}
+
+fn completion_items(params: &Value) -> Vec<Value> {
+    let word = text_of(params, "word").to_string();
+    let trigger = params
+        .get("context")
+        .and_then(|context| context.get("triggerCharacter"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut items = vec![
+        json!({
+            "label": "fake_fn",
+            "kind": 3,
+            "detail": "fn fake_fn() -> i32",
+            "sortText": "1",
+        }),
+        json!({
+            "label": "fake_word",
+            "kind": 6,
+            "detail": "let fake_word: &str",
+            "sortText": "2",
+        }),
+        json!({
+            "label": "fake_snippet",
+            "kind": 15,
+            "detail": "a snippet",
+            "insertTextFormat": 2,
+            "insertText": "fn ${1:name}(${2:arg}: ${3:i32}) {\n\t$0\n}",
+            "sortText": "3",
+        }),
+        json!({
+            "label": "fake_import",
+            "kind": 9,
+            "detail": "adds a use line",
+            "additionalTextEdits": [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 0 },
+                },
+                "newText": "use fake::Thing;\n",
+            }],
+            "sortText": "4",
+        }),
+    ];
+    if !word.is_empty() || !trigger.is_empty() {
+        items.retain(|item| {
+            let label = text_of(item, "label");
+            trigger == "."
+                || trigger == ":"
+                || trigger == "("
+                || label.starts_with(&word)
+                || word.is_empty()
+        });
+    }
+    items
+}
+
+fn completion_is_incomplete(params: &Value, docs: &HashMap<String, Doc>) -> bool {
+    // Typing "in" asks for one more round, so a test can see the re-request.
+    completion_word(docs, params).starts_with("in")
+}
+
+fn signature_help(active: u32) -> Value {
+    json!({
+        "signatures": [
+            {
+                "label": "fake_call(name: &str, count: i32)",
+                "documentation": { "kind": "markdown", "value": "The **first** overload." },
+                "parameters": [
+                    { "label": [10, 20], "documentation": { "kind": "markdown", "value": "the name" } },
+                    { "label": [22, 32], "documentation": { "kind": "markdown", "value": "how many" } },
+                ],
+            },
+            {
+                "label": "fake_call(你好: String)",
+                "documentation": { "kind": "markdown", "value": "The **second** overload." },
+                "parameters": [
+                    { "label": [10, 20], "documentation": { "kind": "markdown", "value": "你好 is one parameter" } },
+                ],
+            },
+        ],
+        "activeSignature": 0,
+        "activeParameter": active,
+    })
+}
+
+fn active_comma(docs: &HashMap<String, Doc>, params: &Value, line: u32, character: u32) -> u32 {
+    let Some(doc) = document_for(docs, params) else {
+        return 0;
+    };
+    let Some(text) = line_text(&doc.text, line) else {
+        return 0;
+    };
+    let end = utf16_to_byte(text, character);
+    let before = &text[..end.min(text.len())];
+    let Some(open) = before.rfind('(') else {
+        return 0;
+    };
+    before[open..].matches(',').count() as u32
+}
+
+fn document_for<'a>(docs: &'a HashMap<String, Doc>, params: &Value) -> Option<&'a Doc> {
+    let uri = params
+        .get("textDocument")
+        .and_then(|document| document.get("uri"))
+        .and_then(Value::as_str)?;
+    docs.get(uri)
+}
+
+fn position_of(params: &Value) -> (u32, u32) {
+    let position = params.get("position");
+    (
+        position
+            .and_then(|position| position.get("line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        position
+            .and_then(|position| position.get("character"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+    )
+}
+
+fn line_text(text: &str, line: u32) -> Option<&str> {
+    let start = if line == 0 {
+        0
+    } else {
+        let mut seen = 0;
+        let mut start = 0;
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                seen += 1;
+                if seen == line {
+                    start = index + 1;
+                    break;
+                }
+            }
+        }
+        start
+    };
+    let end = text[start..]
+        .find('\n')
+        .map(|offset| start + offset)
+        .unwrap_or(text.len());
+    Some(&text[start..end])
+}
+
+/// The UTF-16 column of a byte offset within one line.
+fn utf16_to_byte(line: &str, column: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in line.char_indices() {
+        let width = if (ch as u32) > 0xFFFF { 2 } else { 1 };
+        if units + width > column {
+            return index;
+        }
+        units += width;
+        if units == column {
+            return index + ch.len_utf8();
+        }
+    }
+    line.len()
+}
+
+fn word_range(docs: &HashMap<String, Doc>, params: &Value, line: u32, character: u32) -> Value {
+    let empty = json!({
+        "start": { "line": line, "character": character },
+        "end": { "line": line, "character": character },
+    });
+    let Some(doc) = document_for(docs, params) else {
+        return empty;
+    };
+    let Some(text) = line_text(&doc.text, line) else {
+        return empty;
+    };
+    let cursor = utf16_to_byte(text, character);
+    let before = &text[..cursor.min(text.len())];
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+        .map(|(index, _)| index)
+        .last()
+        .unwrap_or(cursor);
+    json!({
+        "start": { "line": line, "character": text[..start].encode_utf16().count() },
+        "end": { "line": line, "character": text[..cursor.min(text.len())].encode_utf16().count() },
+    })
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {

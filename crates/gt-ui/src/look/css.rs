@@ -304,7 +304,13 @@ window.gimbal-look .gl-editor.gl-reading-paper, window.gimbal-look .gl-editor.gl
 .gl-quick-row {{ min-height: {dirrow}px; padding: 0 {gs}px; }}
 .gl-quick-name {{ color: {FG}; font-size: {trow}px; }}
 .gl-quick-folder {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gm}px; }}
-.gl-quick-hint {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; padding: 0 0 {gs}px 0; }}",
+.gl-quick-hint {{ color: alpha({FG}, 0.75); font-size: {tsmall}px; padding: 0 0 {gs}px 0; }}
+/* M3b: hover, signature and completion documentation. */
+.gl-hover, .gl-signature {{ background-color: {RAISED}; color: {FG}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; padding: {gm}px; }}
+.gl-hover-text, .gl-signature-text {{ color: {FG}; font-size: {trow}px; }}
+.gl-signature-footer {{ color: alpha({FG}, 0.65); font-size: {tsmall}px; }}
+.gl-completion-detail {{ color: alpha({FG}, 0.6); }}
+.gl-completion-icon {{ -gtk-icon-size: {trow}px; }}",
         float_palette = FLOAT_PALETTE,
         mono_family = if use_mono {
             format!("font-family: {mono};")
