@@ -402,7 +402,10 @@ mod tests {
         clear_test_sink();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("verbose line"), "{text}");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        // `scratch` names a file directly in the temp dir, so its parent is
+        // `/tmp` itself: remove only the file. (Until Dec 1 this removed the
+        // parent directory, deleting the user's newest /tmp entries.)
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
