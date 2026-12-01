@@ -94,6 +94,54 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "session.save-as",
+        summary: "Copy the working session to a new name and switch to it.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "session.open",
+        summary: "Switch to another named session.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "session.rename",
+        summary: "Rename a session; `from` names a session other than the one in use.",
+        args: &[
+            ArgSpec {
+                name: "name",
+                kind: ArgKind::Text,
+                required: true,
+            },
+            ArgSpec {
+                name: "from",
+                kind: ArgKind::Text,
+                required: false,
+            },
+        ],
+    },
+    CommandSpec {
+        name: "session.delete",
+        summary: "Delete a named session.",
+        args: &[ArgSpec {
+            name: "name",
+            kind: ArgKind::Text,
+            required: true,
+        }],
+    },
+    CommandSpec {
+        name: "session.manage",
+        summary: "Open the session picker.",
+        args: &[],
+    },
+    CommandSpec {
         name: "file.open",
         summary: "Open a file.",
         args: &[],

@@ -23,5 +23,6 @@ pub mod project;
 pub mod quick_open;
 pub mod recovery;
 pub mod search;
+pub mod session;
 pub mod walk;
 pub mod workspace;

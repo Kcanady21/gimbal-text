@@ -22,6 +22,7 @@ Usage:
   A +LINE before a FILE puts the cursor on that line, as in Vim.
 
 Options:
+  -s, --session NAME Open a named session instead of the current one
   -n, --new-window   Open the folder and files in a new window
   -w, --wait         Wait until the opened tabs are closed
   -h, --help         Show this help and exit
@@ -43,6 +44,8 @@ pub struct CommandLine {
     pub version: bool,
     pub new_window: bool,
     pub wait: bool,
+    /// `--session NAME`: open this named session.
+    pub session: Option<String>,
     /// The first directory argument, which becomes the window's project.
     pub folder: Option<PathBuf>,
     pub files: Vec<OpenRequest>,
@@ -99,12 +102,27 @@ pub fn parse_with_dirs(
     let mut pending_line = None;
     let mut options = true;
 
-    for argument in args {
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
         let text = argument.to_str();
         if options {
+            if let Some(value) = text.and_then(|value| value.strip_prefix("--session=")) {
+                set_session(&mut command_line, value)?;
+                continue;
+            }
             match text {
                 Some("--") => {
                     options = false;
+                    continue;
+                }
+                Some("-s") | Some("--session") => {
+                    let Some(value) = iter.next() else {
+                        return Err(Error::new("--session needs a name"));
+                    };
+                    let Some(value) = value.to_str() else {
+                        return Err(Error::new("a session name must be UTF-8"));
+                    };
+                    set_session(&mut command_line, value)?;
                     continue;
                 }
                 Some("-n") | Some("--new-window") => {
@@ -156,6 +174,19 @@ pub fn parse_with_dirs(
         )));
     }
     Ok(command_line)
+}
+
+/// A session name must be usable as a file name and must not be given twice.
+fn set_session(command_line: &mut CommandLine, name: &str) -> Result<(), Error> {
+    let name = name.trim();
+    if !crate::session::valid_name(name) {
+        return Err(Error::new(format!("{name:?} is not a valid session name")));
+    }
+    if command_line.session.is_some() {
+        return Err(Error::new("--session was given twice"));
+    }
+    command_line.session = Some(name.to_string());
+    Ok(())
 }
 
 /// `+123` → 123. A lone `+` or a non-numeric rest is an ordinary path.
@@ -346,6 +377,22 @@ mod tests {
     fn an_unknown_option_is_refused() {
         let error = parse_with(&args(&["--standalone"]), nothing).unwrap_err();
         assert!(error.to_string().contains("unknown option"), "{error}");
+    }
+
+    #[test]
+    fn a_session_name_is_read_in_both_spellings() {
+        let command_line = parse_with(&args(&["--session", "Thesis"]), nothing).unwrap();
+        assert_eq!(command_line.session.as_deref(), Some("Thesis"));
+        let command_line = parse_with(&args(&["--session=Default", "/tmp/a"]), nothing).unwrap();
+        assert_eq!(command_line.session.as_deref(), Some("Default"));
+        assert_eq!(command_line.files.len(), 1);
+        let error = parse_with(&args(&["--session"]), nothing).unwrap_err();
+        assert!(error.to_string().contains("needs a name"), "{error}");
+        let error = parse_with(&args(&["--session", "a/b"]), nothing).unwrap_err();
+        assert!(
+            error.to_string().contains("not a valid session name"),
+            "{error}"
+        );
     }
 
     #[test]

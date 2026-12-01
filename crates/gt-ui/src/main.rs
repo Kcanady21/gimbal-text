@@ -9,6 +9,7 @@ mod look;
 mod platform;
 mod quick_open;
 mod root;
+mod session_picker;
 mod sidebar;
 mod sidebar_layout;
 mod spell;
@@ -135,6 +136,13 @@ fn command_line(
     }
 
     let state = state_for(application);
+    if let Some(name) = &parsed.session {
+        if state.session_is_started() {
+            state.session_open(name);
+        } else {
+            state.set_startup_session(name);
+        }
+    }
     let folder = parsed.folder.map(|path| resolve_path(path, cwd.as_deref()));
     let targets: Vec<OpenRequest> = parsed
         .files
@@ -143,6 +151,7 @@ fn command_line(
         .collect();
     if targets.is_empty() && folder.is_none() {
         if parsed.new_window {
+            state.ensure_started(false);
             state.new_window();
         } else {
             state.show_window();

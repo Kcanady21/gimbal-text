@@ -342,6 +342,68 @@ fn a_tile_drop_can_make_a_new_column() {
 }
 
 #[test]
+fn a_session_window_restores_three_columns_and_hand_sizes() {
+    let restored = Window::restored(
+        vec![
+            RestoredGroup {
+                name: Some("Build & test".to_string()),
+                number: 1,
+                tabs: vec![tab(0), tab(1), tab(2), tab(3)],
+                columns: vec![vec![0, 1], vec![2], vec![3]],
+                heights: vec![
+                    Heights::Hand(vec![420, 260]),
+                    Heights::Hand(vec![310]),
+                    Heights::Default,
+                ],
+                widths: vec![Width::Hand(700), Width::Hand(600), Width::Default],
+            },
+            RestoredGroup {
+                name: None,
+                number: 2,
+                tabs: vec![tab(4)],
+                columns: vec![vec![0]],
+                heights: vec![Heights::Default],
+                widths: vec![Width::Default],
+            },
+        ],
+        tab(2),
+    )
+    .expect("a valid session window");
+    assert_eq!(restored.pills.len(), 2);
+    assert_eq!(
+        restored.order(),
+        vec![tab(0), tab(1), tab(2), tab(3), tab(4)]
+    );
+    assert_eq!(restored.focused_tab, tab(2));
+    assert_eq!(
+        columns(&restored),
+        vec![vec![tab(0), tab(1)], vec![tab(2)], vec![tab(3)]]
+    );
+    let group = restored.focused_group().unwrap();
+    assert_eq!(group.name.as_deref(), Some("Build & test"));
+    assert_eq!(group.layout.heights[0], Heights::Hand(vec![420, 260]));
+    assert_eq!(group.layout.widths[0], Width::Hand(700));
+    assert!(restored.check_invariants().is_ok());
+}
+
+#[test]
+fn a_session_window_refuses_columns_that_do_not_name_every_tab() {
+    let error = Window::restored(
+        vec![RestoredGroup {
+            name: None,
+            number: 1,
+            tabs: vec![tab(0), tab(1)],
+            columns: vec![vec![0]],
+            heights: vec![Heights::Default],
+            widths: vec![Width::Default],
+        }],
+        tab(0),
+    )
+    .unwrap_err();
+    assert!(error.contains("columns"), "{error}");
+}
+
+#[test]
 fn adding_a_tile_to_a_split_group_keeps_the_invariants() {
     let mut window = window(3);
     select(&mut window, &[0, 1, 2]);

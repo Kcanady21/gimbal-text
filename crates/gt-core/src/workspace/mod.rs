@@ -166,6 +166,18 @@ pub struct ClosedGroup {
     pub tabs: Vec<TabId>,
 }
 
+/// One group read back from a session file. `columns` name positions in
+/// `tabs`; the constructor turns them into [`TabId`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredGroup {
+    pub name: Option<String>,
+    pub number: u32,
+    pub tabs: Vec<TabId>,
+    pub columns: Vec<Vec<usize>>,
+    pub heights: Vec<Heights>,
+    pub widths: Vec<Width>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceError {
     NoSuchTab(TabId),
@@ -217,6 +229,112 @@ impl Window {
             selection: Selection::new(1),
             next_group: 1,
         }
+    }
+
+    /// Rebuild a window from a session's groups, in strip order. The session's
+    /// positional columns become the ids the caller made for each view.
+    pub fn restored(groups: Vec<RestoredGroup>, focused_tab: TabId) -> Result<Self, String> {
+        if groups.is_empty() {
+            return Err("the session window has no groups".to_string());
+        }
+        let mut built = Vec::with_capacity(groups.len());
+        let mut numbers = BTreeSet::new();
+        let mut seen_tabs = BTreeSet::new();
+        for (index, spec) in groups.into_iter().enumerate() {
+            if spec.tabs.is_empty() {
+                return Err(format!("group {} has no tabs", index + 1));
+            }
+            let mut flat = Vec::new();
+            let mut seen = BTreeSet::new();
+            for column in &spec.columns {
+                if column.is_empty() {
+                    return Err(format!("group {} has an empty column", index + 1));
+                }
+                for position in column {
+                    if *position >= spec.tabs.len() {
+                        return Err(format!(
+                            "group {} names tab {position} but has {}",
+                            index + 1,
+                            spec.tabs.len()
+                        ));
+                    }
+                    if !seen.insert(*position) {
+                        return Err(format!("group {} names tab {position} twice", index + 1));
+                    }
+                    flat.push(spec.tabs[*position]);
+                }
+            }
+            if flat.len() != spec.tabs.len() {
+                return Err(format!(
+                    "group {}'s columns do not hold all its tabs",
+                    index + 1
+                ));
+            }
+            for tab in &flat {
+                if !seen_tabs.insert(*tab) {
+                    return Err(format!("tab {tab} appears in two groups"));
+                }
+            }
+            let split = flat.len() >= 2;
+            if split && spec.columns.len() < 2 {
+                return Err(format!("split group {} has one column", index + 1));
+            }
+            if split && !numbers.insert(spec.number) {
+                return Err(format!("group number {} appears twice", spec.number));
+            }
+            let count = spec.columns.len();
+            let mut heights = spec.heights;
+            heights.resize(count, Heights::Default);
+            heights.truncate(count);
+            for (column, height) in spec.columns.iter().zip(&mut heights) {
+                if let Heights::Hand(values) = height
+                    && values.len() != column.len()
+                {
+                    *height = Heights::Default;
+                }
+            }
+            let mut widths = spec.widths;
+            widths.resize(count, Width::Default);
+            widths.truncate(count);
+            let columns: Columns = spec
+                .columns
+                .iter()
+                .map(|column| column.iter().map(|position| flat[*position]).collect())
+                .collect();
+            let id = GroupId::from_raw(index as u64 + 1);
+            let group = Group {
+                id,
+                tabs: flat,
+                layout: SplitLayout {
+                    columns,
+                    heights,
+                    widths,
+                },
+                name: spec.name,
+                number: spec.number,
+            };
+            built.push(group);
+        }
+        let pills: Vec<GroupId> = built.iter().map(|group| group.id).collect();
+        let groups: BTreeMap<GroupId, Group> =
+            built.into_iter().map(|group| (group.id, group)).collect();
+        if !groups
+            .values()
+            .any(|group| group.tab(focused_tab).is_some())
+        {
+            return Err(format!(
+                "the focused tab {focused_tab} is outside the window"
+            ));
+        }
+        let window = Self {
+            pills: pills.clone(),
+            groups,
+            focused_tab,
+            selection: Selection::new(pills.len()),
+            next_group: pills.len() as u64,
+        };
+        window.check_invariants()?;
+        Ok(window)
     }
 
     fn take_group_id(&mut self) -> GroupId {

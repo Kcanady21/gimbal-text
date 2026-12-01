@@ -136,6 +136,22 @@ struct Tab {
     /// This view's cursor, saved when another view takes the shared buffer's
     /// insert mark and restored when this view is focused again.
     saved_cursor: Cell<i32>,
+    /// This view's selection, saved and restored with the cursor.
+    saved_selection: RefCell<Option<(i32, i32)>>,
+    /// A session restore that waits for the file to load.
+    pending_restore: RefCell<Option<RestoreView>>,
+    /// A scroll position to apply once the view has an allocation.
+    pending_scroll: Cell<Option<(f64, f64)>>,
+}
+
+/// One view's saved session state: cursor, selection and scroll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RestoreView {
+    line: i32,
+    column: i32,
+    selection: Option<(i32, i32, i32, i32)>,
+    scroll_x: f64,
+    scroll_y: f64,
 }
 
 impl Document {
@@ -269,6 +285,28 @@ impl Tab {
         let offset = self.buffer.cursor_position();
         let iter = self.buffer.iter_at_offset(offset);
         (iter.line(), iter.line_offset())
+    }
+
+    /// One zero-based line and column as a character offset, clamped to the
+    /// buffer.
+    fn offset_at(&self, line: i32, column: i32) -> i32 {
+        let line = line.clamp(0, self.buffer.line_count().saturating_sub(1));
+        self.buffer
+            .iter_at_line_offset(line, column.max(0))
+            .or_else(|| self.buffer.iter_at_line(line))
+            .map(|iter| iter.offset())
+            .unwrap_or(0)
+    }
+
+    /// The buffer's selection as zero-based line/column points.
+    fn selection_places(&self) -> Option<(i32, i32, i32, i32)> {
+        let (start, end) = self.buffer.selection_bounds()?;
+        Some((
+            start.line(),
+            start.line_offset(),
+            end.line(),
+            end.line_offset(),
+        ))
     }
 
     /// Move to a 1-based line and column from the command line.
@@ -477,6 +515,15 @@ pub struct EditorWindow {
 
 impl EditorWindow {
     pub fn new(state: &Rc<State>, application: &adw::Application) -> Rc<Self> {
+        Self::build(state, application, true)
+    }
+
+    /// A window with no tab yet, for restoring a session into it.
+    pub fn new_empty(state: &Rc<State>, application: &adw::Application) -> Rc<Self> {
+        Self::build(state, application, false)
+    }
+
+    fn build(state: &Rc<State>, application: &adw::Application, initial: bool) -> Rc<Self> {
         let scale = state.scale();
         let window = adw::ApplicationWindow::builder()
             .application(application)
@@ -702,12 +749,14 @@ impl EditorWindow {
                 }
             });
 
-        let recovered = state.take_recovery();
-        if recovered.is_empty() {
-            ui.new_tab();
-        } else {
-            for recovered in recovered {
-                ui.open_recovered(recovered);
+        if initial {
+            let recovered = state.take_recovery();
+            if recovered.is_empty() {
+                ui.new_tab();
+            } else {
+                for recovered in recovered {
+                    ui.open_recovered(recovered);
+                }
             }
         }
         crate::log!("window", "opened a window at scale {scale:.2}");
@@ -771,6 +820,47 @@ impl EditorWindow {
             return;
         }
         self.confirm_close_window(modified, after);
+    }
+
+    /// The session switch's save check for this window. `after` receives
+    /// `false` when the user cancels, so the switch can stop and leave every
+    /// window as it was.
+    pub fn session_check(self: &Rc<Self>, after: Box<dyn FnOnce(bool)>) {
+        let modified = self.modified_tabs();
+        if modified.is_empty() {
+            after(true);
+            return;
+        }
+        let names: Vec<String> = modified
+            .iter()
+            .map(|tab| tab.name.borrow().clone())
+            .collect();
+        let slot = Rc::new(RefCell::new(Some(after)));
+        let proceed = {
+            let slot = slot.clone();
+            move |ok: bool| {
+                if let Some(after) = slot.borrow_mut().take() {
+                    after(ok);
+                }
+            }
+        };
+        let saved = {
+            let proceed = proceed.clone();
+            Box::new(move || proceed(true))
+        };
+        let cancelled = Box::new(move || proceed(false));
+        self.confirm_save_all_titled(
+            "Save changes?",
+            close_dialog_body(&names),
+            modified,
+            saved,
+            cancelled,
+        );
+    }
+
+    /// Close this window without asking, during a session switch.
+    pub fn finish_session_switch(self: &Rc<Self>) {
+        self.proceed_close();
     }
 
     fn confirm_close_window(self: &Rc<Self>, modified: Vec<Rc<Tab>>, after: Box<dyn FnOnce()>) {
@@ -865,7 +955,13 @@ impl EditorWindow {
             .iter()
             .map(|tab| tab.name.borrow().clone())
             .collect();
-        self.confirm_save_all_titled("Save changes?", close_dialog_body(&names), modified, after);
+        self.confirm_save_all_titled(
+            "Save changes?",
+            close_dialog_body(&names),
+            modified,
+            after,
+            Box::new(|| {}),
+        );
     }
 
     /// The one Save All / Discard All / Cancel dialog, with a caller-chosen
@@ -876,6 +972,7 @@ impl EditorWindow {
         body: String,
         modified: Vec<Rc<Tab>>,
         after: Box<dyn FnOnce()>,
+        cancelled: Box<dyn FnOnce()>,
     ) {
         let dialog = adw::AlertDialog::new(Some(title), Some(&body));
         dialog.add_responses(&[
@@ -903,7 +1000,7 @@ impl EditorWindow {
                         }
                         after();
                     }
-                    CloseAnswer::Cancel => {}
+                    CloseAnswer::Cancel => cancelled(),
                 }
             },
         );
@@ -1073,6 +1170,7 @@ impl EditorWindow {
         self.quick.set_project(Some(root.clone()));
         self.add_recent(&Some(root));
         self.apply_sidebar_layout();
+        self.state.schedule_session_save();
     }
 
     pub fn close_project(self: &Rc<Self>) {
@@ -1083,6 +1181,7 @@ impl EditorWindow {
         if let Some(project) = closed {
             crate::log!("project", "closed {}", project.root().display());
         }
+        self.state.schedule_session_save();
     }
 
     pub fn toggle_sidebar(self: &Rc<Self>, animate: bool) {
@@ -1099,6 +1198,7 @@ impl EditorWindow {
         } else {
             self.apply_sidebar_layout();
         }
+        self.state.schedule_session_save();
     }
 
     /// Reposition the panel from the saved width without animating. Called at
@@ -1241,6 +1341,7 @@ impl EditorWindow {
         }
         self.sidebar_width.set(f64::from(design));
         self.state.set_sidebar_width(design);
+        self.state.schedule_session_save();
         crate::log!("sidebar", "width {design} at scale {scale:.2}");
     }
 
@@ -1835,6 +1936,7 @@ impl EditorWindow {
         if active_moved {
             self.add_recent(&self.current_path());
         }
+        self.state.schedule_session_save();
     }
 
     fn mark_deleted(self: &Rc<Self>, path: &Path, was_dir: bool) {
@@ -1948,6 +2050,7 @@ impl EditorWindow {
                     .unwrap_or(0),
             );
         }
+        self.state.schedule_session_save();
     }
 
     /// One pill's worth of header state.
@@ -2264,6 +2367,7 @@ impl EditorWindow {
         }) == Some(true);
         if changed {
             self.refresh_body(true);
+            self.state.schedule_session_save();
         }
     }
 
@@ -2718,6 +2822,7 @@ impl EditorWindow {
                 close_group_dialog_body(&names),
                 modified,
                 after,
+                Box::new(|| {}),
             );
             return;
         }
@@ -3749,6 +3854,9 @@ impl EditorWindow {
             vim: RefCell::new(None),
             pending_match: RefCell::new(None),
             saved_cursor: Cell::new(0),
+            saved_selection: RefCell::new(None),
+            pending_restore: RefCell::new(None),
+            pending_scroll: Cell::new(None),
         });
         doc.view_ids.borrow_mut().push(tab.id);
         {
@@ -3774,6 +3882,7 @@ impl EditorWindow {
         tab.buffer.connect_cursor_position_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.update_status();
+                ui.state.schedule_session_save();
             }
         });
 
@@ -3811,6 +3920,18 @@ impl EditorWindow {
                 if saved != tab.buffer.cursor_position() {
                     tab.buffer.place_cursor(&tab.buffer.iter_at_offset(saved));
                 }
+                match *tab.saved_selection.borrow() {
+                    Some((start, end)) => {
+                        let start = tab.buffer.iter_at_offset(start);
+                        let end = tab.buffer.iter_at_offset(end);
+                        tab.buffer.select_range(&start, &end);
+                    }
+                    None => {
+                        let end = tab.buffer.cursor_position();
+                        let start = tab.buffer.iter_at_offset(end);
+                        tab.buffer.place_cursor(&start);
+                    }
+                }
                 if let Some(ui) = weak_ui.upgrade() {
                     ui.editor_focused(tab.id);
                 }
@@ -3820,9 +3941,96 @@ impl EditorWindow {
         focus.connect_leave(move |_| {
             if let Some(tab) = weak_tab.upgrade() {
                 tab.saved_cursor.set(tab.buffer.cursor_position());
+                *tab.saved_selection.borrow_mut() = tab
+                    .buffer
+                    .selection_bounds()
+                    .map(|(start, end)| (start.offset(), end.offset()));
             }
         });
         tab.view.add_controller(focus);
+
+        let weak = Rc::downgrade(self);
+        tab.scroller.connect_map(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.apply_pending_scroll();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        tab.scroller.vadjustment().connect_value_changed(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.state.schedule_session_save();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        tab.scroller.hadjustment().connect_value_changed(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.state.schedule_session_save();
+            }
+        });
+    }
+
+    /// Apply every pending scroll position now that its scroller has an
+    /// allocation.
+    fn apply_pending_scroll(&self) {
+        for tab in self.tabs.borrow().iter() {
+            if !tab.scroller.is_mapped() {
+                continue;
+            }
+            if let Some((x, y)) = tab.pending_scroll.take() {
+                tab.scroller.hadjustment().set_value(x);
+                tab.scroller.vadjustment().set_value(y);
+            }
+        }
+    }
+
+    /// Apply a view's session restore once its file has loaded, or at once for
+    /// an empty Untitled view.
+    fn apply_pending_restore(self: &Rc<Self>, tab: &Rc<Tab>) {
+        let Some(restore) = tab.pending_restore.borrow_mut().take() else {
+            return;
+        };
+        let cursor = tab.offset_at(restore.line, restore.column);
+        tab.saved_cursor.set(cursor);
+        let selection =
+            restore
+                .selection
+                .map(|(start_line, start_column, end_line, end_column)| {
+                    (
+                        tab.offset_at(start_line, start_column),
+                        tab.offset_at(end_line, end_column),
+                    )
+                });
+        *tab.saved_selection.borrow_mut() = selection;
+        tab.pending_scroll
+            .set(Some((restore.scroll_x, restore.scroll_y)));
+        let focused = self.model(|window| window.focused_tab.raw()) == Some(tab.id);
+        // A one-view document can take its cursor straight away; a shared
+        // document keeps the focused view's place in the buffer.
+        let single = self.document_view_count(&tab.doc) == 1;
+        if focused || single {
+            tab.buffer.place_cursor(&tab.buffer.iter_at_offset(cursor));
+            if let Some((start, end)) = selection {
+                tab.buffer.select_range(
+                    &tab.buffer.iter_at_offset(start),
+                    &tab.buffer.iter_at_offset(end),
+                );
+            }
+        }
+        self.apply_pending_scroll();
+    }
+
+    /// A shared document's load finishes all of its views' restores.
+    fn apply_document_restore(self: &Rc<Self>, doc: &Rc<Document>) {
+        let tabs: Vec<Rc<Tab>> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|tab| Rc::ptr_eq(&tab.doc, doc))
+            .cloned()
+            .collect();
+        for tab in tabs {
+            self.apply_pending_restore(&tab);
+        }
     }
 
     fn spelling_menu(self: &Rc<Self>, tab: &Rc<Tab>, gesture: &gtk::GestureClick, x: f64, y: f64) {
@@ -3992,6 +4200,9 @@ impl EditorWindow {
                         ui.refresh_pill_titles();
                         ui.update_title();
                     }
+                    if tab.pending_restore.borrow().is_some() {
+                        ui.state.finish_restore_load();
+                    }
                 }
             }
         });
@@ -4123,6 +4334,17 @@ impl EditorWindow {
         if let Some((line, start, end)) = tab.pending_match.borrow_mut().take() {
             tab.select_match(line, start, end);
         }
+        let restored = tab.pending_restore.borrow().is_some();
+        if restored {
+            self.apply_document_restore(&tab.doc);
+            self.state.finish_restore_load();
+        } else {
+            tab.saved_cursor.set(tab.buffer.cursor_position());
+            *tab.saved_selection.borrow_mut() = tab
+                .buffer
+                .selection_bounds()
+                .map(|(start, end)| (start.offset(), end.offset()));
+        }
         crate::log!(
             "admin",
             "loaded {} ({}, {}) through the helper",
@@ -4210,6 +4432,17 @@ impl EditorWindow {
         }
         if let Some((line, start, end)) = tab.pending_match.borrow_mut().take() {
             tab.select_match(line, start, end);
+        }
+        let restored = tab.pending_restore.borrow().is_some();
+        if restored {
+            self.apply_document_restore(&tab.doc);
+            self.state.finish_restore_load();
+        } else {
+            tab.saved_cursor.set(tab.buffer.cursor_position());
+            *tab.saved_selection.borrow_mut() = tab
+                .buffer
+                .selection_bounds()
+                .map(|(start, end)| (start.offset(), end.offset()));
         }
         let current = self.current_path();
         self.sidebar.highlight_path(current.as_deref());
@@ -4485,6 +4718,7 @@ impl EditorWindow {
             self.tabs.borrow().len()
         );
         self.toast(&format!("Saved “{}”.", tab.name.borrow()));
+        self.state.schedule_session_save();
         done(self, tab);
     }
 
@@ -4605,7 +4839,7 @@ impl EditorWindow {
         *tab.snapshot.borrow_mut() = Some(source);
     }
 
-    fn open_recovered(self: &Rc<Self>, recovered: Recovered) {
+    pub(crate) fn open_recovered(self: &Rc<Self>, recovered: Recovered) {
         let name = recovered
             .meta
             .path
@@ -4707,6 +4941,7 @@ impl EditorWindow {
         }
         let path = self.current_path();
         self.sidebar.highlight_path(path.as_deref());
+        self.state.schedule_session_save();
     }
 
     /// Refresh every pill that shows a tab's name: the header strip and the
@@ -4865,6 +5100,277 @@ impl EditorWindow {
         tab.view.grab_focus();
     }
 
+    // ----- sessions ------------------------------------------------------
+
+    /// This window as a session entry: its project, sidebar, groups, columns,
+    /// hand sizes, and every view's file, cursor, selection and scroll.
+    pub fn session_state(&self) -> gt_core::session::WindowState {
+        let Some(window) = self.workspace.borrow().clone() else {
+            return gt_core::session::WindowState::default();
+        };
+        let focused = window.focused_tab.raw();
+        let mut groups = Vec::with_capacity(window.pills.len());
+        for pill in &window.pills {
+            let Some(group) = window.groups.get(pill) else {
+                continue;
+            };
+            let positions: HashMap<TabId, usize> = group
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (*id, index))
+                .collect();
+            let tabs: Vec<gt_core::session::TabState> = group
+                .tabs
+                .iter()
+                .filter_map(|id| self.tab_by_id(*id))
+                .map(|tab| {
+                    // A view with its own document keeps the buffer's cursor
+                    // even while another tab has focus. Only a shared document
+                    // needs the per-view saved place.
+                    let shared = self.document_view_count(&tab.doc) > 1;
+                    let live = tab.id == focused || !shared;
+                    let (line, column) = if live {
+                        tab.cursor_place()
+                    } else {
+                        let iter = tab.buffer.iter_at_offset(tab.saved_cursor.get());
+                        (iter.line(), iter.line_offset())
+                    };
+                    let selection = if live {
+                        tab.selection_places()
+                    } else {
+                        tab.saved_selection.borrow().map(|(start, end)| {
+                            let start = tab.buffer.iter_at_offset(start);
+                            let end = tab.buffer.iter_at_offset(end);
+                            (
+                                start.line(),
+                                start.line_offset(),
+                                end.line(),
+                                end.line_offset(),
+                            )
+                        })
+                    };
+                    gt_core::session::TabState {
+                        file: tab.path.borrow().clone(),
+                        cursor_line: line.max(0),
+                        cursor_column: column.max(0),
+                        selection: selection.map(
+                            |(start_line, start_column, end_line, end_column)| {
+                                gt_core::session::SelectionState {
+                                    start_line: start_line.max(0),
+                                    start_column: start_column.max(0),
+                                    end_line: end_line.max(0),
+                                    end_column: end_column.max(0),
+                                }
+                            },
+                        ),
+                        // A hidden view has not mapped yet; its saved scroll
+                        // waits in pending_scroll, so do not overwrite it with
+                        // the unallocated adjustment's zero.
+                        scroll_x: tab
+                            .pending_scroll
+                            .get()
+                            .map_or_else(|| tab.scroller.hadjustment().value(), |(x, _)| x),
+                        scroll_y: tab
+                            .pending_scroll
+                            .get()
+                            .map_or_else(|| tab.scroller.vadjustment().value(), |(_, y)| y),
+                    }
+                })
+                .collect();
+            groups.push(gt_core::session::GroupState {
+                name: group.name.clone(),
+                number: group.number,
+                columns: group
+                    .layout
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        column
+                            .iter()
+                            .filter_map(|id| positions.get(id).copied())
+                            .collect()
+                    })
+                    .collect(),
+                heights: group.layout.heights.clone(),
+                widths: group.layout.widths.clone(),
+                tabs,
+            });
+        }
+        let focused_tab = window
+            .pills
+            .iter()
+            .filter_map(|pill| window.groups.get(pill))
+            .flat_map(|group| group.tabs.iter())
+            .position(|id| *id == window.focused_tab)
+            .unwrap_or(0);
+        gt_core::session::WindowState {
+            project: self.project_root(),
+            sidebar_visible: !self.sidebar_collapsed.get(),
+            sidebar_width: self.sidebar_width.get().round().max(0.0) as u32,
+            focused_tab,
+            groups,
+        }
+    }
+
+    /// Build this empty window's tabs and model from a session entry. Files
+    /// load through the normal loader, so encodings, banners and M1d's
+    /// read-only rules all apply.
+    pub fn restore_session(self: &Rc<Self>, data: &gt_core::session::WindowState, index: usize) {
+        self.sidebar_collapsed.set(!data.sidebar_visible);
+        self.sidebar_width.set(f64::from(data.sidebar_width.max(1)));
+        if let Some(project) = &data.project
+            && project.is_dir()
+        {
+            self.open_project(project);
+        }
+        self.apply_sidebar_layout();
+
+        let mut docs: HashMap<PathBuf, Rc<Document>> = HashMap::new();
+        let mut loads: Vec<(Rc<Tab>, PathBuf)> = Vec::new();
+        let mut tabs: Vec<Rc<Tab>> = Vec::new();
+        let mut group_ids: Vec<Vec<TabId>> = Vec::new();
+        for group in &data.groups {
+            let mut ids = Vec::new();
+            for spec in &group.tabs {
+                let tab = match &spec.file {
+                    Some(path) => {
+                        if let Some(doc) = docs.get(path) {
+                            self.make_view(doc.clone())
+                        } else {
+                            let tab =
+                                self.make_tab(&document::title_for_path(path), recovery::new_id());
+                            docs.insert(path.clone(), tab.doc.clone());
+                            loads.push((tab.clone(), path.clone()));
+                            tab
+                        }
+                    }
+                    None => {
+                        let number = self.next_untitled.get() + 1;
+                        self.next_untitled.set(number);
+                        self.make_tab(&document::untitled_name(number), recovery::new_id())
+                    }
+                };
+                *tab.pending_restore.borrow_mut() = Some(RestoreView {
+                    line: spec.cursor_line,
+                    column: spec.cursor_column,
+                    selection: spec.selection.map(|selection| {
+                        (
+                            selection.start_line,
+                            selection.start_column,
+                            selection.end_line,
+                            selection.end_column,
+                        )
+                    }),
+                    scroll_x: spec.scroll_x,
+                    scroll_y: spec.scroll_y,
+                });
+                ids.push(TabId::from_raw(tab.id));
+                tabs.push(tab);
+            }
+            group_ids.push(ids);
+        }
+        if tabs.is_empty() {
+            let number = self.next_untitled.get() + 1;
+            self.next_untitled.set(number);
+            let tab = self.make_tab(&document::untitled_name(number), recovery::new_id());
+            tabs.push(tab.clone());
+            group_ids.push(vec![TabId::from_raw(tab.id)]);
+        }
+
+        let restored_groups: Vec<workspace::RestoredGroup> = data
+            .groups
+            .iter()
+            .zip(&group_ids)
+            .map(|(group, ids)| workspace::RestoredGroup {
+                name: group.name.clone(),
+                number: group.number,
+                tabs: ids.clone(),
+                columns: group.columns.clone(),
+                heights: group.heights.clone(),
+                widths: group.widths.clone(),
+            })
+            .collect();
+        let flat: Vec<TabId> = group_ids.iter().flatten().copied().collect();
+        let focused = flat
+            .get(data.focused_tab.min(flat.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(flat[0]);
+        let model = match workspace::Window::restored(restored_groups, focused) {
+            Ok(model) => model,
+            Err(error) => {
+                crate::log!("session", "window {index}: {error}; using one tab per pill");
+                let mut model = workspace::Window::new(flat[0]);
+                for id in flat.iter().skip(1) {
+                    model.add_standalone(*id, None);
+                }
+                model
+            }
+        };
+        *self.workspace.borrow_mut() = Some(model.clone());
+        *self.tabs.borrow_mut() = tabs.clone();
+        self.sync_order();
+        self.header.refresh(self);
+        self.refresh_body(true);
+        self.refresh_pill_titles();
+        self.update_title();
+        self.update_status();
+        self.sync_banner();
+        if self.state.config().vim_mode {
+            for tab in &tabs {
+                self.enable_vim(tab);
+            }
+            self.sync_vim();
+        }
+        // Only the empty Untitled views restore now; a file view waits for
+        // its loader, even though its path is not set yet.
+        let loading: Vec<u64> = loads.iter().map(|(tab, _)| tab.id).collect();
+        for tab in &tabs {
+            if !loading.contains(&tab.id) {
+                self.apply_pending_restore(tab);
+            }
+        }
+        self.state.begin_restore_loads(loads.len());
+        for (tab, path) in loads {
+            self.load_file(&tab, gio::File::for_path(&path), None, None);
+        }
+
+        let counts: Vec<Vec<usize>> = model
+            .pills
+            .iter()
+            .filter_map(|pill| model.groups.get(pill))
+            .map(|group| group.layout.columns.iter().map(Vec::len).collect())
+            .collect();
+        let widths: Vec<String> = model
+            .pills
+            .iter()
+            .filter_map(|pill| model.groups.get(pill))
+            .map(|group| format!("{:?}", group.layout.widths))
+            .collect();
+        let cursors: Vec<String> = data
+            .groups
+            .iter()
+            .flat_map(|group| &group.tabs)
+            .map(|tab| {
+                let name = tab
+                    .file
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".to_string());
+                format!("{name}@{}", tab.cursor_line + 1)
+            })
+            .collect();
+        crate::log!(
+            "session",
+            "window {} restored: columns {:?}, widths {:?}, cursors [{}]",
+            index + 1,
+            counts,
+            widths,
+            cursors.join(", ")
+        );
+    }
+
     fn update_title(&self) {
         let title = match self.current_tab() {
             Some(tab) if tab.is_modified() => {
@@ -4873,7 +5379,18 @@ impl EditorWindow {
             Some(tab) => format!("{} — {}", tab.name.borrow(), gt_core::APP_NAME),
             None => gt_core::APP_NAME.to_string(),
         };
+        let session = self.state.session_name();
+        let title = if session == gt_core::session::DEFAULT_NAME {
+            title
+        } else {
+            format!("{title} ({session})")
+        };
         self.window.set_title(Some(&title));
+    }
+
+    /// Retitle the window after the session name changes.
+    pub fn refresh_title(&self) {
+        self.update_title();
     }
 
     fn sync_banner(&self) {

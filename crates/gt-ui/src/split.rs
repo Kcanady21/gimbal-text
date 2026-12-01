@@ -966,7 +966,9 @@ mod tests {
 
     fn wait_for(condition: impl Fn() -> bool) {
         let context = gtk::glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // M2c3 raised this to 20 s; a busy `check.sh` still timed out once, so
+        // M2d raises the ceiling again. The condition is unchanged.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             while context.pending() {
                 context.iteration(false);

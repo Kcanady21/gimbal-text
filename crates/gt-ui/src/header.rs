@@ -717,6 +717,23 @@ impl Header {
         }
 
         menu.append(&rule());
+        menu.append(&heading("Session"));
+        menu.append(&note(&ui.state().session_name()));
+        menu.append(&self.menu_item(&ui, "Sessions…", "session.manage", &popover));
+        let save_session = gtk::Button::with_label("Save Session As…");
+        save_session.add_css_class("gl-menu-item");
+        save_session.set_halign(gtk::Align::Fill);
+        {
+            let ui = ui.clone();
+            let popover = popover.clone();
+            save_session.connect_clicked(move |_| {
+                popover.popdown();
+                crate::session_picker::prompt_save_as(ui.state(), &ui);
+            });
+        }
+        menu.append(&save_session);
+
+        menu.append(&rule());
         menu.append(&heading("View"));
         menu.append(&self.menu_toggle(
             &ui,

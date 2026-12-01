@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -19,6 +20,7 @@ use gt_core::config::{
     READING_COLORS, SPLIT_GAP_STEP,
 };
 use gt_core::paths;
+use gt_core::session::{self, Session, SessionInfo};
 use gt_core::workspace::FocusDir;
 
 /// One step of `view.scale-up`/`down`, in the same hundredths the config
@@ -60,6 +62,20 @@ pub struct State {
     /// GTK said the session is ending. Closing must then stay silent, as M1c
     /// decided: recovery snapshots already keep the edits for the next start.
     session_ending: Cell<bool>,
+    /// Where the named sessions live, if `XDG_STATE_HOME`/`HOME` gave a path.
+    session_paths: Option<session::Paths>,
+    /// The session in use.
+    session_name: RefCell<String>,
+    /// The one-shot debounce that writes the working session.
+    session_timer: RefCell<Option<glib::SourceId>>,
+    /// A restore or switch is running: its windows must not save over the
+    /// session they are replacing.
+    session_restoring: Cell<bool>,
+    session_switching: Cell<bool>,
+    /// The first activation has already restored (or decided not to).
+    session_started: Cell<bool>,
+    /// Session-restored files still loading. A save waits until this is zero.
+    session_restore_loads: Cell<usize>,
 }
 
 /// One `--wait` still in progress: the tabs it follows, the launching
@@ -93,6 +109,17 @@ impl State {
                 recovered.len()
             );
         }
+        // Unit tests never touch a developer's real session directory.
+        let session_paths = if cfg!(test) && std::env::var_os("GIMBAL_TEXT_TEST_SESSIONS").is_none()
+        {
+            None
+        } else {
+            session::default_paths()
+        };
+        let session_name = session_paths
+            .as_ref()
+            .map(session::read_current)
+            .unwrap_or_else(|| session::DEFAULT_NAME.to_string());
         let state = Rc::new(Self {
             application: application.clone(),
             scale: Cell::new(config.scale),
@@ -105,6 +132,13 @@ impl State {
             next_tab_id: Cell::new(0),
             recovered: RefCell::new(recovered),
             session_ending: Cell::new(false),
+            session_paths,
+            session_name: RefCell::new(session_name),
+            session_timer: RefCell::new(None),
+            session_restoring: Cell::new(false),
+            session_switching: Cell::new(false),
+            session_started: Cell::new(false),
+            session_restore_loads: Cell::new(0),
         });
         state.install_actions();
         let weak = Rc::downgrade(&state);
@@ -116,6 +150,9 @@ impl State {
         let weak = Rc::downgrade(&state);
         state.application.connect_query_end(move |_| {
             if let Some(state) = weak.upgrade() {
+                // Logout: save silently, then let the windows close without a
+                // prompt; recovery keeps the edits, as M1e decided.
+                state.save_session_now();
                 state.session_ending.set(true);
                 crate::log!(
                     "session",
@@ -151,6 +188,461 @@ impl State {
         std::mem::take(&mut *self.recovered.borrow_mut())
     }
 
+    // ----- sessions ------------------------------------------------------
+
+    pub fn session_name(&self) -> String {
+        self.session_name.borrow().clone()
+    }
+
+    pub fn session_is_started(&self) -> bool {
+        self.session_started.get()
+    }
+
+    /// `--session NAME` before the first activation selects the session to
+    /// restore. Once windows exist, the command path switches instead.
+    pub fn set_startup_session(&self, name: &str) {
+        let name = name.trim();
+        if self.session_started.get() || !session::valid_name(name) {
+            return;
+        }
+        self.set_session_name(name);
+        crate::log!("session", "starting in session {name}");
+    }
+
+    fn set_session_name(&self, name: &str) {
+        *self.session_name.borrow_mut() = name.to_string();
+        if let Some(paths) = &self.session_paths
+            && let Err(error) = session::write_current(paths, name)
+        {
+            crate::log!("session", "cannot write the current name: {error}");
+        }
+        for window in self.window_list() {
+            window.refresh_title();
+        }
+    }
+
+    fn session_file(&self, name: &str) -> Option<PathBuf> {
+        self.session_paths
+            .as_ref()
+            .map(|paths| session::session_file(paths, name))
+    }
+
+    fn home() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// Every named session for the picker, newest first.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.session_paths
+            .as_ref()
+            .map(|paths| session::list(paths, &Self::home()))
+            .unwrap_or_default()
+    }
+
+    /// The first activation restores the working session. `--new-window`
+    /// skips the restore and only adds a window.
+    pub fn ensure_started(self: &Rc<Self>, restore: bool) {
+        if self.session_started.replace(true) {
+            return;
+        }
+        if restore && self.session_paths.is_some() && self.window_list().is_empty() {
+            self.restore_current_session();
+        }
+    }
+
+    fn restore_current_session(self: &Rc<Self>) {
+        let Some(paths) = self.session_paths.clone() else {
+            self.new_window();
+            return;
+        };
+        let name = self.session_name();
+        let path = session::session_file(&paths, &name);
+        let loaded = session::load(&path, &Self::home(), |candidate| candidate.exists());
+        let mut problem = None;
+        if !loaded.problems.is_empty() {
+            for message in &loaded.problems {
+                crate::log!("session", "{message}");
+            }
+            problem = Some(loaded.problems[0].to_string());
+            match session::preserve_bad(&path) {
+                Ok(bad) => crate::log!("session", "kept the bad file at {}", bad.display()),
+                Err(error) => crate::log!("session", "cannot keep the bad file: {error}"),
+            }
+        }
+        let _ = session::write_current(&paths, &name);
+
+        self.session_restoring.set(true);
+        let mut windows = Vec::new();
+        for (index, state) in loaded.session.windows.iter().enumerate() {
+            let window = EditorWindow::new_empty(self, &self.application);
+            window.restore_session(state, index);
+            self.register_window(&window);
+            windows.push(window);
+        }
+        if self.session_restore_loads.get() == 0 {
+            self.session_restoring.set(false);
+        }
+        if windows.is_empty() {
+            self.session_restoring.set(false);
+            self.new_window();
+            return;
+        }
+        let focused = loaded
+            .session
+            .focused_window
+            .min(windows.len().saturating_sub(1));
+        for window in &windows {
+            window.present();
+        }
+        windows[focused].present();
+        self.note_focused(&windows[focused]);
+
+        // Crash recovery still runs after a session restore: the session
+        // stores no text, so unsaved buffers come back through M1c.
+        let recovered = self.take_recovery();
+        for buffer in recovered {
+            windows[focused].open_recovered(buffer);
+        }
+        if let Some(problem) = problem {
+            crate::log!("session", "starting with one empty window: {problem}");
+            windows[focused]
+                .toast("The session file couldn't be read; starting with one empty window.");
+        }
+        if loaded.missing_files > 0 {
+            let count = loaded.missing_files;
+            windows[focused].toast(&format!(
+                "{count} file{} from the session {} not found.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "was" } else { "were" }
+            ));
+        }
+        crate::log!(
+            "session",
+            "restored {name} ({} windows, {} views)",
+            windows.len(),
+            loaded.session.view_count()
+        );
+    }
+
+    /// A restored window has this many files still loading; the session must
+    /// not be written until every one arrives.
+    pub fn begin_restore_loads(&self, count: usize) {
+        self.session_restore_loads
+            .set(self.session_restore_loads.get() + count);
+    }
+
+    pub fn finish_restore_load(&self) {
+        let left = self.session_restore_loads.get().saturating_sub(1);
+        self.session_restore_loads.set(left);
+        if left == 0 && !self.session_switching.get() {
+            self.session_restoring.set(false);
+        }
+    }
+
+    /// Write the working session now, unless a restore or switch owns it.
+    pub fn save_session_now(&self) {
+        if self.session_restoring.get() || self.session_switching.get() {
+            return;
+        }
+        let Some(paths) = self.session_paths.clone() else {
+            return;
+        };
+        let name = self.session_name();
+        let windows = self.window_list();
+        if windows.is_empty() {
+            return;
+        }
+        let focused = windows
+            .iter()
+            .position(|window| {
+                self.last_focused
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|open| Rc::ptr_eq(&open, window))
+            })
+            .unwrap_or(0);
+        let session = Session {
+            focused_window: focused,
+            windows: windows
+                .iter()
+                .map(|window| window.session_state())
+                .collect(),
+        };
+        let path = session::session_file(&paths, &name);
+        match session::save(&path, &session) {
+            Ok(()) => {
+                crate::log!(
+                    "session",
+                    "saved {name} ({} windows, {} views)",
+                    session.windows.len(),
+                    session.view_count()
+                );
+                for (index, window) in session.windows.iter().enumerate() {
+                    let counts: Vec<Vec<usize>> = window
+                        .groups
+                        .iter()
+                        .map(|group| group.columns.iter().map(Vec::len).collect())
+                        .collect();
+                    let widths: Vec<String> = window
+                        .groups
+                        .iter()
+                        .map(|group| format!("{:?}", group.widths))
+                        .collect();
+                    let cursors: Vec<String> = window
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.tabs)
+                        .map(|tab| {
+                            let file = tab
+                                .file
+                                .as_deref()
+                                .and_then(Path::file_name)
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Untitled".to_string());
+                            format!("{file}@{}", tab.cursor_line + 1)
+                        })
+                        .collect();
+                    crate::log!(
+                        "session",
+                        "window {} saved: columns {:?}, widths {:?}, cursors [{}]",
+                        index + 1,
+                        counts,
+                        widths,
+                        cursors.join(", ")
+                    );
+                }
+            }
+            Err(error) => crate::log!("session", "cannot write {}: {error}", path.display()),
+        }
+    }
+
+    /// Ask for one write about a second after the last layout or cursor
+    /// change.
+    pub fn schedule_session_save(self: &Rc<Self>) {
+        if self.session_paths.is_none()
+            || self.session_restoring.get()
+            || self.session_switching.get()
+        {
+            return;
+        }
+        if let Some(source) = self.session_timer.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(Duration::from_secs(1), move || {
+            if let Some(state) = weak.upgrade() {
+                // The one-shot has fired: forget its id before saving, so a
+                // later schedule never removes a source that no longer exists.
+                *state.session_timer.borrow_mut() = None;
+                state.save_session_now();
+            }
+        });
+        *self.session_timer.borrow_mut() = Some(source);
+    }
+
+    fn write_session_to(self: &Rc<Self>, name: &str) -> bool {
+        let Some(path) = self.session_file(name) else {
+            return false;
+        };
+        let windows = self.window_list();
+        if windows.is_empty() {
+            return false;
+        }
+        let focused = windows
+            .iter()
+            .position(|window| {
+                self.last_focused
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|open| Rc::ptr_eq(&open, window))
+            })
+            .unwrap_or(0);
+        let session = Session {
+            focused_window: focused,
+            windows: windows
+                .iter()
+                .map(|window| window.session_state())
+                .collect(),
+        };
+        match session::save(&path, &session) {
+            Ok(()) => {
+                crate::log!(
+                    "session",
+                    "saved {name} ({} windows, {} views)",
+                    session.windows.len(),
+                    session.view_count()
+                );
+                true
+            }
+            Err(error) => {
+                self.toast_active(&format!("Cannot save the session: {error}"));
+                crate::log!("session", "cannot write {}: {error}", path.display());
+                false
+            }
+        }
+    }
+
+    fn toast_active(&self, text: &str) {
+        if let Some(window) = self.active_window() {
+            window.toast(text);
+        }
+    }
+
+    /// `session.save-as`: copy the working session to a new name and switch.
+    pub fn session_save_as(self: &Rc<Self>, name: &str) {
+        let name = name.trim();
+        if !session::valid_name(name) {
+            self.toast_active("A session name can't be empty or contain “/”.");
+            return;
+        }
+        if name == self.session_name() {
+            return;
+        }
+        if self.session_file(name).is_some_and(|path| path.exists()) {
+            self.toast_active(&format!("A session named “{name}” already exists."));
+            return;
+        }
+        if self.write_session_to(name) {
+            self.set_session_name(name);
+            crate::log!("session", "switched to new session {name}");
+        }
+    }
+
+    /// `session.rename`: rename the session in use, or `from` when the picker
+    /// names another one.
+    pub fn session_rename(self: &Rc<Self>, from: Option<&str>, name: &str) {
+        let name = name.trim();
+        if !session::valid_name(name) {
+            self.toast_active("A session name can't be empty or contain “/”.");
+            return;
+        }
+        let old = from.unwrap_or("").to_string();
+        let old = if old.is_empty() {
+            self.session_name()
+        } else {
+            old
+        };
+        if name == old {
+            return;
+        }
+        let Some(old_path) = self.session_file(&old) else {
+            return;
+        };
+        let Some(new_path) = self.session_file(name) else {
+            return;
+        };
+        if new_path.exists() {
+            self.toast_active(&format!("A session named “{name}” already exists."));
+            return;
+        }
+        if old_path.exists()
+            && let Err(error) = std::fs::rename(&old_path, &new_path)
+        {
+            self.toast_active(&format!("Cannot rename the session: {error}"));
+            return;
+        }
+        if old == self.session_name() {
+            self.set_session_name(name);
+        }
+        crate::log!("session", "renamed {old} to {name}");
+    }
+
+    /// `session.delete`: ask, then remove a session that is not in use.
+    pub fn session_delete_ask(self: &Rc<Self>, name: &str) {
+        let name = name.trim();
+        if name == self.session_name() {
+            self.toast_active("The session in use can't be deleted.");
+            return;
+        }
+        let Some(path) = self.session_file(name) else {
+            return;
+        };
+        if !path.exists() {
+            self.toast_active(&format!("There is no session named “{name}”."));
+            return;
+        }
+        let Some(parent) = self.active_window() else {
+            return;
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Delete the session “{name}”?")),
+            Some("Its saved windows and files will be forgotten. The files themselves stay."),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let label = name.to_string();
+        dialog.choose(
+            Some(parent.gtk_window()),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() != "delete" {
+                    return;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => crate::log!("session", "deleted {label}"),
+                    Err(error) => crate::log!("session", "cannot delete {label}: {error}"),
+                }
+            },
+        );
+    }
+
+    /// `session.open`: save-check every window, close them, then restore the
+    /// other session.
+    pub fn session_open(self: &Rc<Self>, name: &str) {
+        let name = name.trim();
+        if !session::valid_name(name) {
+            self.toast_active("A session name can't be empty or contain “/”.");
+            return;
+        }
+        if name == self.session_name() {
+            return;
+        }
+        if self.window_list().is_empty() {
+            self.set_session_name(name);
+            self.ensure_started(true);
+            return;
+        }
+        self.save_session_now();
+        self.session_switching.set(true);
+        let windows = self.window_list();
+        self.check_windows_for_switch(windows, 0, name.to_string());
+    }
+
+    fn check_windows_for_switch(
+        self: &Rc<Self>,
+        windows: Vec<Rc<EditorWindow>>,
+        index: usize,
+        name: String,
+    ) {
+        if index >= windows.len() {
+            self.finish_session_switch(windows, name);
+            return;
+        }
+        let state = self.clone();
+        let window = windows[index].clone();
+        window.session_check(Box::new(move |ok| {
+            if !ok {
+                state.session_switching.set(false);
+                crate::log!("session", "switch to {name} cancelled");
+                return;
+            }
+            state.check_windows_for_switch(windows, index + 1, name);
+        }));
+    }
+
+    fn finish_session_switch(self: &Rc<Self>, windows: Vec<Rc<EditorWindow>>, name: String) {
+        for window in windows {
+            window.finish_session_switch();
+        }
+        self.session_switching.set(false);
+        self.set_session_name(&name);
+        crate::log!("session", "switching to {name}");
+        self.restore_current_session();
+    }
+
     /// Every action is a named command; these app actions only build the
     /// invocation, and the config's accelerator strings are installed here.
     /// Commands with arguments (the scheme chooser and drag reorder) have no
@@ -166,6 +658,34 @@ impl State {
             let invoked = command.name.to_string();
             action.connect_activate(move |_, _| {
                 state.dispatch(Caller::Hotkey, Invocation::new(&invoked));
+            });
+            self.application.add_action(&action);
+        }
+        #[cfg(debug_assertions)]
+        {
+            // A Broadway/live-run hook for the session dialogs that cannot be
+            // driven without pointer or keyboard input.
+            let action = gio::SimpleAction::new("session-test", Some(glib::VariantTy::STRING));
+            let state = self.clone();
+            action.connect_activate(move |_, parameter| {
+                let Some(text) = parameter.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                let (verb, argument) = text.split_once(':').unwrap_or((text.as_str(), ""));
+                crate::log!("session", "debug action {verb} {argument:?}");
+                match verb {
+                    "save-as" => state.session_save_as(argument),
+                    "open" => state.session_open(argument),
+                    "rename" => state.session_rename(None, argument),
+                    "delete" => state.session_delete_ask(argument),
+                    "save" => state.save_session_now(),
+                    "manage" => {
+                        if let Some(window) = state.active_window() {
+                            crate::session_picker::manage(&state, &window);
+                        }
+                    }
+                    _ => crate::log!("session", "unknown debug action {verb:?}"),
+                }
             });
             self.application.add_action(&action);
         }
@@ -347,6 +867,15 @@ impl State {
     /// The window's `close-request` handler calls this once the close is
     /// certain; the `destroy` handler may repeat it harmlessly.
     pub fn unregister_window(&self, window: &adw::ApplicationWindow) {
+        // Saving the last window must happen while it is still in the list;
+        // the empty workspace rule then leaves that file alone afterwards.
+        if self.windows.borrow().len() <= 1
+            && !self.session_ending.get()
+            && !self.session_restoring.get()
+            && !self.session_switching.get()
+        {
+            self.save_session_now();
+        }
         let removed = {
             let mut windows = self.windows.borrow_mut();
             forget_where(&mut windows, |open| open.gtk_window() == window)
@@ -363,6 +892,15 @@ impl State {
         if removed {
             let open = self.windows.borrow().len();
             crate::log!("window", "closed ({open} open)");
+            // A window close is a session save point. With no windows left the
+            // empty workspace leaves the previous file alone, so the last
+            // layout is still there on the next start.
+            if !self.session_ending.get()
+                && !self.session_restoring.get()
+                && !self.session_switching.get()
+            {
+                self.save_session_now();
+            }
         }
     }
 
@@ -382,8 +920,10 @@ impl State {
         window
     }
 
-    /// Raise the last focused window, or open one when none exists.
+    /// Raise the last focused window, restoring the working session on the
+    /// first activation; with no session, open one window.
     pub fn show_window(self: &Rc<Self>) {
+        self.ensure_started(true);
         match self.active_window() {
             Some(window) => window.present(),
             None => {
@@ -406,6 +946,9 @@ impl State {
         folder: Option<PathBuf>,
         new_window: bool,
     ) -> Vec<u64> {
+        // File and folder arguments restore the session first and then open
+        // into its focused window. `--new-window` never restores.
+        self.ensure_started(!new_window);
         let window = if new_window {
             self.new_window()
         } else {
@@ -517,6 +1060,7 @@ impl State {
     /// its ✕ button.
     fn quit(self: &Rc<Self>) {
         let windows = self.window_list();
+        self.save_session_now();
         crate::log!("window", "quit asked across {} window(s)", windows.len());
         self.quit_windows(windows, 0);
     }
@@ -751,6 +1295,30 @@ impl State {
             }
             "window.new" => {
                 self.new_window();
+            }
+            "session.manage" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                crate::session_picker::manage(self, &window);
+            }
+            "session.save-as" | "session.open" | "session.rename" | "session.delete" => {
+                let Some(ArgValue::Text(name)) = invocation.get("name") else {
+                    crate::log!("command", "{caller}: {} has no name", invocation.name());
+                    return;
+                };
+                let from = match invocation.get("from") {
+                    Some(ArgValue::Text(from)) => Some(from.as_str()),
+                    _ => None,
+                };
+                match invocation.name() {
+                    "session.save-as" => self.session_save_as(name),
+                    "session.open" => self.session_open(name),
+                    "session.rename" => self.session_rename(from, name),
+                    "session.delete" => self.session_delete_ask(name),
+                    _ => {}
+                }
             }
             "project.open"
             | "project.open-dialog"

@@ -167,6 +167,19 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-menu-item:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-menu-accelerator {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gxl}px; }}
 .gl-menu-note {{ padding: {gs}px {gm}px; color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
+.gl-session-dialog {{ background-color: {BG}; color: {FG}; }}
+.gl-session-list {{ background-color: transparent; }}
+.gl-session-row {{ border-radius: {r}px; }}
+.gl-session-row:hover {{ background-color: {HOVER}; }}
+.gl-session-row:selected {{ background-color: {SELECTED}; }}
+.gl-session-name {{ color: {FG}; font-size: {trow}px; }}
+.gl-session-meta {{ color: alpha({FG}, 0.7); font-size: {tsmall}px; }}
+.gl-session-current {{ color: {FG}; font-size: {tsmall}px; padding: 0 {gs}px; border: {thin}px solid {OUTLINE}; border-radius: {rp}px; }}
+.gl-session-buttons {{ margin-top: {gs}px; }}
+.gl-session-button {{ all: unset; min-height: {banner_h}px; padding: 0 {gm}px; border: {thin}px solid {OUTLINE}; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
+.gl-session-button:hover {{ background-color: {HOVER}; }}
+.gl-session-button.suggested {{ background-color: {SELECTED}; }}
+.gl-session-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 /* A compact −/value/+ row in the ☰ menu's View section. It borrows the menu
    row's start padding and vertical padding so its label lines up with every
    other row; the −/value/+ group sits at the right like a shortcut hint. */
