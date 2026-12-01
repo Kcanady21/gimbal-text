@@ -4,13 +4,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 
 use crate::look::Look;
 use crate::window::EditorWindow;
+use gt_core::cli::OpenRequest;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
 use gt_core::config::{self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MIN_EDITOR_ZOOM, MIN_SCALE};
 use gt_core::paths;
@@ -21,6 +22,17 @@ pub const SCALE_STEP: f64 = 0.05;
 /// One step of `view.text-zoom-*`.
 pub const EDITOR_ZOOM_STEP: f64 = 0.10;
 
+/// Keys that Vim mode owns. While Vim mode is on these are not application
+/// accelerators, so GtkSourceView's Vim context receives them; the ☰ menu
+/// still shows them (Kyle, Nov 30). Compared after lowercasing.
+pub const VIM_TAKEN_ACCELERATORS: &[&str] = &[
+    "<control>w",
+    "<control>i",
+    "<control>h",
+    "<control>g",
+    "<control><shift>g",
+];
+
 pub struct State {
     application: adw::Application,
     config: RefCell<Config>,
@@ -28,8 +40,26 @@ pub struct State {
     pub look: Rc<Look>,
     scale: Cell<f64>,
     windows: RefCell<Vec<Rc<EditorWindow>>>,
+    /// The window that was focused last; the second launch opens there.
+    last_focused: RefCell<Weak<EditorWindow>>,
+    /// `--wait` calls still waiting on tabs. A tab close finishes the matching
+    /// call with `ApplicationCommandLine::done()`.
+    waiters: RefCell<Vec<Rc<Waiter>>>,
+    next_tab_id: Cell<u64>,
     /// Unsaved buffers found at start. The first window takes them.
     recovered: RefCell<Vec<gt_core::recovery::Recovered>>,
+    /// GTK said the session is ending. Closing must then stay silent, as M1c
+    /// decided: recovery snapshots already keep the edits for the next start.
+    session_ending: Cell<bool>,
+}
+
+/// One `--wait` still in progress: the tabs it follows, the launching
+/// command line to finish, and the application hold that keeps the primary
+/// alive until then.
+struct Waiter {
+    tabs: RefCell<Vec<u64>>,
+    command_line: gio::ApplicationCommandLine,
+    _hold: gio::ApplicationHoldGuard,
 }
 
 impl State {
@@ -68,13 +98,27 @@ impl State {
             config_path,
             look,
             windows: RefCell::new(Vec::new()),
+            last_focused: RefCell::new(Weak::new()),
+            waiters: RefCell::new(Vec::new()),
+            next_tab_id: Cell::new(0),
             recovered: RefCell::new(recovered),
+            session_ending: Cell::new(false),
         });
         state.install_actions();
         let weak = Rc::downgrade(&state);
         state.look.set_on_scheme_change(move || {
             if let Some(state) = weak.upgrade() {
                 state.apply_style_scheme();
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        state.application.connect_query_end(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.session_ending.set(true);
+                crate::log!(
+                    "session",
+                    "the session is ending; windows close without asking and recovery keeps the edits"
+                );
             }
         });
         let config = state.config.borrow();
@@ -120,11 +164,29 @@ impl State {
                 state.dispatch(Caller::Hotkey, Invocation::new(&invoked));
             });
             self.application.add_action(&action);
-            let accelerators = self.config.borrow().accelerators(command.name);
-            if !accelerators.is_empty() {
-                let refs: Vec<&str> = accelerators.iter().map(String::as_str).collect();
-                self.application
-                    .set_accels_for_action(&format!("app.{action_name}"), &refs);
+        }
+        self.apply_shortcuts();
+    }
+
+    /// Install the configured accelerators, leaving the Vim-owned keys alone
+    /// while Vim mode is on.
+    fn apply_shortcuts(&self) {
+        let vim = self.config.borrow().vim_mode;
+        for command in command::COMMANDS
+            .iter()
+            .filter(|command| command.args.is_empty())
+        {
+            let action = format!("app.{}", action_name(command.name));
+            let accelerators: Vec<String> = self
+                .config
+                .borrow()
+                .accelerators(command.name)
+                .into_iter()
+                .filter(|accelerator| !(vim && vim_takes(accelerator)))
+                .collect();
+            let refs: Vec<&str> = accelerators.iter().map(String::as_str).collect();
+            self.application.set_accels_for_action(&action, &refs);
+            if !refs.is_empty() {
                 crate::log!("shortcut", "{} is {}", command.name, refs.join(", "));
             }
         }
@@ -162,18 +224,194 @@ impl State {
 
     pub fn register_window(&self, window: &Rc<EditorWindow>) {
         self.windows.borrow_mut().push(window.clone());
+        if self.last_focused.borrow().upgrade().is_none() {
+            *self.last_focused.borrow_mut() = Rc::downgrade(window);
+        }
     }
 
-    /// The window's `destroy` handler calls this once the close is certain.
+    /// The window's `close-request` handler calls this once the close is
+    /// certain; the `destroy` handler may repeat it harmlessly.
     pub fn unregister_window(&self, window: &adw::ApplicationWindow) {
         let removed = {
             let mut windows = self.windows.borrow_mut();
             forget_where(&mut windows, |open| open.gtk_window() == window)
         };
+        {
+            let mut focused = self.last_focused.borrow_mut();
+            if focused
+                .upgrade()
+                .is_some_and(|open| open.gtk_window() == window)
+            {
+                *focused = Weak::new();
+            }
+        }
         if removed {
             let open = self.windows.borrow().len();
             crate::log!("window", "closed ({open} open)");
         }
+    }
+
+    /// The window that last had focus, so a second launch opens there even
+    /// when the terminal that started it holds focus now.
+    pub fn note_focused(&self, window: &Rc<EditorWindow>) {
+        *self.last_focused.borrow_mut() = Rc::downgrade(window);
+    }
+
+    /// A new window with its untitled tab (or the recovered buffers, for the
+    /// first window after a crash).
+    pub fn new_window(self: &Rc<Self>) -> Rc<EditorWindow> {
+        let window = EditorWindow::new(self, &self.application);
+        self.register_window(&window);
+        window.present();
+        crate::log_verbose!("window", "presented a new window");
+        window
+    }
+
+    /// Raise the last focused window, or open one when none exists.
+    pub fn show_window(self: &Rc<Self>) {
+        match self.active_window() {
+            Some(window) => window.present(),
+            None => {
+                self.new_window();
+            }
+        }
+    }
+
+    /// Open command-line files as tabs in the focused window (or a new one).
+    /// The returned tab ids let `--wait` follow those tabs.
+    pub fn open_files(self: &Rc<Self>, files: &[OpenRequest], new_window: bool) -> Vec<u64> {
+        let window = if new_window {
+            self.new_window()
+        } else {
+            match self.active_window() {
+                Some(window) => {
+                    window.present();
+                    window
+                }
+                None => self.new_window(),
+            }
+        };
+        let mut tabs = Vec::new();
+        for file in files {
+            let admin = file.path.to_str().and_then(paths::admin_path);
+            let tab = match admin {
+                Some(path) => window.open_admin_path_at(&path, file.line, file.column),
+                None => window.open_path_at(&file.path, file.line, file.column),
+            };
+            if let Some(tab) = tab {
+                tabs.push(tab);
+            }
+        }
+        crate::log!(
+            "open",
+            "opened {} file(s) in a {} window",
+            files.len(),
+            if new_window { "new" } else { "focused" }
+        );
+        tabs
+    }
+
+    /// A new tab's identity for `--wait`; never reused in one process.
+    pub fn next_tab_id(&self) -> u64 {
+        let id = self.next_tab_id.get() + 1;
+        self.next_tab_id.set(id);
+        id
+    }
+
+    /// Remember a `--wait` and return at once. GIO keeps the launching process
+    /// alive until [`finish_waiter`] sets the exit status and calls `done()`;
+    /// holding the application keeps the primary alive for as long as any tab
+    /// is still followed. There is no nested main loop, so two waiters finish
+    /// in the order their tabs close.
+    pub fn wait_for_tabs(
+        self: &Rc<Self>,
+        tabs: Vec<u64>,
+        command_line: &gio::ApplicationCommandLine,
+    ) {
+        if tabs.is_empty() {
+            return;
+        }
+        let waiter = Rc::new(Waiter {
+            tabs: RefCell::new(tabs),
+            command_line: command_line.clone(),
+            _hold: self.application.hold(),
+        });
+        crate::log!(
+            "wait",
+            "waiting for {} tab(s) to close",
+            waiter.tabs.borrow().len()
+        );
+        self.waiters.borrow_mut().push(waiter);
+    }
+
+    /// One tab went away, closing with its window or by a command. Finish every
+    /// `--wait` whose set is now empty.
+    pub fn tab_closed(&self, id: u64) {
+        let mut finished = Vec::new();
+        {
+            let mut waiters = self.waiters.borrow_mut();
+            let mut index = 0;
+            while index < waiters.len() {
+                let empty = {
+                    let mut tabs = waiters[index].tabs.borrow_mut();
+                    tabs.retain(|tab| *tab != id);
+                    tabs.is_empty()
+                };
+                if empty {
+                    finished.push(waiters.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        for waiter in finished {
+            finish_waiter(waiter);
+        }
+    }
+
+    /// `app.quit` finishes every waiter still pending, the same way a tab
+    /// close does.
+    fn cancel_waiters(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        for waiter in waiters {
+            finish_waiter(waiter);
+        }
+    }
+
+    /// Whether the session manager is ending the session (logout, shutdown).
+    pub fn session_ending(&self) -> bool {
+        self.session_ending.get()
+    }
+
+    /// Ctrl+Q and ☰ → Quit: ask each window in turn, stopping at the first
+    /// Cancel, and only then quit. Each window follows the same close rules as
+    /// its ✕ button.
+    fn quit(self: &Rc<Self>) {
+        let windows = self.window_list();
+        crate::log!("window", "quit asked across {} window(s)", windows.len());
+        self.quit_windows(windows, 0);
+    }
+
+    fn quit_windows(self: &Rc<Self>, windows: Vec<Rc<EditorWindow>>, index: usize) {
+        if index >= windows.len() {
+            self.cancel_waiters();
+            self.application.quit();
+            return;
+        }
+        let window = windows[index].clone();
+        if !self.is_open(&window) {
+            self.quit_windows(windows, index + 1);
+            return;
+        }
+        let state = self.clone();
+        window.request_close(Box::new(move || state.quit_windows(windows, index + 1)));
+    }
+
+    fn is_open(&self, window: &Rc<EditorWindow>) -> bool {
+        self.windows
+            .borrow()
+            .iter()
+            .any(|open| Rc::ptr_eq(open, window))
     }
 
     pub fn apply_editor_options(&self) {
@@ -196,6 +434,12 @@ impl State {
 
     fn active_window(&self) -> Option<Rc<EditorWindow>> {
         let windows = self.window_list();
+        // The last focused window may have closed between the two steps.
+        if let Some(focused) = self.last_focused.borrow().upgrade()
+            && windows.iter().any(|window| Rc::ptr_eq(window, &focused))
+        {
+            return Some(focused);
+        }
         windows
             .iter()
             .find(|window| window.gtk_window().is_active())
@@ -255,7 +499,17 @@ impl State {
         for window in self.window_list() {
             window.set_vim_mode(on);
         }
-        crate::log!("vim", "mode {}", if on { "on" } else { "off" });
+        self.apply_shortcuts();
+        crate::log!(
+            "vim",
+            "mode {}; Ctrl+W, Ctrl+I, Ctrl+H, Ctrl+G and Ctrl+Shift+G {}",
+            if on { "on" } else { "off" },
+            if on {
+                "go to Vim"
+            } else {
+                "are app shortcuts again"
+            }
+        );
     }
 
     /// Turn spell check on or off for the active tab's file type. On writes a
@@ -326,12 +580,10 @@ impl State {
         match invocation.name() {
             "app.quit" => {
                 crate::log!("command", "{caller} quits");
-                self.application.quit();
+                self.quit();
             }
             "window.new" => {
-                let window = EditorWindow::new(self, &self.application);
-                self.register_window(&window);
-                window.present();
+                self.new_window();
             }
             "view.scale-up" => self.set_scale(self.scale.get() + SCALE_STEP),
             "view.scale-down" => self.set_scale(self.scale.get() - SCALE_STEP),
@@ -482,6 +734,11 @@ fn action_name(command: &str) -> String {
     command.replace('.', "-")
 }
 
+/// Whether Vim mode owns this accelerator, so the app must leave it alone.
+fn vim_takes(accelerator: &str) -> bool {
+    VIM_TAKEN_ACCELERATORS.contains(&accelerator.to_ascii_lowercase().as_str())
+}
+
 /// Remove the first entry that matches. Returns whether one was removed; a
 /// second close of the same window is a no-op.
 fn forget_where<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
@@ -494,9 +751,42 @@ fn forget_where<T>(items: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> bool {
     }
 }
 
+/// Finish one `--wait`: set its exit status, then `done()`. For a remote
+/// invocation `done()` terminates the launching process; for a local first
+/// launch it does nothing, so dropping the waiter's application hold is what
+/// lets the process leave its main loop once the last window is gone.
+fn finish_waiter(waiter: Rc<Waiter>) {
+    waiter.command_line.set_exit_code(glib::ExitCode::SUCCESS);
+    waiter.command_line.done();
+    crate::log!("wait", "waited tabs are closed");
+}
+
 #[cfg(test)]
 mod tests {
     use super::forget_where;
+    use super::vim_takes;
+
+    #[test]
+    fn vim_mode_takes_the_five_named_keys_and_no_others() {
+        for accelerator in [
+            "<Control>w",
+            "<Control>i",
+            "<Control>h",
+            "<Control>g",
+            "<Control><Shift>g",
+            "<Control><Shift>G",
+        ] {
+            assert!(vim_takes(accelerator), "{accelerator}");
+        }
+        for accelerator in [
+            "<Control>s",
+            "<Control>Page_Down",
+            "<Control>f",
+            "<Control>q",
+        ] {
+            assert!(!vim_takes(accelerator), "{accelerator}");
+        }
+    }
 
     #[test]
     fn forgetting_a_window_removes_only_that_one() {

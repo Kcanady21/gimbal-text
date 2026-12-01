@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Placeholder for Gimbal Text. Kyle designs the real icon later. A
+     symbolic document with text lines, drawn at 128 px so it scales down. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <path d="M 30 12 L 74 12 L 98 36 L 98 116 L 30 116 Z"
+        fill="none" stroke="#2e3436" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M 74 12 L 74 36 L 98 36"
+        fill="none" stroke="#2e3436" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M 44 58 L 84 58 M 44 74 L 84 74 M 44 90 L 70 90"
+        fill="none" stroke="#2e3436" stroke-width="8" stroke-linecap="round"/>
+</svg>

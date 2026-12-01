@@ -77,11 +77,12 @@ bytes. Exit codes are distinct:
 - `packaging/io.github.kcanady21.GimbalText.policy` declares
   `io.github.kcanady21.GimbalText.save-root`, message
   “Authentication is required to save a file as administrator.”,
-  `auth_admin_keep` for the active session, and the `exec.path` annotation
+  `auth_admin` for the active session (changed from `auth_admin_keep` in
+  M1e, so every save asks), and the `exec.path` annotation
   `/usr/libexec/gimbal-text-save-root`.
 - `gt-core::paths::SAVE_ROOT_PATH` is the same path. A development build falls
-  back to the helper next to `gimbal-text` (`target/…`); `GIMBAL_TEXT_SAVE_ROOT`
-  overrides it for a hand test.
+  back to the helper next to `gimbal-text` (`target/…`);
+  `GIMBAL_TEXT_SAVE_ROOT` overrides it only in a debug build (M1e).
 - `gt-ui/src/root.rs` runs `pkexec <helper> <read|write> <path>` with
   `gio::Subprocess` (stdin/stdout/stderr pipes) and
   `communicate_future(Some(bytes))`, so the password dialog never blocks the
@@ -209,8 +210,8 @@ bytes. Exit codes are distinct:
 ## Still needs a live check by Claude or Kyle
 
 - Install the helper at `/usr/libexec/gimbal-text-save-root` and the policy,
-  then **Save as Administrator** on a root-owned file, including the second
-  save inside polkit's `auth_admin_keep` window, and a cancelled password.
+  then **Save as Administrator** on a root-owned file, including a second
+  save (which asks again under `auth_admin`), and a cancelled password.
 - Preserve a real SELinux label and a real POSIX ACL through an administrator
   save (the unit environment only has `user.*` xattrs).
 - Open a root-owned unreadable file normally → **Open as Administrator**; and
@@ -243,8 +244,7 @@ bytes. Exit codes are distinct:
   `g_subprocess_communicate` writes the given bytes to the stdin pipe, reads
   stdout/stderr to EOF, and reaps the child.
 - `pkexec(1)` and the polkit `policyconfig` DTD — the `exec.path` annotation
-  binds the helper program to the action; `auth_admin_keep` keeps the
-  authorisation for a few minutes.
+  binds the helper program to the action; `auth_admin` asks on every save.
 
 ## Files
 

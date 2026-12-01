@@ -11,6 +11,9 @@
     pkexec maps the helper program to this action through exec.path. Keep the
     path in step with gt-core's paths::SAVE_ROOT_PATH and the packaging install
     destination.
+
+    auth_admin asks for the password on every save (Kyle, Nov 30). Nothing is
+    remembered for the session.
   -->
   <action id="io.github.kcanady21.GimbalText.save-root">
     <description>Save a file as administrator</description>
@@ -18,7 +21,7 @@
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gimbal-text-save-root</annotate>
   </action>

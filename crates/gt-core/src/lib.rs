@@ -9,7 +9,9 @@ pub const APP_ID: &str = "io.github.kcanady21.GimbalText";
 pub const APP_NAME: &str = "Gimbal Text";
 pub const BINARY: &str = "gimbal-text";
 pub const SAVE_ROOT_BINARY: &str = "gimbal-text-save-root";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod cli;
 pub mod command;
 pub mod config;
 pub mod document;

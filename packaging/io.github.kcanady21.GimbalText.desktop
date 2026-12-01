@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Gimbal Text
+GenericName=Text Editor
+Comment=View and edit text and code files
+Exec=gimbal-text %U
+Icon=io.github.kcanady21.GimbalText-symbolic
+Terminal=false
+Categories=GNOME;GTK;Utility;TextEditor;
+Keywords=write;editor;code;text;nix;
+StartupNotify=true
+# GNOME Text Editor's list, plus Markdown, Nix and the common source and
+# config types. Gimbal Files' "Open With" offers an application only for the
+# types its desktop file declares, so this list is the integration.
+MimeType=text/plain;application/x-zerosize;text/markdown;text/x-nix;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-java;text/x-csharp;text/x-python;text/rust;text/x-go;text/x-lua;text/x-perl;text/x-ruby;application/x-shellscript;text/x-makefile;text/x-cmake;text/x-meson;text/x-diff;text/x-patch;application/sql;text/x-tex;text/x-vcard;text/x-vcalendar;text/x-modelica;text/html;text/css;text/javascript;application/javascript;application/json;application/xml;text/xml;application/yaml;text/x-yaml;application/toml;application/x-desktop;text/csv;text/tab-separated-values;text/x-log;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=gimbal-text --new-window

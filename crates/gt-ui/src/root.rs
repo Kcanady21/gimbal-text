@@ -14,6 +14,8 @@ use gtk::glib;
 
 const PKEXEC: &str = "pkexec";
 const LOG_PREFIX: &str = "[gimbal-text-save-root]";
+/// Shown instead of starting `pkexec` when the installed helper is absent.
+pub const HELPER_MISSING: &str = "The administrator helper isn't installed.";
 
 /// One finished helper run. A non-zero status is still a `Result::Ok` here;
 /// [`Output::into_success`] turns it into the message the window shows.
@@ -33,30 +35,67 @@ impl Output {
     }
 }
 
-/// Where the helper is. The installed path is the policy's `exec.path`; a
-/// development build keeps the helper next to `gimbal-text` in `target/…`.
+/// Where the helper is. In a release build this is only the installed path
+/// that the policy binds to (`SAVE_ROOT_PATH`; M1f makes it a build-time
+/// setting). A development build may also use `GIMBAL_TEXT_SAVE_ROOT` or the
+/// helper next to `gimbal-text` in `target/…`.
+///
+/// A helper next to a user-writable binary must never be `pkexec`ed in a
+/// release build: any program running as the user could replace it, and
+/// `pkexec` would run it as root under its generic prompt.
 pub fn helper_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("GIMBAL_TEXT_SAVE_ROOT") {
-        return PathBuf::from(path);
-    }
     let installed = PathBuf::from(gt_core::paths::SAVE_ROOT_PATH);
-    if installed.is_file() {
-        return installed;
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .map(|folder| folder.join(gt_core::SAVE_ROOT_BINARY))
-        })
-        .unwrap_or(installed)
+    #[cfg(debug_assertions)]
+    let env_override = std::env::var_os("GIMBAL_TEXT_SAVE_ROOT").map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let env_override = None;
+    #[cfg(debug_assertions)]
+    let next_to_binary = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()
+            .map(|folder| folder.join(gt_core::SAVE_ROOT_BINARY))
+    });
+    #[cfg(not(debug_assertions))]
+    let next_to_binary = None;
+    choose_helper(
+        installed.clone(),
+        installed.is_file(),
+        next_to_binary,
+        env_override,
+        cfg!(debug_assertions),
+    )
 }
 
-/// The exact `pkexec` command line, for tests and logs.
+/// The pure part of [`helper_path`], testable for both build kinds. A release
+/// build ignores the environment and the binary folder entirely.
+fn choose_helper(
+    installed: PathBuf,
+    installed_exists: bool,
+    next_to_binary: Option<PathBuf>,
+    env_override: Option<PathBuf>,
+    debug: bool,
+) -> PathBuf {
+    if !debug {
+        return installed;
+    }
+    if let Some(path) = env_override {
+        return path;
+    }
+    if installed_exists {
+        return installed;
+    }
+    next_to_binary.unwrap_or(installed)
+}
+
+/// The exact `pkexec` command line, for tests.
+#[cfg(test)]
 pub fn command(mode: &str, path: &Path) -> Vec<OsString> {
+    command_with(&helper_path(), mode, path)
+}
+
+fn command_with(helper: &Path, mode: &str, path: &Path) -> Vec<OsString> {
     vec![
         OsString::from(PKEXEC),
-        helper_path().into_os_string(),
+        helper.as_os_str().to_os_string(),
         OsString::from(mode),
         path.as_os_str().to_os_string(),
     ]
@@ -69,9 +108,21 @@ pub fn run(
     input: Option<Vec<u8>>,
     done: impl FnOnce(Result<Output, String>) + 'static,
 ) {
+    let helper = helper_path();
+    if !helper.is_file() {
+        // In a release build this is the only path; never fall back to a
+        // user-writable file next to the binary, and never call pkexec.
+        crate::log!(
+            "admin",
+            "the administrator helper is not installed at {}",
+            helper.display()
+        );
+        done(Err(HELPER_MISSING.to_string()));
+        return;
+    }
     let mode = mode.to_string();
     let path = path.to_path_buf();
-    let argv = command(&mode, &path);
+    let argv = command_with(&helper, &mode, &path);
     let refs: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
     let flags = gio::SubprocessFlags::STDIN_PIPE
         | gio::SubprocessFlags::STDOUT_PIPE
@@ -189,6 +240,56 @@ mod tests {
             failure_message(9, "  \n"),
             "The administrator helper exited with status 9."
         );
+    }
+
+    #[test]
+    fn a_debug_build_honours_the_environment_override() {
+        let chosen = choose_helper(
+            PathBuf::from("/usr/libexec/gimbal-text-save-root"),
+            true,
+            Some(PathBuf::from("/build/gimbal-text-save-root")),
+            Some(PathBuf::from("/tmp/my-helper")),
+            true,
+        );
+        assert_eq!(chosen, Path::new("/tmp/my-helper"));
+    }
+
+    #[test]
+    fn a_debug_build_prefers_the_installed_helper() {
+        let chosen = choose_helper(
+            PathBuf::from("/usr/libexec/gimbal-text-save-root"),
+            true,
+            Some(PathBuf::from("/build/gimbal-text-save-root")),
+            None,
+            true,
+        );
+        assert_eq!(chosen, Path::new("/usr/libexec/gimbal-text-save-root"));
+    }
+
+    #[test]
+    fn a_debug_build_falls_back_to_the_binary_folder() {
+        let chosen = choose_helper(
+            PathBuf::from("/usr/libexec/gimbal-text-save-root"),
+            false,
+            Some(PathBuf::from("/build/gimbal-text-save-root")),
+            None,
+            true,
+        );
+        assert_eq!(chosen, Path::new("/build/gimbal-text-save-root"));
+    }
+
+    #[test]
+    fn a_release_build_uses_only_the_installed_path() {
+        let installed = PathBuf::from("/usr/libexec/gimbal-text-save-root");
+        let chosen = choose_helper(
+            installed.clone(),
+            false,
+            Some(PathBuf::from("/home/user/.local/bin/gimbal-text-save-root")),
+            Some(PathBuf::from("/tmp/my-helper")),
+            false,
+        );
+        assert_eq!(chosen, installed);
+        assert_eq!(HELPER_MISSING, "The administrator helper isn't installed.");
     }
 
     #[test]

@@ -59,6 +59,9 @@ struct Vim {
 }
 
 struct Tab {
+    /// Stable for this tab's lifetime; `--wait` follows it until the tab
+    /// closes.
+    id: u64,
     name: RefCell<String>,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
@@ -87,6 +90,10 @@ struct Tab {
     /// A save went through the helper, so later saves do too.
     admin: Cell<bool>,
 }
+
+/// One save's completion, called only after the bytes reached disk. Dropping
+/// it without calling means the save failed or was cancelled.
+type SaveDone = Box<dyn FnOnce(&Rc<EditorWindow>, &Rc<Tab>)>;
 
 impl Tab {
     fn apply_options(&self, config: &Config) {
@@ -160,6 +167,13 @@ impl Tab {
         let offset = self.buffer.cursor_position();
         let iter = self.buffer.iter_at_offset(offset);
         (iter.line(), iter.line_offset())
+    }
+
+    /// Move to a 1-based line and column from the command line.
+    fn put_position(&self, line: Option<u32>, column: Option<u32>) {
+        if let Some((line, column)) = position(line, column) {
+            self.put_cursor(line, column);
+        }
     }
 
     fn put_cursor(&self, line: i32, column: i32) {
@@ -304,6 +318,9 @@ pub struct EditorWindow {
     vim_command_bar: gtk::Label,
     toast: adw::ToastOverlay,
     blur: RefCell<Blur>,
+    /// Set once the window is committed to closing, so a second
+    /// `close-request` does not ask again.
+    closing: Cell<bool>,
 }
 
 impl EditorWindow {
@@ -404,14 +421,53 @@ impl EditorWindow {
             vim_command_bar,
             toast,
             blur: RefCell::new(blur),
+            closing: Cell::new(false),
         });
         // `destroy` runs after the window can no longer be closed and before
-        // its GObject goes away. A future close-request prompt can still stop
-        // the close; this handler only forgets a window that really closed.
+        // its GObject goes away. `close-request` is the reliable moment to ask
+        // about unsaved tabs, unregister the window and report its tabs closed.
         let weak_state = Rc::downgrade(state);
+        let weak_ui = Rc::downgrade(&ui);
+        ui.window.connect_close_request(move |window| {
+            let (Some(ui), Some(state)) = (weak_ui.upgrade(), weak_state.upgrade()) else {
+                return glib::Propagation::Proceed;
+            };
+            if ui.closing.get() || state.session_ending() {
+                // The decision was made already, or the session is ending:
+                // silent, and recovery keeps the edits (M1c).
+                ui.note_tabs_closed();
+                state.unregister_window(window);
+                return glib::Propagation::Proceed;
+            }
+            let modified = ui.modified_tabs();
+            if modified.is_empty() {
+                ui.note_tabs_closed();
+                state.unregister_window(window);
+                return glib::Propagation::Proceed;
+            }
+            // Nothing is unregistered and no waiter is told anything until
+            // Save All succeeds or Discard All is chosen.
+            ui.confirm_close_window(modified, Box::new(|| {}));
+            glib::Propagation::Stop
+        });
+        let weak_state = Rc::downgrade(state);
+        let weak_ui = Rc::downgrade(&ui);
         ui.window.connect_destroy(move |window| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.note_tabs_closed();
+            }
             if let Some(state) = weak_state.upgrade() {
                 state.unregister_window(window);
+            }
+        });
+        let weak_state = Rc::downgrade(state);
+        let weak_ui = Rc::downgrade(&ui);
+        ui.window.connect_is_active_notify(move |window| {
+            if window.is_active()
+                && let Some(state) = weak_state.upgrade()
+                && let Some(ui) = weak_ui.upgrade()
+            {
+                state.note_focused(&ui);
             }
         });
         header.wire(&ui);
@@ -436,6 +492,111 @@ impl EditorWindow {
 
     pub fn state(&self) -> &Rc<State> {
         &self.state
+    }
+
+    /// The window is going away: every `--wait` following one of its tabs can
+    /// return.
+    fn note_tabs_closed(&self) {
+        for tab in self.tabs.borrow().iter() {
+            self.state.tab_closed(tab.id);
+        }
+    }
+
+    fn modified_tabs(&self) -> Vec<Rc<Tab>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter(|tab| tab.is_modified())
+            .cloned()
+            .collect()
+    }
+
+    /// Ask once for the whole window before the ✕ button or `app.quit` closes
+    /// it. `after` runs only when the window is really closing (there was
+    /// nothing to save, Save All finished, or Discard All was chosen), so
+    /// `app.quit` can move on to the next window.
+    pub fn request_close(self: &Rc<Self>, after: Box<dyn FnOnce()>) {
+        if self.closing.get() {
+            after();
+            return;
+        }
+        let modified = self.modified_tabs();
+        if modified.is_empty() {
+            self.proceed_close();
+            after();
+            return;
+        }
+        self.confirm_close_window(modified, after);
+    }
+
+    fn confirm_close_window(self: &Rc<Self>, modified: Vec<Rc<Tab>>, after: Box<dyn FnOnce()>) {
+        let names: Vec<String> = modified
+            .iter()
+            .map(|tab| tab.name.borrow().clone())
+            .collect();
+        let dialog = adw::AlertDialog::new(Some("Save changes?"), Some(&close_dialog_body(&names)));
+        dialog.add_responses(&[
+            ("cancel", "Cancel"),
+            ("discard", "Discard All"),
+            ("save", "Save All"),
+        ]);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                match close_answer(response.as_str()) {
+                    CloseAnswer::SaveAll => ui.save_tabs_then_close(modified, 0, after),
+                    CloseAnswer::DiscardAll => {
+                        for tab in &modified {
+                            forget_recovery(tab);
+                        }
+                        ui.proceed_close();
+                        after();
+                    }
+                    CloseAnswer::Cancel => {}
+                }
+            },
+        );
+    }
+
+    /// Commit the window to closing. The second `close-request` unregisters
+    /// the window and reports its tabs closed, which finishes `--wait`.
+    fn proceed_close(self: &Rc<Self>) {
+        if self.closing.replace(true) {
+            return;
+        }
+        crate::log!("window", "closing the window");
+        self.window.close();
+    }
+
+    /// Save the modified tabs one at a time. A failed or cancelled save simply
+    /// stops the chain: the window stays open and no waiter is told anything.
+    fn save_tabs_then_close(
+        self: &Rc<Self>,
+        tabs: Vec<Rc<Tab>>,
+        index: usize,
+        after: Box<dyn FnOnce()>,
+    ) {
+        if index >= tabs.len() {
+            self.proceed_close();
+            after();
+            return;
+        }
+        let tab = tabs[index].clone();
+        if !tab.is_modified() {
+            self.save_tabs_then_close(tabs, index + 1, after);
+            return;
+        }
+        let done: SaveDone = Box::new(move |ui, _tab| {
+            ui.save_tabs_then_close(tabs, index + 1, after);
+        });
+        self.save_tab_then(&tab, false, done);
     }
 
     pub fn present(&self) {
@@ -528,6 +689,18 @@ impl EditorWindow {
     }
 
     pub fn open_path(self: &Rc<Self>, path: &Path) {
+        self.open_path_at(path, None, None);
+    }
+
+    /// Open a path as a tab, optionally at a 1-based line and column, and
+    /// return its tab id so `--wait` can follow the tab. An already open file
+    /// is raised and its cursor moved.
+    pub fn open_path_at(
+        self: &Rc<Self>,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+    ) -> Option<u64> {
         if let Some(index) = self
             .tabs
             .borrow()
@@ -535,19 +708,43 @@ impl EditorWindow {
             .position(|tab| tab.path.borrow().as_deref() == Some(path))
         {
             self.activate_tab(index);
-            return;
+            let tab = self.tabs.borrow().get(index).cloned()?;
+            tab.put_position(line, column);
+            return Some(tab.id);
         }
-        let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
-        self.push_tab(tab.clone());
-        self.load_file(&tab, gio::File::for_path(path), None, None);
+        let tab = match self.pristine_untitled() {
+            Some(tab) => tab,
+            None => {
+                let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
+                self.push_tab(tab.clone());
+                tab
+            }
+        };
+        self.load_file(
+            &tab,
+            gio::File::for_path(path),
+            None,
+            position(line, column),
+        );
+        Some(tab.id)
     }
 
     /// Open an `admin://` path: normally when the user can read it, through
     /// the helper when they cannot.
     pub fn open_admin_path(self: &Rc<Self>, path: &Path) {
+        self.open_admin_path_at(path, None, None);
+    }
+
+    /// The `admin://` form of [`Self::open_path_at`]; returns the tab's id as
+    /// that method does.
+    pub fn open_admin_path_at(
+        self: &Rc<Self>,
+        path: &Path,
+        line: Option<u32>,
+        column: Option<u32>,
+    ) -> Option<u64> {
         if paths::can_read(path) {
-            self.open_path(path);
-            return;
+            return self.open_path_at(path, line, column);
         }
         if let Some(index) = self
             .tabs
@@ -556,15 +753,27 @@ impl EditorWindow {
             .position(|tab| tab.path.borrow().as_deref() == Some(path))
         {
             self.activate_tab(index);
-            return;
+            let tab = self.tabs.borrow().get(index).cloned()?;
+            tab.put_position(line, column);
+            return Some(tab.id);
         }
-        let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
+        let tab = match self.pristine_untitled() {
+            Some(tab) => tab,
+            None => {
+                let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
+                self.push_tab(tab.clone());
+                tab
+            }
+        };
         *tab.path.borrow_mut() = Some(path.to_path_buf());
         *tab.file.borrow_mut() = Some(gio::File::for_path(path));
-        self.push_tab(tab.clone());
+        *tab.name.borrow_mut() = document::title_for_path(path);
         tab.notice.set(Notice::Unreadable);
+        self.header.refresh(self);
+        self.update_title();
         self.sync_banner();
-        self.request_admin_read(&tab, path.to_path_buf());
+        self.request_admin_read(&tab, path.to_path_buf(), position(line, column));
+        Some(tab.id)
     }
 
     /// The banner's **Open as Administrator**: read the current tab's path
@@ -577,10 +786,33 @@ impl EditorWindow {
             self.toast("This document has no file to open as administrator.");
             return;
         };
-        self.request_admin_read(&tab, path);
+        self.request_admin_read(&tab, path, None);
     }
 
-    fn request_admin_read(self: &Rc<Self>, tab: &Rc<Tab>, path: PathBuf) {
+    /// A brand-new window has one empty untitled tab. The first file opened
+    /// from the command line takes its place instead of leaving a blank tab.
+    fn pristine_untitled(&self) -> Option<Rc<Tab>> {
+        let tabs = self.tabs.borrow();
+        if tabs.len() != 1 {
+            return None;
+        }
+        let tab = &tabs[0];
+        if tab.path.borrow().is_some()
+            || tab.loaded.get()
+            || tab.buffer.is_modified()
+            || tab.buffer.char_count() != 0
+        {
+            return None;
+        }
+        Some(tab.clone())
+    }
+
+    fn request_admin_read(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        path: PathBuf,
+        restore: Option<(i32, i32)>,
+    ) {
         if tab.loading.replace(true) {
             return;
         }
@@ -594,7 +826,7 @@ impl EditorWindow {
             };
             tab.loading.set(false);
             match result {
-                Ok(bytes) => ui.finish_admin_load(&tab, &path, &bytes),
+                Ok(bytes) => ui.finish_admin_load(&tab, &path, &bytes, restore),
                 Err(message) => {
                     crate::log!("admin", "cannot read {}: {message}", path.display());
                     ui.toast(&format!("Cannot open as administrator: {message}"));
@@ -643,7 +875,7 @@ impl EditorWindow {
         let Some(tab) = self.current_tab() else {
             return;
         };
-        self.save_admin(&tab, false);
+        self.save_admin(&tab, Box::new(|_, _| {}));
     }
 
     fn index_of(&self, tab: &Rc<Tab>) -> Option<usize> {
@@ -653,9 +885,20 @@ impl EditorWindow {
             .position(|candidate| Rc::ptr_eq(candidate, tab))
     }
 
-    /// The banner and dialogs choose the tab by pointer, so keep this public
-    /// to the window's commands.
+    /// Save the tab and close it when the save succeeds.
     fn save_tab(self: &Rc<Self>, tab: &Rc<Tab>, save_as: bool, close_after: bool) {
+        let done: SaveDone = Box::new(move |ui, tab| {
+            if close_after && let Some(index) = ui.index_of(tab) {
+                ui.close_tab_now(index);
+            }
+        });
+        self.save_tab_then(tab, save_as, done);
+    }
+
+    /// The banner and dialogs choose the tab by pointer, so keep this public
+    /// to the window's commands. `done` runs only when the bytes reached disk;
+    /// a failed or cancelled save drops it.
+    fn save_tab_then(self: &Rc<Self>, tab: &Rc<Tab>, save_as: bool, done: SaveDone) {
         if let Some(path) = tab.path.borrow().clone()
             && !tab.loaded.get()
         {
@@ -675,7 +918,7 @@ impl EditorWindow {
             }
             if let Some(path) = tab.path.borrow().clone() {
                 if tab.admin.get() {
-                    self.save_admin(tab, close_after);
+                    self.save_admin(tab, done);
                     return;
                 }
                 if paths::needs_admin(&path) {
@@ -686,7 +929,7 @@ impl EditorWindow {
                 let Some(file) = tab.file.borrow().clone() else {
                     return;
                 };
-                self.save_to(tab, file, close_after);
+                self.save_to(tab, file, done);
                 return;
             }
         }
@@ -707,7 +950,7 @@ impl EditorWindow {
                 return;
             };
             match result {
-                Ok(file) => ui.save_to(&tab, file, close_after),
+                Ok(file) => ui.save_to(&tab, file, done),
                 Err(error) if error.matches(gio::IOErrorEnum::Cancelled) => {}
                 Err(error) => {
                     crate::log!("file", "save dialog: {error}");
@@ -866,11 +1109,10 @@ impl EditorWindow {
             self.close_tab_now(index);
         }
     }
-
     pub fn close_active_discard(self: &Rc<Self>) {
         let index = self.active.get();
         if let Some(tab) = self.tabs.borrow().get(index).cloned() {
-            recovery_store().remove(&tab.recovery_id);
+            forget_recovery(&tab);
         }
         self.close_tab_now(index);
     }
@@ -895,14 +1137,17 @@ impl EditorWindow {
             return;
         }
         if len == 1 {
-            self.window.close();
+            crate::log_verbose!("tab", "closing the window for its last tab");
+            // The decision to close this tab was already made (Ctrl+W's
+            // dialog, Save and Close, or Discard), so the window's
+            // `close-request` must not ask again. `close` still unregisters
+            // the window and reports the tab closed, which wakes `--wait`.
+            self.proceed_close();
             return;
         }
         let tab = self.tabs.borrow_mut().remove(index);
-        if let Some(source) = tab.snapshot.borrow_mut().take() {
-            source.remove();
-        }
-        recovery_store().remove(&tab.recovery_id);
+        self.state.tab_closed(tab.id);
+        forget_recovery(&tab);
         self.stack.remove(&tab.scroller);
         let active = self.active.get();
         let next = if index < active {
@@ -945,7 +1190,7 @@ impl EditorWindow {
             match response.as_str() {
                 "save" => ui.save_tab(&tab, false, true),
                 "discard" => {
-                    recovery_store().remove(&tab.recovery_id);
+                    forget_recovery(&tab);
                     if let Some(index) = ui.index_of(&tab) {
                         ui.close_tab_now(index);
                     }
@@ -1256,6 +1501,7 @@ impl EditorWindow {
         self.stack.add_named(&scroller, Some(&stack_name));
 
         let tab = Rc::new(Tab {
+            id: self.state.next_tab_id(),
             name: RefCell::new(name.to_string()),
             buffer,
             view,
@@ -1505,7 +1751,13 @@ impl EditorWindow {
     /// Install bytes read through the helper. The helper has no encoding
     /// detector, so valid UTF-8 is used as-is and anything else is decoded as
     /// Latin-1; that is also the encoding a later admin save writes back.
-    fn finish_admin_load(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, bytes: &[u8]) {
+    fn finish_admin_load(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        path: &Path,
+        bytes: &[u8],
+        restore: Option<(i32, i32)>,
+    ) {
         let (text, charset) = match decode_text(bytes) {
             Ok(decoded) => decoded,
             Err(message) => {
@@ -1566,7 +1818,11 @@ impl EditorWindow {
         self.update_status();
         self.sync_banner();
         self.sync_vim();
-        tab.put_cursor(0, 0);
+        if let Some((line, column)) = restore {
+            tab.put_cursor(line, column);
+        } else {
+            tab.put_cursor(0, 0);
+        }
         crate::log!(
             "admin",
             "loaded {} ({}, {}) through the helper",
@@ -1728,7 +1984,7 @@ impl EditorWindow {
     /// final text (the `.editorconfig` edits were applied by
     /// [`Self::prepare_buffer_for_save`]); only the newline spelling and the
     /// encoding remain.
-    fn save_admin(self: &Rc<Self>, tab: &Rc<Tab>, close_after: bool) {
+    fn save_admin(self: &Rc<Self>, tab: &Rc<Tab>, done: SaveDone) {
         if !tab.loaded.get() {
             self.toast("Open this file as administrator before saving it.");
             return;
@@ -1791,7 +2047,7 @@ impl EditorWindow {
                 }
             });
             match result {
-                Ok(()) => ui.finish_admin_save(&tab, &path, close_after),
+                Ok(()) => ui.finish_admin_save(&tab, &path, done),
                 Err(message) => {
                     crate::log!("admin", "cannot save {}: {message}", path.display());
                     ui.toast(&format!("Cannot save as administrator: {message}"));
@@ -1800,7 +2056,7 @@ impl EditorWindow {
         });
     }
 
-    fn finish_admin_save(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, close_after: bool) {
+    fn finish_admin_save(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, done: SaveDone) {
         tab.buffer.set_modified(false);
         tab.admin.set(true);
         *tab.file.borrow_mut() = Some(gio::File::for_path(path));
@@ -1828,12 +2084,10 @@ impl EditorWindow {
         self.sync_banner();
         crate::log!("admin", "saved {} as administrator", path.display());
         self.toast(&format!("Saved “{}” as administrator.", tab.name.borrow()));
-        if close_after && let Some(index) = self.index_of(tab) {
-            self.close_tab_now(index);
-        }
+        done(self, tab);
     }
 
-    fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, close_after: bool) {
+    fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
         let editorconfig = Self::prepare_buffer_for_save(tab);
 
         let source = sourceview5::File::new();
@@ -1871,7 +2125,7 @@ impl EditorWindow {
                 }
             });
             match result {
-                Ok(()) => ui.finish_save(&tab, &target, close_after),
+                Ok(()) => ui.finish_save(&tab, &target, done),
                 Err(error) => {
                     crate::log!("file", "cannot save {}: {error}", target.uri());
                     ui.toast(&format!("Cannot save the file: {error}"));
@@ -1880,7 +2134,7 @@ impl EditorWindow {
         });
     }
 
-    fn finish_save(self: &Rc<Self>, tab: &Rc<Tab>, target: &gio::File, close_after: bool) {
+    fn finish_save(self: &Rc<Self>, tab: &Rc<Tab>, target: &gio::File, done: SaveDone) {
         tab.buffer.set_modified(false);
         let path = target.path();
         *tab.file.borrow_mut() = Some(target.clone());
@@ -1927,9 +2181,7 @@ impl EditorWindow {
             self.tabs.borrow().len()
         );
         self.toast(&format!("Saved “{}”.", tab.name.borrow()));
-        if close_after && let Some(index) = self.index_of(tab) {
-            self.close_tab_now(index);
-        }
+        done(self, tab);
     }
 
     fn add_recent(&self, path: &Option<PathBuf>) {
@@ -2293,6 +2545,47 @@ fn recovery_store_opt() -> Option<recovery::Store> {
     recovery::Store::default_store()
 }
 
+/// A tab is being discarded: drop its pending snapshot and the one on disk, so
+/// the next start does not restore what the user just threw away.
+fn forget_recovery(tab: &Tab) {
+    if let Some(source) = tab.snapshot.borrow_mut().take() {
+        source.remove();
+    }
+    recovery_store().remove(&tab.recovery_id);
+}
+
+/// What the window-wide close dialog's response means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAnswer {
+    SaveAll,
+    DiscardAll,
+    Cancel,
+}
+
+fn close_answer(response: &str) -> CloseAnswer {
+    match response {
+        "save" => CloseAnswer::SaveAll,
+        "discard" => CloseAnswer::DiscardAll,
+        _ => CloseAnswer::Cancel,
+    }
+}
+
+/// The body of the window-wide close dialog, naming every modified tab.
+fn close_dialog_body(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => format!("“{name}” has unsaved changes."),
+        names => {
+            let mut body = format!("{} tabs have unsaved changes:", names.len());
+            for name in names {
+                body.push_str("\n• ");
+                body.push_str(name);
+            }
+            body
+        }
+    }
+}
+
 fn status_label() -> gtk::Label {
     let label = gtk::Label::new(None);
     label.set_xalign(0.0);
@@ -2311,6 +2604,16 @@ fn banner_button(label: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("gl-banner-button");
     button
+}
+
+/// A 1-based command-line position as the buffer's 0-based line and column.
+/// A line alone starts at the beginning of that line.
+fn position(line: Option<u32>, column: Option<u32>) -> Option<(i32, i32)> {
+    let line = i32::try_from(line?.saturating_sub(1)).unwrap_or(i32::MAX);
+    let column = column.map_or(0, |column| {
+        i32::try_from(column.saturating_sub(1)).unwrap_or(i32::MAX)
+    });
+    Some((line, column))
 }
 
 /// Encode the buffer for the helper's stdin. UTF-8 needs no conversion; every
@@ -2364,6 +2667,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_line_position_becomes_a_zero_based_line_and_column() {
+        assert_eq!(position(None, None), None);
+        assert_eq!(position(Some(1), None), Some((0, 0)));
+        assert_eq!(position(Some(12), Some(3)), Some((11, 2)));
+        assert_eq!(position(Some(0), Some(0)), Some((0, 0)));
+    }
+
+    #[test]
     fn an_untitled_tab_never_queries_the_language_manager() {
         // GtkSourceView asserts when both the file name and content type are
         // NULL, so the guard must answer before the manager is touched.
@@ -2400,5 +2711,36 @@ mod tests {
         assert_eq!(text, "one\ntwo\n");
         assert_eq!(charset, "UTF-8");
         assert_eq!(encode_text(&text, charset).unwrap(), b"one\ntwo\n");
+    }
+
+    #[test]
+    fn the_close_dialog_names_one_tab() {
+        assert_eq!(
+            close_dialog_body(&["notes.md".to_string()]),
+            "“notes.md” has unsaved changes."
+        );
+    }
+
+    #[test]
+    fn the_close_dialog_lists_every_modified_tab() {
+        let body = close_dialog_body(&[
+            "notes.md".to_string(),
+            "Untitled 2".to_string(),
+            "/etc/hosts".to_string(),
+        ]);
+        assert_eq!(
+            body,
+            "3 tabs have unsaved changes:\n• notes.md\n• Untitled 2\n• /etc/hosts"
+        );
+        assert!(close_dialog_body(&[]).is_empty());
+    }
+
+    #[test]
+    fn each_close_answer_maps_to_its_action() {
+        assert_eq!(close_answer("save"), CloseAnswer::SaveAll);
+        assert_eq!(close_answer("discard"), CloseAnswer::DiscardAll);
+        assert_eq!(close_answer("cancel"), CloseAnswer::Cancel);
+        // Closing the dialog with Escape is Cancel, never Discard.
+        assert_eq!(close_answer(""), CloseAnswer::Cancel);
     }
 }

@@ -419,6 +419,7 @@ name = "gt-ui"
 version = "0.1.0"
 dependencies = [
  "gdk4-wayland",
+ "gio",
  "gt-core",
  "gtk4",
  "libadwaita",
