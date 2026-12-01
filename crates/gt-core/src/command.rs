@@ -438,6 +438,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.split-gap-larger",
+        summary: "Increase the gap between split panes by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.split-gap-smaller",
+        summary: "Decrease the gap between split panes by one step.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "view.split-gap-reset",
+        summary: "Reset the gap between split panes to 16 px.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.line-numbers",
         summary: "Toggle line numbers.",
         args: &[],

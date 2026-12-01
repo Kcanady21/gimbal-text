@@ -176,7 +176,7 @@ impl SplitView {
             return None;
         }
         let point = self.content_point(x, y);
-        let kind = if let Some(id) = self.pill_at(x, y) {
+        let kind = if let Some(id) = self.bar_at(x, y) {
             let tiles = self.tiles.borrow();
             let tile = tiles.iter().find(|tile| tile.id == id)?;
             let pose = tile.pose.get()?;
@@ -214,17 +214,17 @@ impl SplitView {
             .pick(f64::from(x), f64::from(y), gtk::PickFlags::DEFAULT)
     }
 
-    fn pill_at(&self, x: f64, y: f64) -> Option<TabId> {
+    fn bar_at(&self, x: f64, y: f64) -> Option<TabId> {
         let mut widget = self.picked(x, y);
         let tiles = self.tiles.borrow();
         while let Some(picked) = widget {
             if picked.has_css_class("gl-pill-close") {
                 return None;
             }
-            if picked.has_css_class("gl-tile-pill") {
+            if picked.has_css_class("gl-tile-bar") {
                 return tiles
                     .iter()
-                    .find(|tile| picked == tile.pill)
+                    .find(|tile| picked == tile.bar)
                     .map(|tile| tile.id);
             }
             widget = picked.parent();
@@ -233,9 +233,18 @@ impl SplitView {
     }
 
     fn hover_border(&self, x: f64, y: f64) -> Option<Border> {
+        let zero_gap = self
+            .board
+            .borrow()
+            .as_ref()
+            .is_some_and(|(metrics, _)| metrics.gap() == 0);
         let mut widget = self.picked(x, y);
         while let Some(picked) = widget {
-            if picked.has_css_class("gl-tile-pill") || picked.has_css_class("gl-tile") {
+            // At a 0 px gap the shared border is inside both frames, so the
+            // pick lands on a pane. `border_at` still limits the hit to its
+            // narrow grab band.
+            if picked.has_css_class("gl-tile-bar") || (picked.has_css_class("gl-tile") && !zero_gap)
+            {
                 return None;
             }
             widget = picked.parent();
@@ -286,6 +295,7 @@ impl SplitView {
             }
             drag.active = true;
             self.stop_scroll();
+            self.show_tooltips(false);
             gesture.set_state(gtk::EventSequenceState::Claimed);
             if let DragKind::Tile { id, .. } = drag.kind
                 && let Some(tile) = self.tiles.borrow().iter().find(|tile| tile.id == id)
@@ -490,6 +500,7 @@ impl SplitView {
         self.update_preview(drag, dx, dy);
         let drag = self.drag.borrow_mut().take();
         self.line.set_visible(false);
+        self.show_tooltips(true);
         match drag.map(|drag| drag.kind) {
             Some(DragKind::Tile {
                 id,
@@ -528,11 +539,13 @@ impl SplitView {
     pub(super) fn clear_drag(&self) {
         self.drag.borrow_mut().take();
         self.line.set_visible(false);
+        self.show_tooltips(true);
     }
 
     fn cancel_drag(self: &Rc<Self>) -> bool {
         let drag = self.drag.borrow_mut().take();
         self.line.set_visible(false);
+        self.show_tooltips(true);
         if let Some(drag) = drag.filter(|drag| drag.active) {
             self.relayout(true);
             self.animate_scroll_to(drag.start_scroll);
@@ -613,6 +626,15 @@ impl SplitView {
                     .map(|(column, row)| Drop::Insert { column, row }),
             ),
             ["drop", from, "new", at] => tile(from).zip(index(at).map(|at| Drop::NewColumn { at })),
+            ["gap", value] => {
+                if let Ok(gap) = value.parse::<u32>()
+                    && let Some(ui) = self.ui.upgrade()
+                {
+                    ui.state().set_split_gap(gap);
+                    crate::log!("split", "debug pane gap {gap} px");
+                }
+                return;
+            }
             ["scroll", x, y] => {
                 if let Ok(x) = x.parse()
                     && let Ok(y) = y.parse()

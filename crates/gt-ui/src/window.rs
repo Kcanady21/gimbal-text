@@ -173,6 +173,16 @@ fn close_prompts(modified: bool, views: usize) -> bool {
     modified && views <= 1
 }
 
+/// The tile bar's tooltip: the file's full path, marked read-only when the
+/// Nix store owns it. An untitled buffer has only its name.
+fn tile_tooltip(tab: &Tab) -> String {
+    match tab.path.borrow().as_ref() {
+        Some(path) if tab.generated.get() => format!("{} (read-only)", path.display()),
+        Some(path) => path.display().to_string(),
+        None => tab.name.borrow().clone(),
+    }
+}
+
 /// A view reads its document's fields directly, so `tab.path` and
 /// `tab.buffer` keep naming the file while the widgets live on the view.
 impl std::ops::Deref for Tab {
@@ -934,6 +944,22 @@ impl EditorWindow {
         self.header.refresh(self);
         self.sidebar.log_page_widths();
         self.quick.invalidate();
+    }
+
+    /// The Pane Gap setting changed: relayout the shown split, animated, and
+    /// keep its hand widths and heights.
+    pub fn split_gap_changed(self: &Rc<Self>) {
+        if let Some(view) = self.split_view.borrow().as_ref() {
+            view.set_gap(self.state.split_gap());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn split_settling(&self) -> bool {
+        self.split_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| view.settling())
     }
 
     /// The sidebar measured a new minimum width. Apply it to the window's own
@@ -2291,7 +2317,7 @@ impl EditorWindow {
         }
     }
 
-    /// A tile pill's right-click menu. Every entry focuses that tile first,
+    /// A tile bar's right-click menu. Every entry focuses that tile first,
     /// then dispatches its named command.
     pub fn tile_menu(self: &Rc<Self>, id: TabId, anchor: &gtk::Widget, x: f64, y: f64) {
         let popover = gtk::Popover::new();
@@ -4657,14 +4683,14 @@ impl EditorWindow {
     }
 
     /// Refresh every pill that shows a tab's name: the header strip and the
-    /// split body's tile pills. A load or a rename changes `Tab::name` after
+    /// split body's tile bars. A load or a rename changes `Tab::name` after
     /// the split was built, so both places need the new title.
     fn refresh_pill_titles(self: &Rc<Self>) {
         self.header.refresh(self);
         let Some(view) = self.split_view.borrow().clone() else {
             return;
         };
-        let titles: Vec<(TabId, String, bool, bool)> = self
+        let titles: Vec<(TabId, String, bool, bool, String)> = self
             .tabs
             .borrow()
             .iter()
@@ -4674,6 +4700,7 @@ impl EditorWindow {
                     tab.name.borrow().clone(),
                     tab.is_modified(),
                     tab.admin.get(),
+                    tile_tooltip(tab),
                 )
             })
             .collect();
@@ -4734,6 +4761,7 @@ impl EditorWindow {
                 Some(split::TileInfo {
                     id: *id,
                     title: tab.name.borrow().clone(),
+                    tooltip: tile_tooltip(&tab),
                     modified: tab.is_modified(),
                     admin: tab.admin.get(),
                     scroller: tab.scroller.clone(),
@@ -4762,7 +4790,14 @@ impl EditorWindow {
         while let Some(child) = self.editor_area.first_child() {
             self.editor_area.remove(&child);
         }
-        let view = split::SplitView::new(self, group.id, tiles, &group.layout, formation);
+        let view = split::SplitView::new(
+            self,
+            group.id,
+            tiles,
+            &group.layout,
+            formation,
+            self.state.split_gap(),
+        );
         view.set_focused(focused);
         self.editor_area.append(view.widget());
         *self.split_view.borrow_mut() = Some(view);
@@ -5413,14 +5448,14 @@ mod tests {
     }
 
     #[gtk::test]
-    fn a_load_renames_the_header_and_tile_pills() {
+    fn a_load_renames_the_header_and_tile_bars() {
         let (ui, project) = test_window_with_project();
         let path = project.join("one.txt");
         std::fs::write(&path, "one\n").expect("a scratch file");
         let first_id = ui.open_path_at(&path, None, None).expect("the file opens");
 
         // Add a second view and split while the first load is still in
-        // flight, so its tile pill is built from the old "Untitled" name.
+        // flight, so its tile bar is built from the old "Untitled" name.
         ui.new_tab();
         let second_id = ui
             .tabs
@@ -5450,11 +5485,11 @@ mod tests {
         let labels = labels_under(split.widget().upcast_ref::<gtk::Widget>());
         assert!(
             labels.iter().any(|label| label == "one.txt"),
-            "the tile pill shows the file name, got {labels:?}"
+            "the tile bar shows the file name, got {labels:?}"
         );
         assert!(
             !labels.iter().any(|label| label == "Untitled"),
-            "no tile pill keeps the old name, got {labels:?}"
+            "no tile bar keeps the old name, got {labels:?}"
         );
 
         let index = ui

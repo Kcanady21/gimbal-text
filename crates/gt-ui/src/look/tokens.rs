@@ -33,7 +33,9 @@ pub const SIDEBAR_MIN: f64 = 300.0;
 /// the window's minimum size never leaves a pane with nothing to show.
 pub const EDITOR_MIN_W: f64 = 320.0;
 pub const TILE_MIN_W: f64 = 576.0;
-/// Three default editor lines at about 20 px each, plus the frame borders.
+/// The editor part of a pane's minimum height: three default editor lines at
+/// about 20 px each, plus the frame borders. The title bar and its rule are
+/// added separately by [`tile_bar_height`] and the split's metrics.
 pub const TILE_MIN_FRAME_H: f64 = 3.0 * 20.0 + 2.0 * LINE_THIN;
 pub const SPLIT_SCROLL_EDGE: f64 = 48.0;
 
@@ -113,6 +115,16 @@ pub fn pill_height(scale: f64, ui_text_size: f64) -> i32 {
     ) + border
 }
 
+/// A pane's title bar: one `TEXT_ROW` line with `GAP_S` above and below,
+/// grown with the interface text like [`row_height`]. It is never taller than
+/// the header pill it replaces.
+pub fn tile_bar_height(scale: f64, ui_text_size: f64) -> i32 {
+    let padding = 2 * scaled(GAP_S, scale);
+    let close = scaled(ICON_TAB_CLOSE, scale);
+    let line = text_line(ui_text_px(TEXT_ROW, scale, ui_text_size)).max(close);
+    (line + padding).min(pill_height(scale, ui_text_size))
+}
+
 /// The height a line of `text_px` needs, including ascenders and descenders.
 /// Pango's line box is font-dependent; 1.35 em is a safe fit for the desktop's
 /// sans family and is only ever used as a minimum, so a taller face grows
@@ -151,6 +163,17 @@ mod tests {
         assert_eq!(row_height(32, 20), 32);
         assert_eq!(row_height(32, 40), 54);
         assert!(row_height(32, 40) > 40, "descenders must not be cut off");
+    }
+
+    #[test]
+    fn the_tile_bar_is_a_text_row_plus_padding_and_never_a_tall_pill() {
+        // 20 px text needs 27 px; the 28 px close control sets the row, so
+        // the bar is 28 px plus 8 px above and below.
+        assert_eq!(tile_bar_height(1.0, 1.0), 44);
+        assert!(tile_bar_height(1.0, 2.0) <= pill_height(1.0, 2.0));
+        assert_eq!(tile_bar_height(1.0, 0.75), 44);
+        assert_eq!(tile_bar_height(2.0, 1.0), 88);
+        assert_eq!(tile_bar_height(0.5, 1.0), 22);
     }
 
     #[test]

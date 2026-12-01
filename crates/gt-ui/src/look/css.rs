@@ -86,6 +86,8 @@ fn css_impl(
     let dot = p(GAP_S);
     let status_h = row_height(p(STATUS_H), tsmall);
     let pill_h = pill_height(scale, ui_text_size) - 2 * mid;
+    let bar_h = tile_bar_height(scale, ui_text_size);
+    let bar_inner = (bar_h - 2 * gs).max(1);
     let field_h = row_height(pill_h, tc);
     let menu_h = row_height(ch, trow);
     let banner_h = row_height(pill_h, trow);
@@ -136,9 +138,17 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill-wrap.slide-right {{ transform: translateX({pitch}px); }}
 .gl-tile {{ background-color: {RAISED}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-tile.focused {{ outline: {thin}px solid {FOCUS_RING}; outline-offset: {gs2}px; }}
-.gl-tile-pill {{ min-width: 0; }}
-.gl-tile-slot.focused .gl-tile-pill {{ background-color: {pill_active}; color: {RAISED_FG}; }}
-.gl-tile-slot.focused .gl-tile-pill .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
+.gl-tile-bar {{ min-height: {bar_inner}px; padding: {gs}px {gm}px; border-radius: {r}px {r}px 0 0; background-color: transparent; color: {FG}; }}
+.gl-tile-bar label {{ font-size: {trow}px; }}
+.gl-tile.focused .gl-tile-bar {{ background-color: {pill_active}; color: {RAISED_FG}; }}
+.gl-tile.focused .gl-tile-bar .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
+.gl-tile-bar-rule {{ min-height: {thin}px; background-color: {OUTLINE}; }}
+/* At a 0 px gap the panes' borders touch. The trailing edge gives up its
+   border, and both sides square the meeting corners, so one line remains. */
+.gl-tile.join-right {{ border-right-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }}
+.gl-tile.join-bottom {{ border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }}
+.gl-tile.join-left {{ border-top-left-radius: 0; border-bottom-left-radius: 0; }}
+.gl-tile.join-top {{ border-top-left-radius: 0; border-top-right-radius: 0; }}
 .gl-split-scroll, .gl-split-scroll > viewport {{ background-color: transparent; }}
 .gl-split-drop-line {{ background-color: {OUTLINE}; }}
 .gl-split-add {{ background-color: {pill_bg}; border: {thin}px solid {OUTLINE}; }}
@@ -475,6 +485,22 @@ mod tests {
         assert!(half.contains(
             ".gl-tile.focused { outline: 1px solid @accent_color; outline-offset: 2px; }"
         ));
+    }
+
+    #[test]
+    fn the_tile_bar_is_compact_and_joins_at_a_zero_gap() {
+        let plain = css(1.0, None, PLAIN);
+        for rule in [
+            ".gl-tile-bar { min-height: 28px; padding: 8px 16px; border-radius: 12px 12px 0 0; background-color: transparent; color: @window_fg_color; }",
+            ".gl-tile-bar label { font-size: 20px; }",
+            ".gl-tile.focused .gl-tile-bar { background-color: alpha(@card_bg_color, 0.85); color: @card_fg_color; }",
+            ".gl-tile-bar-rule { min-height: 2px; background-color: @accent_color; }",
+            ".gl-tile.join-right { border-right-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }",
+            ".gl-tile.join-bottom { border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }",
+        ] {
+            assert!(plain.contains(rule), "missing {rule:?}");
+        }
+        assert!(!plain.contains("gl-tile-pill"));
     }
 
     #[test]

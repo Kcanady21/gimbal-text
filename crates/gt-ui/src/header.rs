@@ -724,6 +724,7 @@ impl Header {
         menu.append(&self.size_row(&ui, SizeKind::Scale));
         menu.append(&self.size_row(&ui, SizeKind::UiText));
         menu.append(&self.size_row(&ui, SizeKind::Editor));
+        menu.append(&self.gap_row(&ui));
 
         menu.append(&rule());
         menu.append(&heading("Split"));
@@ -973,6 +974,64 @@ impl Header {
             ui.state()
                 .dispatch(Caller::Ui, Invocation::new(kind.reset()));
             value_label.set_label(&size_percent(kind.value(&ui)));
+        });
+        row
+    }
+
+    /// The Pane Gap row: the same −/value/+ shape as the size rows, in px.
+    /// The value resets to 16 px, and the menu stays open while stepping.
+    fn gap_row(self: &Rc<Self>, ui: &Rc<EditorWindow>) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.add_css_class("gl-size-row");
+
+        let name = gtk::Label::new(Some("Pane Gap"));
+        name.add_css_class("gl-size-name");
+        name.set_xalign(0.0);
+        row.append(&name);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        row.append(&spacer);
+
+        let minus = size_button("−", "Smaller Pane Gap");
+        let value = gtk::Button::with_label(&format!("{} px", ui.state().split_gap()));
+        value.add_css_class("gl-size-value");
+        value.set_tooltip_text(Some("Reset Pane Gap to 16 px"));
+        value.update_property(&[gtk::accessible::Property::Label(
+            "Reset Pane Gap to 16 pixels",
+        )]);
+        let plus = size_button("+", "Larger Pane Gap");
+        let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        group.add_css_class("gl-size-group");
+        group.set_halign(gtk::Align::End);
+        group.append(&minus);
+        group.append(&value);
+        group.append(&plus);
+        row.append(&group);
+
+        for (button, command) in [
+            (&minus, "view.split-gap-smaller"),
+            (&plus, "view.split-gap-larger"),
+        ] {
+            let weak = Rc::downgrade(ui);
+            let value = value.clone();
+            button.connect_clicked(move |_| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                ui.state().dispatch(Caller::Ui, Invocation::new(command));
+                value.set_label(&format!("{} px", ui.state().split_gap()));
+            });
+        }
+        let weak = Rc::downgrade(ui);
+        let value_label = value.clone();
+        value.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.state()
+                .dispatch(Caller::Ui, Invocation::new("view.split-gap-reset"));
+            value_label.set_label(&format!("{} px", ui.state().split_gap()));
         });
         row
     }

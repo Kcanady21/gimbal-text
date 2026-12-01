@@ -14,8 +14,8 @@ use crate::window::EditorWindow;
 use gt_core::cli::OpenRequest;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
 use gt_core::config::{
-    self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MAX_UI_TEXT_SIZE, MIN_EDITOR_ZOOM, MIN_SCALE,
-    MIN_UI_TEXT_SIZE,
+    self, Config, DEFAULT_SPLIT_GAP, MAX_EDITOR_ZOOM, MAX_SCALE, MAX_SPLIT_GAP, MAX_UI_TEXT_SIZE,
+    MIN_EDITOR_ZOOM, MIN_SCALE, MIN_UI_TEXT_SIZE, SPLIT_GAP_STEP,
 };
 use gt_core::paths;
 use gt_core::workspace::FocusDir;
@@ -246,6 +246,23 @@ impl State {
         self.look.set_editor_zoom(zoom);
         crate::log!("zoom", "editor text {zoom:.2}");
         self.with_path(|path| config::write_editor_zoom(path, zoom));
+    }
+
+    pub fn split_gap(&self) -> u32 {
+        self.config.borrow().split_gap
+    }
+
+    pub fn set_split_gap(&self, gap: u32) {
+        let gap = gap.min(MAX_SPLIT_GAP);
+        if gap == self.split_gap() {
+            return;
+        }
+        self.config.borrow_mut().split_gap = gap;
+        for window in self.window_list() {
+            window.split_gap_changed();
+        }
+        crate::log!("split", "pane gap {gap} px");
+        self.with_path(|path| config::write_split_gap(path, gap));
     }
 
     pub fn register_window(&self, window: &Rc<EditorWindow>) {
@@ -743,6 +760,11 @@ impl State {
             "view.ui-text-larger" => self.set_ui_text_size(self.ui_text_size() + UI_TEXT_STEP),
             "view.ui-text-smaller" => self.set_ui_text_size(self.ui_text_size() - UI_TEXT_STEP),
             "view.ui-text-reset" => self.set_ui_text_size(1.0),
+            "view.split-gap-larger" => self.set_split_gap(self.split_gap() + SPLIT_GAP_STEP),
+            "view.split-gap-smaller" => {
+                self.set_split_gap(self.split_gap().saturating_sub(SPLIT_GAP_STEP))
+            }
+            "view.split-gap-reset" => self.set_split_gap(DEFAULT_SPLIT_GAP),
             "view.text-zoom-in" => self.set_editor_zoom(self.look.editor_zoom() + EDITOR_ZOOM_STEP),
             "view.text-zoom-out" => {
                 self.set_editor_zoom(self.look.editor_zoom() - EDITOR_ZOOM_STEP)

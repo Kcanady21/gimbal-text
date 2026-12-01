@@ -31,6 +31,13 @@ pub const DEFAULT_UI_TEXT_SIZE: f64 = 1.00;
 pub const DEFAULT_TAB_WIDTH: u32 = 4;
 pub const MAX_TAB_WIDTH: u32 = 16;
 
+/// The gap between split panes and the split's outer margin, in design pixels.
+/// 16 is `gap-m`; 0 makes the panes' outlines touch.
+pub const MIN_SPLIT_GAP: u32 = 0;
+pub const MAX_SPLIT_GAP: u32 = 48;
+pub const DEFAULT_SPLIT_GAP: u32 = 16;
+pub const SPLIT_GAP_STEP: u32 = 4;
+
 /// The sidebar's saved width, in design pixels at scale 1.00. The minimum is
 /// Gimbal Files' `sidebar-min`; the maximum leaves room for the editor on a
 /// normal window.
@@ -140,6 +147,9 @@ pub struct Config {
     pub sidebar_width: u32,
     /// Show entries that `.gitignore` hides, dimmed.
     pub show_ignored: bool,
+    /// The gap between split panes and the split's outer margin, in design
+    /// pixels. 0 makes the panes' outlines touch.
+    pub split_gap: u32,
 }
 
 impl Default for Config {
@@ -168,6 +178,7 @@ impl Default for Config {
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             show_ignored: false,
+            split_gap: DEFAULT_SPLIT_GAP,
         }
     }
 }
@@ -399,6 +410,16 @@ pub fn parse(text: &str) -> Loaded {
             }
             "show_ignored" => {
                 loaded.config.show_ignored = boolean(key, item, false, &mut loaded.warnings);
+            }
+            "split_gap" => {
+                loaded.config.split_gap = count(
+                    key,
+                    item,
+                    MIN_SPLIT_GAP,
+                    MAX_SPLIT_GAP,
+                    DEFAULT_SPLIT_GAP,
+                    &mut loaded.warnings,
+                );
             }
             other => loaded
                 .warnings
@@ -690,6 +711,11 @@ pub fn write_editor_zoom(path: &Path, zoom: f64) -> std::io::Result<()> {
     write_key(path, "editor_zoom", toml_edit::value(zoom))
 }
 
+pub fn write_split_gap(path: &Path, gap: u32) -> std::io::Result<()> {
+    let gap = gap.clamp(MIN_SPLIT_GAP, MAX_SPLIT_GAP);
+    write_key(path, "split_gap", toml_edit::value(i64::from(gap)))
+}
+
 pub fn write_bool(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
     write_key(path, key, toml_edit::value(value))
 }
@@ -745,6 +771,7 @@ mod tests {
         assert!(config.sidebar_visible);
         assert_eq!(config.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert!(!config.show_ignored);
+        assert_eq!(config.split_gap, DEFAULT_SPLIT_GAP);
         assert_eq!(
             config.accelerator("app.quit").as_deref(),
             Some("<Control>q")
@@ -868,6 +895,7 @@ mod tests {
             sidebar_visible = false
             sidebar_width = 420
             show_ignored = true
+            split_gap = 48
             [spelling_files]
             markdown = "en_US"
             rust = "off"
@@ -898,6 +926,7 @@ mod tests {
         assert!(!loaded.config.sidebar_visible);
         assert_eq!(loaded.config.sidebar_width, 420);
         assert!(loaded.config.show_ignored);
+        assert_eq!(loaded.config.split_gap, 48);
         assert_eq!(
             loaded
                 .config
@@ -955,6 +984,8 @@ mod tests {
             ("tab_width = 99", "tab_width"),
             ("sidebar_width = 10", "sidebar_width"),
             ("sidebar_width = 9999", "sidebar_width"),
+            ("split_gap = -1", "split_gap"),
+            ("split_gap = 49", "split_gap"),
         ] {
             let loaded = parse(text);
             assert_eq!(loaded.warnings.len(), 1, "{text}: {:?}", loaded.warnings);
@@ -966,6 +997,16 @@ mod tests {
             assert_eq!(loaded.config.editor_zoom, defaults.editor_zoom);
             assert_eq!(loaded.config.tab_width, defaults.tab_width);
             assert_eq!(loaded.config.sidebar_width, defaults.sidebar_width);
+            assert_eq!(loaded.config.split_gap, defaults.split_gap);
+        }
+    }
+
+    #[test]
+    fn split_gap_accepts_0_16_and_48_and_clamps_no_further() {
+        for gap in [0, 16, 48] {
+            let loaded = parse(&format!("split_gap = {gap}"));
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            assert_eq!(loaded.config.split_gap, gap);
         }
     }
 
@@ -1071,6 +1112,7 @@ mod tests {
         write_string(&path, "color_scheme", "Adwaita").unwrap();
         write_word_wrap(&path, Some(false)).unwrap();
         write_sidebar_width(&path, 420).unwrap();
+        write_split_gap(&path, 48).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Kyle's notes"), "{text}");
         assert!(text.contains("opacity = 0.7"), "{text}");
@@ -1086,6 +1128,7 @@ mod tests {
         assert_eq!(loaded.config.color_scheme, "Adwaita");
         assert_eq!(loaded.config.word_wrap, Some(false));
         assert_eq!(loaded.config.sidebar_width, 420);
+        assert_eq!(loaded.config.split_gap, 48);
         assert_eq!(loaded.config.opacity, 0.7);
         assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();

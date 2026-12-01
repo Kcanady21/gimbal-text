@@ -4,7 +4,7 @@
 
 use gt_core::workspace::{Drop, Heights, SplitLayout, TabId, Width};
 
-use crate::look::tokens::{GAP_2XL, GAP_L, GAP_S, LINE_THIN, TILE_MIN_FRAME_H, TILE_MIN_W, scaled};
+use crate::look::tokens::{GAP_S, LINE_THIN, TILE_MIN_FRAME_H, TILE_MIN_W, scaled};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Rect {
@@ -33,20 +33,24 @@ pub(super) struct Metrics {
     pub w: i32,
     pub h: i32,
     pub scale: f64,
-    pub pill_h: i32,
+    /// The pane's title bar, from the same text and scale arithmetic as CSS.
+    pub bar_h: i32,
+    /// The gap between panes and the split's left, right and bottom margin,
+    /// in scrolled pixels.
+    pub gap: i32,
 }
 
 impl Metrics {
+    fn margin(self) -> i32 {
+        self.gap
+    }
+
     fn inner_h(self) -> i32 {
-        (self.h - scaled(GAP_2XL, self.scale)).max(1)
+        (self.h - self.margin()).max(1)
     }
 
-    fn gap(self) -> i32 {
-        scaled(GAP_L, self.scale)
-    }
-
-    pub fn band(self) -> i32 {
-        self.pill_h + scaled(GAP_S, self.scale)
+    pub fn gap(self) -> i32 {
+        self.gap
     }
 
     fn min_frame(self) -> i32 {
@@ -57,8 +61,12 @@ impl Metrics {
         (f64::from(pixels) / self.scale).round() as i32
     }
 
+    pub fn minimum_pixels(self) -> i32 {
+        self.bar_h + scaled(LINE_THIN, self.scale) + self.min_frame()
+    }
+
     pub fn minimum_height(self) -> i32 {
-        ((f64::from(self.band() + self.min_frame())) / self.scale).ceil() as i32
+        ((f64::from(self.minimum_pixels())) / self.scale).ceil() as i32
     }
 }
 
@@ -72,7 +80,7 @@ pub(super) struct Board {
 impl Board {
     pub fn new(layout: &SplitLayout, metrics: Metrics) -> Self {
         let Metrics { w, h, scale, .. } = metrics;
-        let inset = scaled(GAP_2XL, scale);
+        let inset = metrics.margin();
         let gap = metrics.gap();
         let minimum = scaled(TILE_MIN_W, scale);
         let count = layout.columns.len();
@@ -133,7 +141,7 @@ impl Board {
             .collect();
         Self {
             slots,
-            w: (x - gap + inset).max(w),
+            w: x.max(w),
             h: (bottom + inset).max(h),
         }
     }
@@ -146,7 +154,7 @@ impl Board {
             return Vec::new();
         }
         let inner = metrics.inner_h();
-        let minimum = metrics.band() + metrics.min_frame();
+        let minimum = metrics.minimum_pixels();
         let share = (inner - (n - 1) as i32 * metrics.gap()) / n as i32;
         let half_floor = if n > 2 { inner / 2 } else { 0 };
         let default = share.max(half_floor).max(minimum);
@@ -193,13 +201,13 @@ impl Board {
     }
 }
 
-/// The pill and frame are allocated as a single slot, so the gap cannot
-/// change when a tile sticks, animates, or follows the pointer.
+/// The whole pane is one frame now, so the title bar sticks with its top edge
+/// and the frame's bottom keeps moving until only the minimum pane is left.
 pub(super) fn stuck_geometry(slot: Rect, scroll: i32, metrics: Metrics) -> Rect {
     if slot.y >= scroll {
         return slot;
     }
-    let min_slot = (metrics.band() + metrics.min_frame()).min(slot.h);
+    let min_slot = metrics.minimum_height().min(slot.h);
     let y = scroll.min(slot.bottom() - min_slot);
     Rect {
         y,
@@ -301,7 +309,7 @@ pub(super) fn drop_line(
             let drawn = stuck_geometry(*rect, scroll, metrics);
             Some(Rect {
                 x: drawn.x,
-                y: drawn.y + metrics.band(),
+                y: drawn.y,
                 w: drawn.w,
                 h: thin,
             })
@@ -315,8 +323,8 @@ pub(super) enum Border {
     Height { column: usize, row: usize },
 }
 
-/// The full strip between frames, including on either side of the pill.
-/// The caller checks the picked widget for the pill and its close button.
+/// The full strip between frames. At a 0 px gap there is no strip, so a
+/// `gap-s` grab band centred on the shared edge keeps borders draggable.
 pub(super) fn border_at(
     slots: &[Vec<Rect>],
     x: i32,
@@ -324,23 +332,33 @@ pub(super) fn border_at(
     metrics: Metrics,
     scroll: i32,
 ) -> Option<Border> {
+    let grab = scaled(GAP_S, metrics.scale);
     for (column, rows) in slots.iter().enumerate() {
         let Some((left, right, top, bottom)) = column_edges(rows) else {
             continue;
         };
         if let Some((next, _, next_top, next_bottom)) =
             slots.get(column + 1).and_then(|rows| column_edges(rows))
-            && x >= right
-            && x < next
-            && y >= top.min(next_top)
-            && y < bottom.max(next_bottom)
         {
-            return Some(Border::Width(column));
+            let in_gutter = if metrics.gap() == 0 {
+                x >= right - grab / 2 && x < right + grab / 2
+            } else {
+                x >= right && x < next
+            };
+            if in_gutter && y >= top.min(next_top) && y < bottom.max(next_bottom) {
+                return Some(Border::Width(column));
+            }
         }
         if x >= left && x < right {
             for (index, pair) in rows.windows(2).enumerate() {
-                let next_top = stuck_geometry(pair[1], scroll, metrics).y + metrics.band();
-                if y >= pair[0].bottom() && y < next_top {
+                let edge = pair[0].bottom();
+                let next_top = stuck_geometry(pair[1], scroll, metrics).y;
+                let hit = if metrics.gap() == 0 {
+                    y >= edge - grab / 2 && y < edge + grab / 2
+                } else {
+                    y >= edge && y < next_top
+                };
+                if hit {
                     return Some(Border::Height {
                         column,
                         row: index + 1,
@@ -369,11 +387,16 @@ mod tests {
     }
 
     fn metrics(w: i32, h: i32) -> Metrics {
+        metrics_gap(w, h, 16)
+    }
+
+    fn metrics_gap(w: i32, h: i32, gap: i32) -> Metrics {
         Metrics {
             w,
             h,
             scale: 1.0,
-            pill_h: crate::look::tokens::CONTROL_H as i32,
+            bar_h: crate::look::tokens::tile_bar_height(1.0, 1.0),
+            gap,
         }
     }
 
@@ -382,9 +405,9 @@ mod tests {
         let layout = layout(&[1, 1, 1]);
         let wide = Board::new(&layout, metrics(2000, 1000));
         assert_eq!(wide.w, 2000);
-        assert_eq!(wide.slots[2][0].right(), 1960);
+        assert_eq!(wide.slots[2][0].right(), 1984);
         let narrow = Board::new(&layout, metrics(1200, 800));
-        assert_eq!(narrow.w, 1856);
+        assert_eq!(narrow.w, 1792);
         assert!(narrow.slots.iter().all(|column| column[0].w == 576));
     }
 
@@ -396,7 +419,7 @@ mod tests {
             &layout,
             Metrics {
                 scale: 2.0,
-                ..metrics(5000, 1200)
+                ..metrics_gap(5000, 1200, 32)
             },
         );
         assert_eq!(
@@ -407,7 +430,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1224, 1400, 1640]
         );
-        assert_eq!(board.slots[1][0].x - board.slots[0][0].right(), 48);
+        assert_eq!(board.slots[0][0].x, 32);
+        assert_eq!(board.slots[1][0].x - board.slots[0][0].right(), 32);
     }
 
     #[test]
@@ -416,13 +440,13 @@ mod tests {
         let mut layout = layout(&[3, 2, 1]);
         layout.heights[1] = Heights::Hand(vec![122, 122]);
         let board = Board::new(&layout, view);
-        assert_eq!(board.slots[0][0].h, 480);
+        assert_eq!(board.slots[0][0].h, 492);
         assert_eq!(board.slots[1][0].h, 122);
-        assert_eq!(board.slots[1][1].h, 814);
-        assert_eq!(board.slots[2][0].h, 960);
+        assert_eq!(board.slots[1][1].h, 846);
+        assert_eq!(board.slots[2][0].h, 984);
         let smaller = Board::new(&layout, metrics(2000, 700));
         assert_eq!(smaller.slots[1][0].h, 122);
-        assert_eq!(smaller.slots[1][1].h, 514);
+        assert_eq!(smaller.slots[1][1].h, 546);
     }
 
     #[test]
@@ -443,7 +467,27 @@ mod tests {
     }
 
     #[test]
-    fn stuck_pill_keeps_its_gap_and_bottom_until_the_minimum_scrolls_off() {
+    fn the_gap_is_the_column_spacing_and_the_outer_margin() {
+        for gap in [0, 16, 48] {
+            let mut layout = layout(&[1, 1, 1]);
+            layout.widths = vec![Width::Hand(300); 3];
+            let view = metrics_gap(2000, 1000, gap);
+            let board = Board::new(&layout, view);
+            assert_eq!(board.slots[0][0].x, gap, "left margin at {gap}");
+            for column in 1..3 {
+                assert_eq!(
+                    board.slots[column][0].x - board.slots[column - 1][0].right(),
+                    gap,
+                    "column gap at {gap}"
+                );
+            }
+            assert_eq!(board.slots[0][0].h, 1000 - gap, "bottom margin at {gap}");
+            assert_eq!(board.w, 2000, "no side scrolling at {gap}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_bar_keeps_its_top_and_bottom_until_the_minimum_scrolls_off() {
         let view = metrics(1000, 700);
         let slot = Rect {
             x: 45,
@@ -454,10 +498,9 @@ mod tests {
         assert_eq!(stuck_geometry(slot, 20, view), slot);
         let stuck = stuck_geometry(slot, 150, view);
         assert_eq!(stuck.y, 150);
-        assert_eq!(stuck.y + view.band(), 208);
         assert_eq!(stuck.bottom(), slot.bottom());
         let at_floor = stuck_geometry(slot, 400, view);
-        assert_eq!(at_floor.h, view.band() + view.min_frame());
+        assert_eq!(at_floor.h, view.minimum_pixels());
         assert_eq!(at_floor.bottom(), slot.bottom());
         assert!(at_floor.y < 400);
     }
@@ -512,19 +555,41 @@ mod tests {
         let board = Board::new(&layout(&[2, 2, 1]), view);
         let rows = &board.slots[0];
         let x = rows[0].x + 20;
-        for y in [rows[0].bottom(), rows[1].y, rows[1].y + view.band() - 1] {
+        for y in [rows[0].bottom(), rows[0].bottom() + 1, rows[1].y - 1] {
             assert_eq!(
                 border_at(&board.slots, x, y, view, 0),
                 Some(Border::Height { column: 0, row: 1 })
             );
         }
-        assert_eq!(
-            border_at(&board.slots, x, rows[1].y + view.band(), view, 0),
-            None
-        );
+        assert_eq!(border_at(&board.slots, x, rows[1].y, view, 0), None);
         assert_eq!(
             border_at(&board.slots, rows[0].right(), 330, view, 0),
             Some(Border::Width(0))
         );
+    }
+
+    #[test]
+    fn a_zero_gap_keeps_a_gap_s_wide_band_around_the_shared_line() {
+        let view = metrics_gap(2000, 700, 0);
+        let board = Board::new(&layout(&[2, 2]), view);
+        let first = board.slots[0][0];
+        let shared_x = first.right();
+        let shared_y = first.bottom();
+        for x in [shared_x - 3, shared_x, shared_x + 3] {
+            assert_eq!(
+                border_at(&board.slots, x, 100, view, 0),
+                Some(Border::Width(0)),
+                "width grab at {x}"
+            );
+        }
+        assert_eq!(border_at(&board.slots, shared_x - 5, 100, view, 0), None);
+        for y in [shared_y - 3, shared_y, shared_y + 3] {
+            assert_eq!(
+                border_at(&board.slots, 20, y, view, 0),
+                Some(Border::Height { column: 0, row: 1 }),
+                "height grab at {y}"
+            );
+        }
+        assert_eq!(border_at(&board.slots, 20, shared_y - 5, view, 0), None);
     }
 }

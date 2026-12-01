@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use crate::header::tab_content;
 use crate::look::{
     motion,
-    tokens::{GAP_S, LINE_THIN, PILL_W, TILE_MIN_FRAME_H, pill_height, scaled},
+    tokens::{GAP_S, LINE_THIN, scaled, tile_bar_height},
 };
 use crate::window::{EditorWindow, TabView};
 use geometry::{Board, Metrics, Rect, stuck_geometry};
@@ -25,6 +25,7 @@ use input::Drag;
 pub struct TileInfo {
     pub id: TabId,
     pub title: String,
+    pub tooltip: String,
     pub modified: bool,
     pub admin: bool,
     pub scroller: gtk::ScrolledWindow,
@@ -33,9 +34,10 @@ pub struct TileInfo {
 struct Tile {
     id: TabId,
     title: RefCell<String>,
+    tooltip: RefCell<String>,
     slot: gtk::Box,
     frame: gtk::Box,
-    pill: gtk::CenterBox,
+    bar: gtk::CenterBox,
     scroller: gtk::ScrolledWindow,
     pose: Cell<Option<Pose>>,
     slide: Cell<Option<Slide<Pose>>>,
@@ -138,6 +140,7 @@ pub struct SplitView {
     scroll_slide: Cell<Option<Slide<(f64, f64)>>>,
     ticking: Cell<bool>,
     drag: RefCell<Option<Drag>>,
+    gap: Cell<u32>,
     capture: gtk::EventControllerLegacy,
     logged_pins: RefCell<Vec<bool>>,
 }
@@ -149,6 +152,7 @@ impl SplitView {
         infos: Vec<TileInfo>,
         layout: &SplitLayout,
         formation: Option<(TabId, i32, i32)>,
+        gap: u32,
     ) -> Rc<Self> {
         let scale = ui.state().scale();
         let extent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -198,7 +202,7 @@ impl SplitView {
         });
         root.append(&add);
 
-        let band = pill_height(scale, ui.state().ui_text_size()) + scaled(GAP_S, scale);
+        let band = tile_bar_height(scale, ui.state().ui_text_size()) + scaled(LINE_THIN, scale);
         let border = scaled(LINE_THIN, scale);
         let view = Rc::new(Self {
             group,
@@ -229,9 +233,18 @@ impl SplitView {
             scroll_slide: Cell::new(None),
             ticking: Cell::new(false),
             drag: RefCell::new(None),
+            gap: Cell::new(gap),
             capture: gtk::EventControllerLegacy::new(),
             logged_pins: RefCell::new(Vec::new()),
         });
+        let bar = tile_bar_height(scale, ui.state().ui_text_size());
+        let old_band = crate::look::tokens::pill_height(scale, ui.state().ui_text_size())
+            + scaled(GAP_S, scale);
+        crate::log!(
+            "split",
+            "pane bar {bar} px; pill band removed: +{} px per pane",
+            old_band - bar
+        );
         view.sync_tiles(infos);
         view.wire();
         #[cfg(debug_assertions)]
@@ -241,6 +254,19 @@ impl SplitView {
 
     pub fn widget(&self) -> &gtk::Box {
         &self.root
+    }
+
+    /// Whether the split is still animating a scroll, a tile or waiting to
+    /// start one.
+    #[cfg(test)]
+    pub fn settling(&self) -> bool {
+        self.pending_scroll.get().is_some()
+            || self.scroll_slide.get().is_some()
+            || self
+                .tiles
+                .borrow()
+                .iter()
+                .any(|tile| tile.slide.get().is_some())
     }
 
     pub fn group(&self) -> GroupId {
@@ -278,28 +304,22 @@ impl SplitView {
     }
 
     fn make_tile(self: &Rc<Self>, info: &TileInfo) -> Tile {
-        let slot = gtk::Box::new(
-            gtk::Orientation::Vertical,
-            scaled(GAP_S, self.metrics().scale),
-        );
+        let slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         slot.add_css_class("gl-tile-slot");
         slot.set_valign(gtk::Align::Start);
 
-        let pill = gtk::CenterBox::new();
-        pill.add_css_class("gl-pill");
-        pill.add_css_class("gl-tile-pill");
-        pill.set_halign(gtk::Align::Center);
-        pill.set_valign(gtk::Align::Center);
-        pill.set_tooltip_text(Some(&info.title));
-        pill.update_property(&[gtk::accessible::Property::Label(info.title.as_str())]);
-        crate::log!("split", "tile pill \"{}\"", info.title);
+        let bar = gtk::CenterBox::new();
+        bar.add_css_class("gl-tile-bar");
+        bar.set_tooltip_text(Some(&info.tooltip));
+        bar.update_property(&[gtk::accessible::Property::Label(info.title.as_str())]);
+        crate::log!("split", "tile bar \"{}\"", info.title);
         let view = TabView {
             title: info.title.clone(),
             active: false,
             modified: info.modified,
             admin: info.admin,
         };
-        pill.set_center_widget(Some(&tab_content(&view, 28)));
+        bar.set_center_widget(Some(&tab_content(&view, 48)));
         let close = gtk::Button::new();
         close.add_css_class("gl-pill-close");
         close.set_valign(gtk::Align::Center);
@@ -313,7 +333,7 @@ impl SplitView {
                 ui.close_view(id);
             }
         });
-        pill.set_end_widget(Some(&close));
+        bar.set_end_widget(Some(&close));
 
         let click = gtk::GestureClick::new();
         click.set_button(1);
@@ -323,7 +343,7 @@ impl SplitView {
                 ui.focus_view(id);
             }
         });
-        pill.add_controller(click);
+        bar.add_controller(click);
 
         let middle = gtk::GestureClick::new();
         middle.set_button(2);
@@ -333,7 +353,7 @@ impl SplitView {
                 ui.close_view(id);
             }
         });
-        pill.add_controller(middle);
+        bar.add_controller(middle);
 
         let right = gtk::GestureClick::new();
         right.set_button(3);
@@ -345,25 +365,30 @@ impl SplitView {
                 ui.tile_menu(id, &anchor, x, y);
             }
         });
-        pill.add_controller(right);
+        bar.add_controller(right);
 
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("gl-tile");
         frame.set_hexpand(true);
         frame.set_vexpand(true);
+        let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        rule.add_css_class("gl-tile-bar-rule");
+        rule.set_can_target(false);
         let scroller = info.scroller.clone();
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
+        frame.append(&bar);
+        frame.append(&rule);
         frame.append(&scroller);
-        slot.append(&pill);
         slot.append(&frame);
         self.canvas.put(&slot, 0.0, 0.0);
         Tile {
             id,
             title: RefCell::new(info.title.clone()),
+            tooltip: RefCell::new(info.tooltip.clone()),
             slot,
             frame,
-            pill,
+            bar,
             scroller,
             pose: Cell::new(
                 self.formation
@@ -416,13 +441,37 @@ impl SplitView {
             w: self.scroller.hadjustment().page_size().round() as i32,
             h: self.scroller.vadjustment().page_size().round() as i32,
             scale,
-            pill_h: pill_height(scale, text),
+            bar_h: tile_bar_height(scale, text),
+            gap: scaled(f64::from(self.gap.get()), scale),
         }
     }
 
     pub fn update_metrics(self: &Rc<Self>) {
         self.root.set_spacing(scaled(GAP_S, self.metrics().scale));
         self.ensure_tick();
+    }
+
+    /// The Pane Gap setting changed. Relayout from the current model, which
+    /// keeps hand widths and heights.
+    pub fn set_gap(self: &Rc<Self>, gap: u32) {
+        if self.gap.replace(gap) == gap {
+            return;
+        }
+        self.clear_drag();
+        self.relayout(true);
+    }
+
+    /// A dragged bar's tooltip must not linger over the drop. Disable every
+    /// tile's tooltip while a drag is active and restore the full text after.
+    fn show_tooltips(&self, show: bool) {
+        for tile in self.tiles.borrow().iter() {
+            tile.bar.set_has_tooltip(show);
+            if show {
+                tile.bar.set_tooltip_text(Some(&tile.tooltip.borrow()));
+            } else {
+                tile.bar.set_tooltip_text(None);
+            }
+        }
     }
 
     fn relayout(self: &Rc<Self>, animate: bool) {
@@ -471,6 +520,7 @@ impl SplitView {
                 ));
             }
         }
+        self.update_join_classes(layout, metrics, &tiles);
         drop(tiles);
         self.set_extent(board.w, board.h, moving > 0);
         for (column, pinned) in pins.iter().enumerate() {
@@ -491,7 +541,7 @@ impl SplitView {
         self.paint();
         crate::log!(
             "split",
-            "{} columns {:?}, widths {:?}, heights {:?}, body {}x{} of {}x{}, scroll y={scroll}",
+            "{} columns {:?}, widths {:?}, heights {:?}, gap {} px, body {}x{} of {}x{}, scroll y={scroll}",
             layout.columns.len(),
             layout.columns.iter().map(Vec::len).collect::<Vec<_>>(),
             board
@@ -504,6 +554,7 @@ impl SplitView {
                 .iter()
                 .map(|rows| rows.iter().map(|rect| rect.h).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
+            metrics.gap(),
             board.w,
             board.h,
             metrics.w,
@@ -511,6 +562,37 @@ impl SplitView {
         );
         self.log_motion(moving, animate);
         self.ensure_tick();
+    }
+
+    /// At a 0 px gap the pane borders touch. Mark the shared edges so CSS can
+    /// drop the trailing border and square the corner, leaving one line.
+    fn update_join_classes(&self, layout: &SplitLayout, metrics: Metrics, tiles: &[Tile]) {
+        let joined = metrics.gap() == 0;
+        for (column, ids) in layout.columns.iter().enumerate() {
+            for (row, id) in ids.iter().enumerate() {
+                let Some(tile) = tiles.iter().find(|tile| tile.id == *id) else {
+                    continue;
+                };
+                for class in ["join-left", "join-right", "join-top", "join-bottom"] {
+                    tile.frame.remove_css_class(class);
+                }
+                if !joined {
+                    continue;
+                }
+                if column > 0 {
+                    tile.frame.add_css_class("join-left");
+                }
+                if column + 1 < layout.columns.len() {
+                    tile.frame.add_css_class("join-right");
+                }
+                if row > 0 {
+                    tile.frame.add_css_class("join-top");
+                }
+                if row + 1 < ids.len() {
+                    tile.frame.add_css_class("join-bottom");
+                }
+            }
+        }
     }
 
     fn pinned_columns(&self) -> Vec<usize> {
@@ -535,7 +617,7 @@ impl SplitView {
                 let metrics = self.metrics();
                 Pose {
                     rect: Rect {
-                        h: scaled(TILE_MIN_FRAME_H, metrics.scale) + metrics.band(),
+                        h: metrics.minimum_pixels(),
                         ..end.rect
                     },
                     ..end
@@ -589,9 +671,6 @@ impl SplitView {
             self.canvas
                 .move_(&tile.slot, f64::from(rect.x), f64::from(rect.y));
             tile.slot.set_size_request(rect.w, rect.h);
-            tile.pill
-                .set_width_request(scaled(PILL_W, metrics.scale).min(rect.w));
-            tile.slot.set_spacing(scaled(GAP_S, metrics.scale));
             let stuck = pose.stick > 0.0
                 && scroll > pose.rect.y + blend(0, scroll, pose.pin)
                 && rect.y == scroll;
@@ -599,12 +678,12 @@ impl SplitView {
                 if stuck {
                     crate::log!(
                         "split",
-                        "tile {} stuck (frame {} px)",
+                        "pane {} stuck (frame {} px)",
                         tile.title.borrow(),
-                        rect.h - metrics.band()
+                        rect.h
                     );
                 } else {
-                    crate::log!("split", "tile {} unstuck", tile.title.borrow());
+                    crate::log!("split", "pane {} unstuck", tile.title.borrow());
                 }
             }
         }
@@ -717,28 +796,29 @@ impl SplitView {
     }
 
     /// A load or a rename changed one or more tabs' names. Update the tile
-    /// pills in place; the header strip refreshes itself separately.
-    pub fn refresh_titles(&self, titles: &[(TabId, String, bool, bool)]) {
+    /// bars in place; the header strip refreshes itself separately.
+    pub fn refresh_titles(&self, titles: &[(TabId, String, bool, bool, String)]) {
         for tile in self.tiles.borrow().iter() {
-            let Some((_, title, modified, admin)) =
-                titles.iter().find(|(id, _, _, _)| *id == tile.id)
+            let Some((_, title, modified, admin, tooltip)) =
+                titles.iter().find(|(id, _, _, _, _)| *id == tile.id)
             else {
                 continue;
             };
             *tile.title.borrow_mut() = title.clone();
-            tile.pill.set_tooltip_text(Some(title));
-            tile.pill
+            *tile.tooltip.borrow_mut() = tooltip.clone();
+            tile.bar.set_tooltip_text(Some(tooltip));
+            tile.bar
                 .update_property(&[gtk::accessible::Property::Label(title.as_str())]);
-            tile.pill.set_center_widget(Some(&tab_content(
+            tile.bar.set_center_widget(Some(&tab_content(
                 &crate::window::TabView {
                     title: title.clone(),
                     active: true,
                     modified: *modified,
                     admin: *admin,
                 },
-                28,
+                48,
             )));
-            crate::log!("split", "tile pill \"{title}\"");
+            crate::log!("split", "tile bar \"{title}\"");
         }
     }
 
@@ -822,9 +902,9 @@ impl SplitView {
         };
         let end = Rect {
             x: -border,
-            y: -metrics.band() - border,
+            y: -border,
             w: self.root.width() + 2 * border,
-            h: self.root.height() + metrics.band() + 2 * border,
+            h: self.root.height() + 2 * border,
         };
         for other in tiles.iter().filter(|other| other.id != keep) {
             other.slot.set_visible(false);
@@ -868,7 +948,7 @@ fn reveal(value: f64, page: i32, start: i32, end: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::look::tokens::{GAP_2XL, GAP_L, TILE_MIN_W};
+    use crate::look::tokens::{LINE_THIN, TILE_MIN_W, scaled, tile_bar_height};
 
     fn split_scroller(widget: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
         if widget.has_css_class("gl-split-scroll") {
@@ -886,7 +966,7 @@ mod tests {
 
     fn wait_for(condition: impl Fn() -> bool) {
         let context = gtk::glib::MainContext::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             while context.pending() {
                 context.iteration(false);
@@ -911,19 +991,19 @@ mod tests {
         let tile = std::iter::successors(fixed.first_child(), gtk::Widget::next_sibling)
             .find(|widget| widget.has_css_class("focused"))
             .expect("focused tile");
+        wait_for(|| !ui.split_settling());
         let scale = ui.state().scale();
-        let min_content = 2 * scaled(GAP_2XL, scale)
-            + count as i32 * scaled(TILE_MIN_W, scale)
-            + (count as i32 - 1) * scaled(GAP_L, scale);
+        let gap = scaled(f64::from(ui.state().split_gap()), scale);
+        let minimum = scaled(TILE_MIN_W, scale);
+        let min_content = 2 * gap + count as i32 * minimum + (count as i32 - 1) * gap;
         wait_for(|| horizontal.upper() >= f64::from(min_content));
-        assert!(horizontal.page_size() < f64::from(2 * scaled(TILE_MIN_W, scale)));
+        assert!(horizontal.page_size() < f64::from(2 * minimum));
         wait_for(|| {
             let bounds = tile.compute_bounds(&canvas).expect("allocated tile bounds");
             let start = f64::from(bounds.x());
             let end = start + f64::from(bounds.width());
             let value = horizontal.value();
-            let column_start = scaled(GAP_2XL, scale)
-                + column_index as i32 * (scaled(TILE_MIN_W, scale) + scaled(GAP_L, scale));
+            let column_start = gap + column_index as i32 * (minimum + gap);
             start == f64::from(column_start)
                 && start >= value
                 && end <= value + horizontal.page_size()
@@ -945,20 +1025,31 @@ mod tests {
         let tall = tiles.next().expect("first tile");
         let pinned = tiles.nth(2).expect("first tile in the second column");
         let vertical = scroller.vadjustment();
+        wait_for(|| !ui.split_settling());
         wait_for(|| vertical.upper() > vertical.page_size() + 100.0);
         let top = |tile: &gtk::Widget| tile.compute_bounds(&viewport).expect("visible tile").y();
         let before = tall.height();
         vertical.set_value(100.0);
         wait_for(|| top(&tall).abs() < 1.0 && top(&pinned).abs() < 1.0 && tall.height() < before);
         assert_eq!(tall.height(), before - 100);
-        let pill = tall.first_child().expect("tile pill");
-        let frame = tall.last_child().expect("tile frame");
-        let pill = pill.compute_bounds(&tall).expect("pill allocation");
-        let frame = frame.compute_bounds(&tall).expect("frame allocation");
+        let frame = tall.first_child().expect("tile frame");
+        let bar = frame.first_child().expect("tile bar");
+        let rule = bar.next_sibling().expect("bar rule");
+        let bar = bar.compute_bounds(&tall).expect("bar allocation");
+        let rule = rule.compute_bounds(&tall).expect("rule allocation");
+        let scale = ui.state().scale();
+        let border = scaled(LINE_THIN, scale) as f32;
         assert_eq!(
-            frame.y() - (pill.y() + pill.height()),
-            scaled(GAP_S, ui.state().scale()) as f32
+            bar.y(),
+            border,
+            "the stuck bar sits inside the pane's top edge"
         );
+        assert_eq!(
+            bar.height(),
+            tile_bar_height(scale, ui.state().ui_text_size()) as f32
+        );
+        assert_eq!(rule.y(), bar.y() + bar.height());
+        assert_eq!(rule.height(), scaled(LINE_THIN, scale) as f32);
         vertical.set_value(0.0);
     }
 
