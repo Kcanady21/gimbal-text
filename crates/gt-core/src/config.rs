@@ -58,6 +58,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("file.open", &["<Control>o"]),
     ("file.save", &["<Control>s"]),
     ("file.save-as", &["<Control><Shift>s"]),
+    ("file.save-all", &["<Control><Alt>s"]),
     ("tab.new", &["<Control>t", "<Control>n"]),
     ("tab.close", &["<Control>w"]),
     ("tab.next", &["<Control>Page_Down"]),
@@ -68,6 +69,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("edit.find-previous", &["<Control><Shift>g"]),
     ("search.quick-open", &["<Control>p"]),
     ("search.find-in-files", &["<Control><Shift>f"]),
+    ("search.replace-in-files", &["<Control><Shift>h"]),
     ("search.next-result", &["F8"]),
     ("search.previous-result", &["<Shift>F8"]),
     ("view.goto-line", &["<Control>i"]),
@@ -797,6 +799,11 @@ mod tests {
         assert_eq!(owner.get("f8"), Some(&"search.next-result"));
         assert_eq!(owner.get("<shift>f8"), Some(&"search.previous-result"));
         assert_eq!(owner.get("<alt>z"), Some(&"view.word-wrap"));
+        assert_eq!(
+            owner.get("<control><shift>h"),
+            Some(&"search.replace-in-files")
+        );
+        assert_eq!(owner.get("<control><alt>s"), Some(&"file.save-all"));
     }
 
     #[test]

@@ -608,6 +608,7 @@ impl Header {
         menu.append(&self.menu_item(&ui, "Open…", "file.open", &popover));
         menu.append(&self.menu_item(&ui, "Save", "file.save", &popover));
         menu.append(&self.menu_item(&ui, "Save As…", "file.save-as", &popover));
+        menu.append(&self.menu_item(&ui, "Save All", "file.save-all", &popover));
         let recent = ui.recent_files();
         if !recent.is_empty() {
             menu.append(&note("Open Recent"));

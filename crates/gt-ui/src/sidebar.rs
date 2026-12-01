@@ -18,7 +18,7 @@ use gtk::{gio, glib, pango};
 
 use crate::look::tokens::{GAP_M, GAP_S, scaled};
 use crate::sidebar_layout;
-use crate::window::EditorWindow;
+use crate::window::{EditorWindow, ReplacePlan};
 use gt_core::command::{Caller, Invocation};
 use gt_core::ignored::Ignorer;
 use gt_core::project::{self, compare_entries};
@@ -145,6 +145,11 @@ pub struct Sidebar {
     // ----- Search page -----
     search_pages: gtk::Stack,
     search_entry: gtk::Entry,
+    /// The ▸/▾ button at the field's start: shows or hides the replace row.
+    search_replace_button: gtk::Button,
+    search_replace_row: gtk::Box,
+    search_replace: gtk::Entry,
+    search_replace_all: gtk::Button,
     search_case: gtk::ToggleButton,
     search_word: gtk::ToggleButton,
     search_regex: gtk::ToggleButton,
@@ -157,11 +162,21 @@ pub struct Sidebar {
     /// Each matching file's child store, keyed by its absolute path.
     search_stores: RefCell<HashMap<PathBuf, gio::ListStore>>,
     search_hits: RefCell<Vec<SearchHit>>,
+    /// The last search's files, kept so the preview can redraw without
+    /// touching disk again.
+    search_results: RefCell<Vec<FileMatches>>,
     search_current: Cell<Option<usize>>,
     search_generation: Cell<u64>,
     search_handle: RefCell<Option<search::Search>>,
     search_debounce: RefCell<Option<glib::SourceId>>,
+    search_preview_debounce: RefCell<Option<glib::SourceId>>,
     search_options: Cell<SearchOptions>,
+    /// Whether the replace row is shown. Preview mode follows this, so an
+    /// empty replace field previews a deletion.
+    replace_visible: Cell<bool>,
+    /// The debug-only replace hook has run once.
+    #[cfg(debug_assertions)]
+    test_replace_done: Cell<bool>,
     ui: RefCell<Weak<EditorWindow>>,
 }
 
@@ -283,6 +298,12 @@ impl Sidebar {
         search_head.add_css_class("gl-search");
         let search_field = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         search_field.add_css_class("gl-field");
+        let search_replace_button = gtk::Button::new();
+        search_replace_button.add_css_class("gl-search-expander");
+        search_replace_button.set_child(Some(&gtk::Image::from_icon_name("pan-end-symbolic")));
+        search_replace_button.set_tooltip_text(Some("Show the replace field"));
+        search_replace_button
+            .update_property(&[gtk::accessible::Property::Label("Show or hide Replace")]);
         let search_entry = gtk::Entry::new();
         search_entry.set_placeholder_text(Some("Search in files"));
         search_entry.set_hexpand(true);
@@ -290,17 +311,44 @@ impl Sidebar {
         // the room left over in a wider panel.
         search_entry.set_width_chars(4);
         search_entry.set_max_width_chars(10);
+        search_entry.add_css_class("gl-search-entry");
         search_entry.set_tooltip_text(Some(
             "Rust regular expressions. Lookaround is not supported here; the find bar uses PCRE2.",
         ));
         let search_case = search_toggle("Aa", "Match case");
         let search_word = search_toggle("ab", "Whole word");
         let search_regex = search_toggle(".*", "Regular expression (Rust syntax)");
+        search_field.append(&search_replace_button);
         search_field.append(&search_entry);
         search_field.append(&search_case);
         search_field.append(&search_word);
         search_field.append(&search_regex);
         search_head.append(&search_field);
+
+        // The replace row is under the search entry. It stays hidden until a
+        // replace command or the ▸ button asks for it; its width still takes
+        // part in the panel's minimum (see `measure_pages`).
+        let search_replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        search_replace_row.add_css_class("gl-field");
+        search_replace_row.add_css_class("gl-search-replace");
+        let search_replace = gtk::Entry::new();
+        search_replace.set_placeholder_text(Some("Replace with"));
+        search_replace.set_hexpand(true);
+        search_replace.set_width_chars(4);
+        search_replace.set_max_width_chars(10);
+        search_replace.set_tooltip_text(Some(
+            "Use $1 or ${name} for regex captures, and $$ for a literal $. Empty deletes the match.",
+        ));
+        let search_replace_all = gtk::Button::from_icon_name("edit-find-replace-symbolic");
+        search_replace_all.add_css_class("gl-search-replace-all");
+        search_replace_all.set_tooltip_text(Some("Replace All in Files"));
+        search_replace_all
+            .update_property(&[gtk::accessible::Property::Label("Replace All in Files")]);
+        search_replace_all.set_valign(gtk::Align::Center);
+        search_replace_row.append(&search_replace);
+        search_replace_row.append(&search_replace_all);
+        search_replace_row.set_visible(false);
+        search_head.append(&search_replace_row);
 
         let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         summary_row.add_css_class("gl-search-summary-row");
@@ -432,6 +480,10 @@ impl Sidebar {
             next_generation: Cell::new(0),
             search_pages,
             search_entry,
+            search_replace_button,
+            search_replace_row,
+            search_replace,
+            search_replace_all,
             search_case,
             search_word,
             search_regex,
@@ -443,11 +495,16 @@ impl Sidebar {
             search_root_store,
             search_stores: RefCell::new(HashMap::new()),
             search_hits: RefCell::new(Vec::new()),
+            search_results: RefCell::new(Vec::new()),
             search_current: Cell::new(None),
             search_generation: Cell::new(0),
             search_handle: RefCell::new(None),
             search_debounce: RefCell::new(None),
+            search_preview_debounce: RefCell::new(None),
             search_options: Cell::new(SearchOptions::default()),
+            replace_visible: Cell::new(false),
+            #[cfg(debug_assertions)]
+            test_replace_done: Cell::new(false),
             ui: RefCell::new(Weak::new()),
         });
         *sidebar_slot.borrow_mut() = Rc::downgrade(&sidebar);
@@ -566,6 +623,36 @@ impl Sidebar {
         self.search_entry.connect_activate(move |_| {
             if let Some(sidebar) = weak.upgrade() {
                 sidebar.run_search();
+            }
+        });
+        for (button, command) in [
+            (self.search_replace_button.clone(), "search.toggle-replace"),
+            (self.search_replace_all.clone(), "search.replace-all"),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(sidebar) = weak.upgrade()
+                    && let Some(ui) = sidebar.ui.borrow().upgrade()
+                {
+                    ui.state().dispatch(Caller::Ui, Invocation::new(command));
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.search_replace.connect_changed(move |_| {
+            if let Some(sidebar) = weak.upgrade()
+                && sidebar.replace_visible.get()
+            {
+                sidebar.schedule_preview();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.search_replace.connect_activate(move |_| {
+            if let Some(sidebar) = weak.upgrade()
+                && let Some(ui) = sidebar.ui.borrow().upgrade()
+            {
+                ui.state()
+                    .dispatch(Caller::Ui, Invocation::new("search.replace-all"));
             }
         });
         for (button, set) in [
@@ -721,6 +808,12 @@ impl Sidebar {
         let title_min = title_min.max(switch_min);
         let (files_min, _, _, _) = self.tree_page.measure(gtk::Orientation::Horizontal, -1);
         let (search_min, _, _, _) = self.search_page.measure(gtk::Orientation::Horizontal, -1);
+        let (replace_min, _, _, _) = self
+            .search_replace_row
+            .measure(gtk::Orientation::Horizontal, -1);
+        // The replace row is hidden most of the time, so GTK's page measure
+        // may leave it out. The panel's minimum still has to hold it.
+        let search_min = search_min.max(replace_min);
         let minimum = sidebar_layout::panel_minimum(scale, files_min, search_min, title_min);
         let changed = self.minimum.replace(minimum) != minimum;
         self.root.set_width_request(if self.collapsed.get() {
@@ -837,8 +930,36 @@ impl Sidebar {
             }
             sidebar.set_page(Page::Search);
             sidebar.search_entry.set_text(&query);
+            if let Ok(replacement) = std::env::var("GIMBAL_TEXT_TEST_REPLACE") {
+                sidebar.set_replace_visible(true);
+                sidebar.search_replace.set_text(&replacement);
+            }
             sidebar.run_search();
         });
+    }
+
+    /// Debug builds only: after the test query's search, run Replace All
+    /// without the confirmation dialog. Release builds contain no branch that
+    /// reads either test variable.
+    #[cfg(debug_assertions)]
+    fn maybe_test_replace(self: &Rc<Self>) {
+        if self.test_replace_done.replace(true) {
+            return;
+        }
+        let Ok(replacement) = std::env::var("GIMBAL_TEXT_TEST_REPLACE") else {
+            return;
+        };
+        if self.search_results.borrow().is_empty() {
+            self.test_replace_done.set(false);
+            return;
+        }
+        self.set_replace_visible(true);
+        self.search_replace.set_text(&replacement);
+        crate::log!(
+            "search",
+            "test hook: running Replace All without confirmation"
+        );
+        self.replace_all_with(false);
     }
 
     /// Which page the title row's switch asks for.
@@ -902,6 +1023,244 @@ impl Sidebar {
         if !self.search_entry.text().trim().is_empty() {
             self.run_search();
         }
+    }
+
+    /// `search.replace-in-files`: the Search page with its replace field shown.
+    pub fn replace_in_files(self: &Rc<Self>) {
+        self.set_page(Page::Search);
+        self.set_replace_visible(true);
+        if let Some(ui) = self.ui.borrow().upgrade()
+            && let Some(text) = ui.selection_text()
+        {
+            self.search_entry.set_text(&text);
+        }
+        if self.project.borrow().is_none() {
+            self.apply_page();
+            return;
+        }
+        if !self.search_entry.text().trim().is_empty() {
+            self.run_search();
+        }
+        self.search_replace.grab_focus();
+    }
+
+    /// `search.toggle-replace`: show or hide the replace row.
+    pub fn toggle_replace(self: &Rc<Self>) {
+        self.set_page(Page::Search);
+        self.set_replace_visible(!self.replace_visible.get());
+    }
+
+    pub fn set_replace_visible(self: &Rc<Self>, visible: bool) {
+        if self.replace_visible.replace(visible) == visible {
+            return;
+        }
+        self.search_replace_row.set_visible(visible);
+        if let Some(image) = self
+            .search_replace_button
+            .child()
+            .and_downcast::<gtk::Image>()
+        {
+            image.set_icon_name(Some(if visible {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+        }
+        self.search_replace_button
+            .set_tooltip_text(Some(if visible {
+                "Hide the replace field"
+            } else {
+                "Show the replace field"
+            }));
+        self.search_replace_button
+            .update_property(&[gtk::accessible::Property::Label(if visible {
+                "Hide Replace"
+            } else {
+                "Show Replace"
+            })]);
+        self.rebuild_search_rows();
+        self.log_page_widths();
+    }
+
+    /// The current query, options and replacement, with the last search's
+    /// files and their match counts. `None` until a search has produced rows.
+    pub fn replace_plan(&self) -> Option<ReplacePlan> {
+        let query = self.search_entry.text().to_string();
+        if query.trim().is_empty() {
+            return None;
+        }
+        let mut options = self.search_options.get();
+        if let Some(ui) = self.ui.borrow().upgrade() {
+            options.show_ignored = ui.state().config().show_ignored;
+        }
+        let files: Vec<(PathBuf, usize)> = self
+            .search_results
+            .borrow()
+            .iter()
+            .map(|file| (file.path.clone(), file.matches.len()))
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        Some(ReplacePlan {
+            query,
+            options,
+            replacement: self.search_replace.text().to_string(),
+            files,
+        })
+    }
+
+    /// The same plan narrowed to one result row's file.
+    pub fn replace_plan_for_file(&self, path: &Path) -> Option<ReplacePlan> {
+        let mut plan = self.replace_plan()?;
+        plan.files.retain(|(candidate, _)| candidate == path);
+        (!plan.files.is_empty()).then_some(plan)
+    }
+
+    /// `search.replace-all`: ask first (unless the debug hook bypasses it),
+    /// then hand the plan to the window.
+    pub fn replace_all(self: &Rc<Self>) {
+        self.replace_all_with(true);
+    }
+
+    fn replace_all_with(self: &Rc<Self>, confirm: bool) {
+        let Some(ui) = self.ui.borrow().upgrade() else {
+            return;
+        };
+        if self.search_handle.borrow().is_some() {
+            ui.toast("Wait for the search to finish.");
+            return;
+        }
+        let Some(plan) = self.replace_plan() else {
+            ui.toast("Search the project first.");
+            return;
+        };
+        let files = plan.files.len();
+        let matches: usize = plan.files.iter().map(|(_, count)| *count).sum();
+        if files > 100 {
+            let dialog = adw::AlertDialog::new(
+                Some("Too many files"),
+                Some(&format!(
+                    "That's {files} files. Narrow the search to 100 files or fewer."
+                )),
+            );
+            dialog.add_response("close", "Close");
+            dialog.set_close_response("close");
+            dialog.choose(Some(ui.gtk_window()), None::<&gio::Cancellable>, |_| {});
+            return;
+        }
+        let replacement = if plan.replacement.is_empty() {
+            "(nothing)".to_string()
+        } else {
+            format!("“{}”", plan.replacement)
+        };
+        let body = format!(
+            "Replace {matches} match{} in {files} file{} with {replacement}?\n\nThe files open as tabs with the changes. Nothing is saved until you save.",
+            if matches == 1 { "" } else { "es" },
+            if files == 1 { "" } else { "s" },
+        );
+        if !confirm {
+            ui.start_replace(plan);
+            return;
+        }
+        let dialog = adw::AlertDialog::new(Some("Replace All in Files?"), Some(&body));
+        dialog.add_responses(&[("cancel", "Cancel"), ("replace", "Replace")]);
+        dialog.set_response_appearance("replace", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("replace"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.choose(
+            Some(ui.gtk_window()),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() != "replace" {
+                    return;
+                }
+                let Some(sidebar) = weak.upgrade() else {
+                    return;
+                };
+                let Some(ui) = sidebar.ui.borrow().upgrade() else {
+                    return;
+                };
+                ui.start_replace(plan.clone());
+            },
+        );
+    }
+
+    /// Re-run the current search, after a replace changed the buffers.
+    pub fn search_again(self: &Rc<Self>) {
+        if self.page.get() != Page::Search || self.project.borrow().is_none() {
+            return;
+        }
+        if self.search_entry.text().trim().is_empty() {
+            return;
+        }
+        self.run_search();
+    }
+
+    /// The replace field changed: rebind the rows with the new preview after a
+    /// short pause, without searching the disk again.
+    fn schedule_preview(self: &Rc<Self>) {
+        if let Some(source) = self.search_preview_debounce.borrow_mut().take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            if let Some(sidebar) = weak.upgrade() {
+                *sidebar.search_preview_debounce.borrow_mut() = None;
+                sidebar.rebuild_search_rows();
+            }
+        });
+        *self.search_preview_debounce.borrow_mut() = Some(id);
+    }
+
+    /// Rebuild the result rows from the stored `FileMatches`, keeping the
+    /// files that were expanded. The factory reads the replace field when it
+    /// binds, so this is what refreshes every preview.
+    fn rebuild_search_rows(self: &Rc<Self>) {
+        let results = self.search_results.borrow().clone();
+        if results.is_empty() {
+            return;
+        }
+        let expanded = self.expanded_search_files();
+        self.search_root_store.remove_all();
+        self.search_stores.borrow_mut().clear();
+        self.search_hits.borrow_mut().clear();
+        self.search_current.set(None);
+        for file in results {
+            self.append_file_matches(file);
+        }
+        for index in 0..self.search_model.n_items() {
+            let Some(row) = self.search_model.row(index) else {
+                continue;
+            };
+            let Some(SearchRow::File { path, .. }) =
+                row.item().and_then(|item| search_row_of(&item))
+            else {
+                continue;
+            };
+            if expanded.contains(&path) {
+                row.set_expanded(true);
+            }
+        }
+    }
+
+    fn expanded_search_files(&self) -> HashSet<PathBuf> {
+        let mut expanded = HashSet::new();
+        for index in 0..self.search_model.n_items() {
+            let Some(row) = self.search_model.row(index) else {
+                continue;
+            };
+            if !row.is_expanded() {
+                continue;
+            }
+            if let Some(SearchRow::File { path, .. }) =
+                row.item().and_then(|item| search_row_of(&item))
+            {
+                expanded.insert(path);
+            }
+        }
+        expanded
     }
 
     fn schedule_search(self: &Rc<Self>) {
@@ -977,6 +1336,7 @@ impl Sidebar {
         self.search_root_store.remove_all();
         self.search_stores.borrow_mut().clear();
         self.search_hits.borrow_mut().clear();
+        self.search_results.borrow_mut().clear();
         self.search_current.set(None);
         self.search_summary.set_text("");
         self.show_search_error("");
@@ -999,6 +1359,11 @@ impl Sidebar {
     }
 
     fn add_file_matches(&self, file: FileMatches) {
+        self.search_results.borrow_mut().push(file.clone());
+        self.append_file_matches(file);
+    }
+
+    fn append_file_matches(&self, file: FileMatches) {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let mut hits = self.search_hits.borrow_mut();
         for found in &file.matches {
@@ -1052,7 +1417,7 @@ impl Sidebar {
             }));
     }
 
-    fn finish_search(&self, report: SearchReport, elapsed: Duration, query: &str) {
+    fn finish_search(self: &Rc<Self>, report: SearchReport, elapsed: Duration, query: &str) {
         *self.search_handle.borrow_mut() = None;
         let mut summary = if report.cancelled {
             "Search cancelled".to_string()
@@ -1099,6 +1464,8 @@ impl Sidebar {
                 ""
             }
         );
+        #[cfg(debug_assertions)]
+        self.maybe_test_replace();
     }
 
     fn search_store(self: &Rc<Self>, path: &Path) -> gio::ListStore {
@@ -1149,15 +1516,13 @@ impl Sidebar {
                 else {
                     return;
                 };
-                let Some(SearchRow::File { path, .. }) =
-                    tree_row.item().and_then(|item| search_row_of(&item))
-                else {
+                let Some(row) = tree_row.item().and_then(|item| search_row_of(&item)) else {
                     return;
                 };
                 let Some(widget) = gesture.widget() else {
                     return;
                 };
-                sidebar.search_context_menu(&path, &widget);
+                sidebar.search_context_menu(&row, &widget);
             });
             row.add_controller(click);
         });
@@ -1229,19 +1594,51 @@ impl Sidebar {
                     let prefix = format!("{line}: ");
                     let shown = search::shown_line(&text, start, end);
                     crate::log_verbose!("search", "bound {relative}:{line} {:?}", shown.text);
+                    let preview = bind_weak.upgrade().and_then(|sidebar| {
+                        if !sidebar.replace_visible.get() {
+                            return None;
+                        }
+                        Some(preview_line(
+                            line,
+                            &text,
+                            start,
+                            end,
+                            &sidebar.search_entry.text(),
+                            sidebar.search_options.get(),
+                            &sidebar.search_replace.text(),
+                        ))
+                    });
                     if let Some(label) = &text_label {
-                        let full = format!("{prefix}{}", shown.text);
-                        let prefix_chars = prefix.chars().count() as u32;
-                        label.set_text(&full);
-                        label.set_attributes(
-                            match_attributes(
-                                label,
-                                &full,
-                                prefix_chars + shown.start,
-                                prefix_chars + shown.end,
-                            )
-                            .as_ref(),
-                        );
+                        match &preview {
+                            Some(preview) => {
+                                label.set_text(&preview.text);
+                                label.set_attributes(
+                                    preview_attributes(
+                                        label,
+                                        &preview.text,
+                                        preview.old_start,
+                                        preview.old_end,
+                                        preview.new_start,
+                                        preview.new_end,
+                                    )
+                                    .as_ref(),
+                                );
+                            }
+                            None => {
+                                let full = format!("{prefix}{}", shown.text);
+                                let prefix_chars = prefix.chars().count() as u32;
+                                label.set_text(&full);
+                                label.set_attributes(
+                                    match_attributes(
+                                        label,
+                                        &full,
+                                        prefix_chars + shown.start,
+                                        prefix_chars + shown.end,
+                                    )
+                                    .as_ref(),
+                                );
+                            }
+                        }
                         label.set_tooltip_text(Some(&search::tooltip_line(&text)));
                         label.add_css_class("gl-search-hit-line");
                     }
@@ -2075,9 +2472,10 @@ impl Sidebar {
         popover.popup();
     }
 
-    /// The Search page's file-row menu: Open, Copy Path and Show in Files,
-    /// using the same `tree.*` commands as the project tree.
-    fn search_context_menu(self: &Rc<Self>, path: &Path, anchor: &gtk::Widget) {
+    /// The Search page's right-click menu. A file row offers Replace in This
+    /// File; a match row offers Replace This Match. Both end in commands from
+    /// the registry.
+    fn search_context_menu(self: &Rc<Self>, row: &SearchRow, anchor: &gtk::Widget) {
         let Some(ui) = self.ui.borrow().upgrade() else {
             return;
         };
@@ -2086,28 +2484,69 @@ impl Sidebar {
         popover.set_has_arrow(false);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
-        let path = path.to_string_lossy().into_owned();
-        menu.append(&sidebar_menu_item(
-            &ui,
-            &popover,
-            "Open",
-            Invocation::new("tree.open").arg("path", path.clone()),
-            None,
-        ));
-        menu.append(&sidebar_menu_item(
-            &ui,
-            &popover,
-            "Copy Path",
-            Invocation::new("tree.copy-path").arg("path", path.clone()),
-            None,
-        ));
-        menu.append(&sidebar_menu_item(
-            &ui,
-            &popover,
-            "Show in Files",
-            Invocation::new("tree.show-in-files").arg("path", path),
-            None,
-        ));
+        match row {
+            SearchRow::File { path, relative, .. } => {
+                let path = path.to_string_lossy().into_owned();
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    "Open",
+                    Invocation::new("tree.open").arg("path", path.clone()),
+                    None,
+                ));
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    "Replace in This File",
+                    Invocation::new("search.replace-in-file").arg("path", path.clone()),
+                    None,
+                ));
+                menu.append(&sidebar_rule());
+                let label = format!("Copy Path ({relative})");
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    &label,
+                    Invocation::new("tree.copy-path").arg("path", path.clone()),
+                    None,
+                ));
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    "Show in Files",
+                    Invocation::new("tree.show-in-files").arg("path", path),
+                    None,
+                ));
+            }
+            SearchRow::Match {
+                path,
+                line,
+                start,
+                end,
+                ..
+            } => {
+                let path = path.to_string_lossy().into_owned();
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    "Replace This Match",
+                    Invocation::new("search.replace-match")
+                        .arg("path", path.clone())
+                        .arg("line", i64::from(*line))
+                        .arg("start", i64::from(*start))
+                        .arg("end", i64::from(*end)),
+                    None,
+                ));
+                menu.append(&sidebar_rule());
+                menu.append(&sidebar_menu_item(
+                    &ui,
+                    &popover,
+                    "Copy Path",
+                    Invocation::new("tree.copy-path").arg("path", path),
+                    None,
+                ));
+            }
+        }
         popover.set_child(Some(&menu));
         popover.connect_closed(|popover| popover.unparent());
         popover.popup();
@@ -2361,6 +2800,126 @@ fn search_toggle(label: &str, tooltip: &str) -> gtk::ToggleButton {
     button.set_tooltip_text(Some(tooltip));
     button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
     button
+}
+
+/// One match row's preview: the whole `{line}: …` label, plus the character
+/// ranges of the old match (struck through and dimmed) and the replacement
+/// (accented).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewLine {
+    text: String,
+    old_start: u32,
+    old_end: u32,
+    new_start: u32,
+    new_end: u32,
+}
+
+/// Build a match row's preview with the replacement expanded for this one
+/// match. `start` and `end` are character offsets into the whole line, as the
+/// match row carries them; `shown_line` decides the window.
+fn preview_line(
+    line: u32,
+    text: &str,
+    start: u32,
+    end: u32,
+    query: &str,
+    options: SearchOptions,
+    replacement: &str,
+) -> PreviewLine {
+    let shown = search::shown_line(text, start, end);
+    let only = start..end;
+    let replacement_text = search::replace_in_text(
+        text,
+        query,
+        options,
+        replacement,
+        Some(std::slice::from_ref(&only)),
+    )
+    .1
+    .first()
+    .map(|edit| edit.text.clone())
+    .unwrap_or_else(|| replacement.to_string());
+    let prefix = format!("{line}: ");
+    let prefix_chars = prefix.chars().count() as u32;
+    let before: String = shown.text.chars().take(shown.start as usize).collect();
+    let old: String = shown
+        .text
+        .chars()
+        .skip(shown.start as usize)
+        .take((shown.end - shown.start) as usize)
+        .collect();
+    let after: String = shown.text.chars().skip(shown.end as usize).collect();
+    let old_start = prefix_chars + shown.start;
+    let old_end = old_start + old.chars().count() as u32;
+    let new_start = old_end;
+    let new_end = new_start + replacement_text.chars().count() as u32;
+    PreviewLine {
+        text: format!("{prefix}{before}{old}{replacement_text}{after}"),
+        old_start,
+        old_end,
+        new_start,
+        new_end,
+    }
+}
+
+/// Strikethrough and dim the old match, then accent the replacement.
+#[allow(deprecated)]
+fn preview_attributes(
+    label: &gtk::Label,
+    text: &str,
+    old_start: u32,
+    old_end: u32,
+    new_start: u32,
+    new_end: u32,
+) -> Option<pango::AttrList> {
+    let accent = label
+        .style_context()
+        .lookup_color("accent_color")
+        .map(|accent| {
+            let channel = |value: f32| (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            (
+                channel(accent.red()),
+                channel(accent.green()),
+                channel(accent.blue()),
+            )
+        });
+    preview_attributes_with(text, old_start, old_end, new_start, new_end, accent)
+}
+
+/// The widget-free half of [`preview_attributes`].
+fn preview_attributes_with(
+    text: &str,
+    old_start: u32,
+    old_end: u32,
+    new_start: u32,
+    new_end: u32,
+    accent: Option<(u16, u16, u16)>,
+) -> Option<pango::AttrList> {
+    let list = pango::AttrList::new();
+    let mut any = false;
+    let (old_start, old_end) = search::char_range_to_bytes(text, old_start, old_end);
+    if old_end > old_start {
+        let mut strike = pango::AttrInt::new_strikethrough(true);
+        strike.set_start_index(old_start);
+        strike.set_end_index(old_end);
+        list.insert(strike);
+        let mut dim = pango::AttrInt::new_foreground_alpha(0x7000);
+        dim.set_start_index(old_start);
+        dim.set_end_index(old_end);
+        list.insert(dim);
+        any = true;
+    }
+    let (new_start, new_end) = search::char_range_to_bytes(text, new_start, new_end);
+    if new_end > new_start {
+        if let Some((red, green, blue)) = accent {
+            let mut color = pango::AttrColor::new_foreground(red, green, blue);
+            color.set_start_index(new_start);
+            color.set_end_index(new_end);
+            list.insert(color);
+        }
+        any = true;
+    }
+    any.then_some(list)
 }
 
 /// Bold and accent the match's character range inside `{line}: {text}`. The
@@ -2707,6 +3266,70 @@ mod tests {
                 entry: entry("/p/thing", false, false)
             }]
         );
+    }
+
+    #[test]
+    fn a_preview_shows_the_old_match_then_the_replacement() {
+        let preview = preview_line(
+            1,
+            "café needle",
+            5,
+            11,
+            "needle",
+            SearchOptions::default(),
+            "hit",
+        );
+        assert_eq!(preview.text, "1: café needlehit");
+        assert_eq!((preview.old_start, preview.old_end), (8, 14));
+        assert_eq!((preview.new_start, preview.new_end), (14, 17));
+
+        let preview = preview_line(
+            1,
+            "café needle",
+            5,
+            11,
+            "needle",
+            SearchOptions::default(),
+            "",
+        );
+        assert_eq!(preview.text, "1: café needle");
+        assert_eq!((preview.new_start, preview.new_end), (14, 14));
+    }
+
+    #[test]
+    fn a_preview_expands_a_regex_capture_for_this_match() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let preview = preview_line(3, "name: Ada", 0, 9, r"name: (\w+)", options, "$1!");
+        assert_eq!(preview.text, "3: name: AdaAda!");
+    }
+
+    #[test]
+    fn preview_attributes_strike_the_old_text_and_colour_the_new() {
+        let list =
+            preview_attributes_with("1: café needlehit", 8, 14, 14, 17, Some((0xffff, 0, 0)))
+                .expect("preview attributes");
+        let attributes: Vec<pango::Attribute> = list
+            .iterator()
+            .into_iter()
+            .flat_map(|run| run.into_iter())
+            .collect();
+        let strike = attributes
+            .iter()
+            .filter_map(|attribute| attribute.downcast_ref::<pango::AttrInt>())
+            .find(|attribute| attribute.value() != 0 && attribute.start_index() == 9)
+            .expect("a strike attribute");
+        assert_eq!((strike.start_index(), strike.end_index()), (9, 15));
+        let colour = attributes
+            .iter()
+            .filter_map(|attribute| attribute.downcast_ref::<pango::AttrColor>())
+            .next()
+            .expect("an accent colour");
+        // "1: " is three bytes and "café " is six, so the old match starts at
+        // byte 9 and the replacement after it at 15.
+        assert_eq!((colour.start_index(), colour.end_index()), (15, 18));
     }
 
     #[test]

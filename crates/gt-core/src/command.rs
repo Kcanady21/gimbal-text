@@ -60,6 +60,12 @@ pub struct CommandSpec {
 }
 
 const TAB_INDEX: ArgKind = ArgKind::Number { min: 0, max: 999 };
+/// A line or character offset in a file. Search offsets are characters, not
+/// bytes, the same unit the find-in-files rows carry.
+const TEXT_INDEX: ArgKind = ArgKind::Number {
+    min: 0,
+    max: 1_000_000_000,
+};
 const LINE_ENDINGS: &[&str] = &["lf", "crlf", "cr"];
 
 /// Every command M1c knows. The UI may only call these.
@@ -207,6 +213,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "file.save-as",
         summary: "Save the current file under another name.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.save-all",
+        summary: "Save every modified tab in this window.",
         args: &[],
     },
     CommandSpec {
@@ -411,6 +422,56 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "search.previous-result",
         summary: "Open the previous find-in-files result.",
         args: &[],
+    },
+    CommandSpec {
+        name: "search.replace-in-files",
+        summary: "Open the Search page and show the replace field.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.toggle-replace",
+        summary: "Show or hide the Search page's replace field.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.replace-all",
+        summary: "Replace every find-in-files match in the project.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "search.replace-match",
+        summary: "Replace one find-in-files match.",
+        args: &[
+            ArgSpec {
+                name: "path",
+                kind: ArgKind::Text,
+                required: true,
+            },
+            ArgSpec {
+                name: "line",
+                kind: TEXT_INDEX,
+                required: true,
+            },
+            ArgSpec {
+                name: "start",
+                kind: TEXT_INDEX,
+                required: true,
+            },
+            ArgSpec {
+                name: "end",
+                kind: TEXT_INDEX,
+                required: true,
+            },
+        ],
+    },
+    CommandSpec {
+        name: "search.replace-in-file",
+        summary: "Replace every find-in-files match in one file.",
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Text,
+            required: true,
+        }],
     },
     CommandSpec {
         name: "edit.find",
@@ -774,6 +835,7 @@ mod tests {
             "file.open",
             "file.save",
             "file.save-as",
+            "file.save-all",
             "file.save-as-admin",
             "file.open-as-admin",
             "file.reload",
@@ -846,9 +908,22 @@ mod tests {
             "search.find-in-files",
             "search.next-result",
             "search.previous-result",
+            "search.replace-in-files",
+            "search.toggle-replace",
+            "search.replace-all",
         ] {
             validate(&Invocation::new(name)).unwrap_or_else(|error| panic!("{error}"));
         }
+        validate(
+            &Invocation::new("search.replace-match")
+                .arg("path", "/tmp/work/a.txt")
+                .arg("line", 12i64)
+                .arg("start", 4i64)
+                .arg("end", 10i64),
+        )
+        .expect("search.replace-match");
+        validate(&Invocation::new("search.replace-in-file").arg("path", "/tmp/work/a.txt"))
+            .expect("search.replace-in-file");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use grep_matcher::Matcher as MatcherTrait;
+use grep_matcher::{Captures as CapturesTrait, Matcher as MatcherTrait};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkFinish, SinkMatch};
 
@@ -51,8 +51,10 @@ pub struct Match {
     pub end: u32,
 }
 
-/// How much of the line is shown around a match, in characters.
-pub const SHOWN_BEFORE: usize = 24;
+/// How much of the line is shown before a match, in characters. A match that
+/// starts past this small context is trimmed into a window even on a short
+/// line, so the default 348 px panel always shows the hit (M2b2).
+pub const SHOWN_BEFORE: usize = 8;
 /// The most a search row shows, in characters.
 pub const SHOWN_MAX: usize = 200;
 /// The most of a line the row's tooltip shows, in characters.
@@ -83,10 +85,14 @@ pub fn shown_line(text: &str, start: u32, end: u32) -> ShownLine {
         .take_while(|character| character.is_whitespace())
         .count();
     let first = indent.min(start);
-    let from = if length - first <= SHOWN_MAX {
+    // Trim whenever the match starts more than the small context past the
+    // first shown character, whatever the line's length. A short line whose
+    // match sits far along it gets the same window as a long line.
+    let context_start = start.saturating_sub(SHOWN_BEFORE).max(indent);
+    let from = if context_start >= start {
         first
     } else {
-        start.saturating_sub(SHOWN_BEFORE).max(indent).min(start)
+        context_start
     };
     let to = (from + SHOWN_MAX).min(length);
     let ellipsis = from > first;
@@ -127,6 +133,219 @@ pub fn char_range_to_bytes(text: &str, start: u32, end: u32) -> (u32, u32) {
             .unwrap_or(text.len() as u32)
     };
     (byte_at(start), byte_at(end))
+}
+
+/// One replacement, as a character range in the text that was searched.
+/// Edits are returned in ascending order; the caller applies them from the
+/// end backwards so an earlier edit's offsets stay valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceEdit {
+    /// The first replaced character.
+    pub start: u32,
+    /// The first character after the replaced range.
+    pub end: u32,
+    /// The text that takes the range's place.
+    pub text: String,
+}
+
+/// Replace every match of `query` in `text`, or only the matches that lie
+/// inside one of `only` (character ranges in `text`).
+///
+/// The matcher is the search's own: the same Rust `regex` syntax, case and
+/// whole-word options, and fixed-string mode when `regex` is off. A match never
+/// spans a newline, the same as find in files: the matcher treats `\n` as the
+/// line terminator, so `.` and `\s` do not cross a line.
+///
+/// With `regex` on, `replacement` expands Rust regex captures: `$1`, `${name}`,
+/// `$name` and `$$` for a literal `$`. With a literal search, `replacement` is
+/// used exactly as typed, so `$` is literal.
+///
+/// Returns the new text, the edits in ascending character order, and the number
+/// of replacements. An invalid pattern replaces nothing.
+pub fn replace_in_text(
+    text: &str,
+    query: &str,
+    options: SearchOptions,
+    replacement: &str,
+    only: Option<&[std::ops::Range<u32>]>,
+) -> (String, Vec<ReplaceEdit>, usize) {
+    if query.trim().is_empty() {
+        return (text.to_string(), Vec::new(), 0);
+    }
+    let matcher = match builder(options)
+        .multi_line(true)
+        .line_terminator(Some(b'\n'))
+        .build(query)
+    {
+        Ok(matcher) => matcher,
+        Err(_) => return (text.to_string(), Vec::new(), 0),
+    };
+    let mut caps = match matcher.new_captures() {
+        Ok(caps) => caps,
+        Err(_) => return (text.to_string(), Vec::new(), 0),
+    };
+    // (character start, character end, byte start, byte end, new text)
+    let mut raw: Vec<(u32, u32, usize, usize, String)> = Vec::new();
+    let collected = matcher.captures_iter(text.as_bytes(), &mut caps, |caps| {
+        let Some(found) = caps.get(0) else {
+            return true;
+        };
+        let (byte_start, byte_end) = (found.start(), found.end());
+        let start = char_offset_in_text(text, byte_start);
+        let end = char_offset_in_text(text, byte_end);
+        if let Some(only) = only
+            && !only
+                .iter()
+                .any(|range| range.start <= start && end <= range.end)
+        {
+            return true;
+        }
+        let new_text = if options.regex {
+            expand_replacement(text, replacement, caps, &matcher)
+        } else {
+            replacement.to_string()
+        };
+        raw.push((start, end, byte_start, byte_end, new_text));
+        true
+    });
+    if collected.is_err() || raw.is_empty() {
+        return (text.to_string(), Vec::new(), 0);
+    }
+
+    // Apply from the end backwards: the byte offsets of the earlier edits are
+    // still valid after a later edit changes the text after them.
+    let mut replaced = text.to_string();
+    for (_, _, byte_start, byte_end, new_text) in raw.iter().rev() {
+        replaced.replace_range(*byte_start..*byte_end, new_text);
+    }
+    let edits: Vec<ReplaceEdit> = raw
+        .into_iter()
+        .map(|(start, end, _, _, text)| ReplaceEdit { start, end, text })
+        .collect();
+    let count = edits.len();
+    (replaced, edits, count)
+}
+
+/// Where a cursor at `cursor` (a character offset in the text before the
+/// edits) lands after `edits` are applied. A cursor inside a replaced range
+/// goes to the end of the replacement; a cursor after one shifts with it.
+pub fn cursor_after_edits(edits: &[ReplaceEdit], cursor: u32) -> u32 {
+    let mut cursor = i64::from(cursor);
+    for edit in edits {
+        let start = i64::from(edit.start);
+        let end = i64::from(edit.end);
+        if cursor <= start {
+            break;
+        }
+        let new_length = edit.text.chars().count() as i64;
+        if cursor >= end {
+            cursor += new_length - (end - start);
+        } else {
+            cursor = start + new_length;
+        }
+    }
+    cursor.max(0) as u32
+}
+
+fn char_offset_in_text(text: &str, byte: usize) -> u32 {
+    text.get(..byte.min(text.len()))
+        .map(|prefix| prefix.chars().count() as u32)
+        .unwrap_or_else(|| text.chars().count() as u32)
+}
+
+/// Expand a regex replacement against one match's captures. A group that did
+/// not participate, or a name that does not exist, expands to nothing, the
+/// same as Rust's `regex` crate.
+fn expand_replacement(
+    text: &str,
+    replacement: &str,
+    caps: &grep_regex::RegexCaptures,
+    matcher: &grep_regex::RegexMatcher,
+) -> String {
+    let mut out = String::new();
+    let mut chars = replacement.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '$' {
+            out.push(character);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('$') => {
+                chars.next();
+                out.push('$');
+            }
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for character in chars.by_ref() {
+                    if character == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(character);
+                }
+                if !closed {
+                    out.push_str("${");
+                    out.push_str(&name);
+                    continue;
+                }
+                push_capture(&mut out, text, caps, matcher, &name);
+            }
+            Some('0'..='9') => {
+                let mut digits = String::new();
+                while let Some(digit) = chars.peek().copied() {
+                    if !digit.is_ascii_digit() {
+                        break;
+                    }
+                    digits.push(digit);
+                    chars.next();
+                }
+                push_capture(&mut out, text, caps, matcher, &digits);
+            }
+            Some(character) if is_capture_name_start(character) => {
+                let mut name = String::new();
+                while let Some(character) = chars.peek().copied() {
+                    if !is_capture_name_char(character) {
+                        break;
+                    }
+                    name.push(character);
+                    chars.next();
+                }
+                push_capture(&mut out, text, caps, matcher, &name);
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+fn push_capture(
+    out: &mut String,
+    text: &str,
+    caps: &grep_regex::RegexCaptures,
+    matcher: &grep_regex::RegexMatcher,
+    name: &str,
+) {
+    let index = if let Ok(index) = name.parse::<usize>() {
+        Some(index)
+    } else {
+        matcher.capture_index(name)
+    };
+    if let Some(index) = index
+        && let Some(found) = caps.get(index)
+        && let Some(slice) = text.get(found.start()..found.end())
+    {
+        out.push_str(slice);
+    }
+}
+
+fn is_capture_name_start(character: char) -> bool {
+    character == '_' || character.is_alphabetic()
+}
+
+fn is_capture_name_char(character: char) -> bool {
+    character == '_' || character.is_alphanumeric()
 }
 
 /// Every match in one file.
@@ -871,7 +1090,7 @@ mod tests {
         let shown = shown_line(&text, 5_000, 5_006);
         assert!(shown.text.starts_with('…'), "{}", shown.text);
         assert_eq!(shown.text.chars().count(), SHOWN_MAX + 1);
-        assert_eq!((shown.start, shown.end), (25, 31));
+        assert_eq!((shown.start, shown.end), (9, 15));
         let matched: String = shown
             .text
             .chars()
@@ -892,5 +1111,250 @@ mod tests {
     fn a_tooltip_line_stops_at_a_thousand_characters() {
         let line = "x".repeat(TOOLTIP_MAX + 100);
         assert_eq!(tooltip_line(&line).chars().count(), TOOLTIP_MAX);
+    }
+
+    #[test]
+    fn a_match_late_on_a_short_line_gets_its_context_window() {
+        let text = "prefix words here before the needle and after";
+        let start = text.find("needle").unwrap() as u32;
+        let shown = shown_line(text, start, start + 6);
+        assert!(shown.text.starts_with('…'), "{}", shown.text);
+        assert_eq!(shown.start, 9);
+        assert_eq!(shown.end, 15);
+        let matched: String = shown
+            .text
+            .chars()
+            .skip(shown.start as usize)
+            .take(6)
+            .collect();
+        assert_eq!(matched, "needle");
+    }
+
+    fn replacement(
+        text: &str,
+        query: &str,
+        options: SearchOptions,
+        replacement: &str,
+    ) -> (String, Vec<ReplaceEdit>, usize) {
+        replace_in_text(text, query, options, replacement, None)
+    }
+
+    #[test]
+    fn a_literal_replacement_changes_every_match_and_reports_edits() {
+        let (out, edits, count) = replacement("one two two", "two", SearchOptions::default(), "2");
+        assert_eq!(out, "one 2 2");
+        assert_eq!(count, 2);
+        assert_eq!(
+            edits,
+            [
+                ReplaceEdit {
+                    start: 4,
+                    end: 7,
+                    text: "2".into()
+                },
+                ReplaceEdit {
+                    start: 8,
+                    end: 11,
+                    text: "2".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_literal_replacement_keeps_dollar_signs_literal() {
+        let (out, _, count) = replacement("a", "a", SearchOptions::default(), "$1 and $$");
+        assert_eq!(out, "$1 and $$");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn case_sensitivity_and_whole_word_follow_the_pages_toggles() {
+        let text = "Two two twos TWO";
+        let insensitive = SearchOptions::default();
+        let (out, _, count) = replacement(text, "two", insensitive, "x");
+        assert_eq!(count, 4);
+        assert_eq!(out, "x x xs x");
+
+        let sensitive = SearchOptions {
+            case_sensitive: true,
+            ..SearchOptions::default()
+        };
+        let (out, _, count) = replacement(text, "two", sensitive, "x");
+        assert_eq!(count, 2);
+        assert_eq!(out, "Two x xs TWO");
+
+        let word = SearchOptions {
+            whole_word: true,
+            ..SearchOptions::default()
+        };
+        let (out, _, count) = replacement(text, "two", word, "x");
+        assert_eq!(count, 3);
+        assert_eq!(out, "x x twos x");
+    }
+
+    #[test]
+    fn a_regex_replacement_expands_numbered_and_named_captures() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let (out, edits, count) = replacement(
+            "name: Ada\nname: Grace\n",
+            r"name: (\w+)",
+            options,
+            "hello $1",
+        );
+        assert_eq!(count, 2);
+        assert_eq!(out, "hello Ada\nhello Grace\n");
+        assert_eq!(edits[0].text, "hello Ada");
+
+        let (out, _, count) =
+            replacement("name: Ada", r"name: (?P<who>\w+)", options, "hello ${who}");
+        assert_eq!(count, 1);
+        assert_eq!(out, "hello Ada");
+
+        let (out, _, count) =
+            replacement("name: Ada", r"name: (?P<who>\w+)", options, "hello $who");
+        assert_eq!(count, 1);
+        assert_eq!(out, "hello Ada");
+    }
+
+    #[test]
+    fn a_regex_replacement_writes_one_dollar_for_each_double_dollar() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let (out, _, count) = replacement("cost 5", r"(\d+)", options, "$$$1");
+        assert_eq!(count, 1);
+        assert_eq!(out, "cost $5");
+
+        let (out, _, _) = replacement("x", "x", options, "$$");
+        assert_eq!(out, "$");
+    }
+
+    #[test]
+    fn an_unknown_capture_expands_to_nothing() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let (out, _, _) = replacement("x", "(x)", options, "[$9][${missing}]");
+        assert_eq!(out, "[][]");
+    }
+
+    #[test]
+    fn an_empty_replacement_deletes_the_match() {
+        let (out, edits, count) =
+            replacement("keep needle here", "needle", SearchOptions::default(), "");
+        assert_eq!(count, 1);
+        assert_eq!(out, "keep  here");
+        assert!(edits[0].text.is_empty());
+    }
+
+    #[test]
+    fn multibyte_text_reports_character_offsets() {
+        let (out, edits, count) =
+            replacement("café needle", "needle", SearchOptions::default(), "hit");
+        assert_eq!(count, 1);
+        assert_eq!(out, "café hit");
+        assert_eq!((edits[0].start, edits[0].end), (5, 11));
+        assert_eq!(edits[0].text, "hit");
+    }
+
+    #[test]
+    fn a_crlf_file_is_replaced_in_its_lf_buffer() {
+        // The loader normalises CRLF to LF; the `\r` here exercises a buffer
+        // that still has one, which must stay untouched.
+        let (out, edits, count) =
+            replacement("one\r\ntwo\r\n", "two", SearchOptions::default(), "2");
+        assert_eq!(count, 1);
+        assert_eq!(out, "one\r\n2\r\n");
+        assert_eq!((edits[0].start, edits[0].end), (5, 8));
+
+        let (out, _, count) = replacement("one\ntwo\n", "two", SearchOptions::default(), "2");
+        assert_eq!(count, 1);
+        assert_eq!(out, "one\n2\n");
+    }
+
+    #[test]
+    fn anchors_match_at_line_boundaries_like_the_search() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let (out, _, count) = replacement("one\ntwo\nthree\n", r"^two$", options, "2");
+        assert_eq!(count, 1);
+        assert_eq!(out, "one\n2\nthree\n");
+
+        let (out, _, count) = replacement("one\ntwo\nthree\n", r"three$", options, "3");
+        assert_eq!(count, 1);
+        assert_eq!(out, "one\ntwo\n3\n");
+    }
+
+    #[test]
+    fn a_regex_never_matches_across_a_line() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        for (text, query) in [
+            ("two\nthree", r"two\s+three"),
+            ("two\nthree", r"two.three"),
+            ("two\nthree", r"two\nthree"),
+        ] {
+            let (out, edits, count) = replacement(text, query, options, "x");
+            assert_eq!(count, 0, "{query:?} matched across a line");
+            assert!(edits.is_empty());
+            assert_eq!(out, text);
+        }
+    }
+
+    #[test]
+    fn an_invalid_regex_replaces_nothing() {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let (out, edits, count) = replacement("text", "(", options, "x");
+        assert_eq!(count, 0);
+        assert!(edits.is_empty());
+        assert_eq!(out, "text");
+    }
+
+    #[test]
+    fn only_the_given_character_ranges_are_replaced() {
+        let only = 2..3u32;
+        let (out, _, count) = replace_in_text(
+            "a a a",
+            "a",
+            SearchOptions::default(),
+            "X",
+            Some(std::slice::from_ref(&only)),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(out, "a X a");
+    }
+
+    #[test]
+    fn a_cursor_after_edits_moves_with_the_replacements() {
+        let edits = [
+            ReplaceEdit {
+                start: 2,
+                end: 5,
+                text: "X".into(),
+            },
+            ReplaceEdit {
+                start: 8,
+                end: 10,
+                text: "longer".into(),
+            },
+        ];
+        assert_eq!(cursor_after_edits(&edits, 0), 0);
+        assert_eq!(cursor_after_edits(&edits, 2), 2);
+        assert_eq!(cursor_after_edits(&edits, 3), 3);
+        assert_eq!(cursor_after_edits(&edits, 5), 3);
+        assert_eq!(cursor_after_edits(&edits, 20), 22);
     }
 }

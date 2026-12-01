@@ -772,6 +772,7 @@ impl State {
             "file.open"
             | "file.save"
             | "file.save-as"
+            | "file.save-all"
             | "file.save-as-admin"
             | "file.open-as-admin"
             | "file.reload"
@@ -812,6 +813,7 @@ impl State {
                     }
                     "file.save" => window.save_current(false, false),
                     "file.save-as" => window.save_current(true, false),
+                    "file.save-all" => window.save_all(),
                     "file.save-as-admin" => window.save_as_admin(),
                     "file.open-as-admin" => window.open_as_admin(),
                     "file.reload" => window.reload_current(),
@@ -875,7 +877,12 @@ impl State {
             "search.quick-open"
             | "search.find-in-files"
             | "search.next-result"
-            | "search.previous-result" => {
+            | "search.previous-result"
+            | "search.replace-in-files"
+            | "search.toggle-replace"
+            | "search.replace-all"
+            | "search.replace-match"
+            | "search.replace-in-file" => {
                 let Some(window) = self.active_window() else {
                     crate::log!("command", "{caller}: no active window");
                     return;
@@ -885,6 +892,34 @@ impl State {
                     "search.find-in-files" => window.find_in_files(),
                     "search.next-result" => window.search_step(true),
                     "search.previous-result" => window.search_step(false),
+                    "search.replace-in-files" => window.replace_in_files(),
+                    "search.toggle-replace" => window.toggle_replace(),
+                    "search.replace-all" => window.replace_all_in_files(),
+                    "search.replace-match" => {
+                        let Some(path) = text_argument(&invocation, "path") else {
+                            crate::log!("command", "{caller}: replace-match has no path");
+                            return;
+                        };
+                        let (Some(line), Some(start), Some(end)) = (
+                            number_argument(&invocation, "line"),
+                            number_argument(&invocation, "start"),
+                            number_argument(&invocation, "end"),
+                        ) else {
+                            crate::log!("command", "{caller}: replace-match has no range");
+                            return;
+                        };
+                        window.replace_match(
+                            Path::new(path),
+                            line as u32,
+                            start as u32,
+                            end as u32,
+                        );
+                    }
+                    "search.replace-in-file" => {
+                        if let Some(path) = text_argument(&invocation, "path") {
+                            window.replace_in_file(Path::new(path));
+                        }
+                    }
                     _ => {}
                 }
             }

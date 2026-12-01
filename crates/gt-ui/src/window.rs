@@ -31,6 +31,7 @@ use gt_core::format::LineEnding;
 use gt_core::paths;
 use gt_core::project::{Project, ProjectSlot, moved_path};
 use gt_core::recovery::{self, Meta, Recovered};
+use gt_core::search::{self, ReplaceEdit, SearchOptions};
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,17 @@ pub struct TabView {
     pub active: bool,
     pub modified: bool,
     pub admin: bool,
+}
+
+/// One Replace All run from the Search page: the query and options the search
+/// used, the replacement, and each result file with the number of matches it
+/// had when the search ran.
+#[derive(Clone, Debug)]
+pub struct ReplacePlan {
+    pub query: String,
+    pub options: SearchOptions,
+    pub replacement: String,
+    pub files: Vec<(PathBuf, usize)>,
 }
 
 /// A per-tab message shown in the banner above the editor.
@@ -817,6 +829,18 @@ impl EditorWindow {
         );
         if self.sidebar_anim.borrow().is_none() {
             self.apply_sidebar_layout();
+            // The first request can arrive before the window is mapped; a
+            // paned position set that early is replaced by the first
+            // allocation. One delayed retry settles the panel at its measured
+            // minimum without a loop.
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if let Some(ui) = weak.upgrade()
+                    && ui.sidebar_anim.borrow().is_none()
+                {
+                    ui.apply_sidebar_layout();
+                }
+            });
         }
     }
 
@@ -943,6 +967,13 @@ impl EditorWindow {
         self.paned
             .set_position(sidebar_layout::left_position(visible, scale));
         self.applying_layout.set(false);
+        crate::log_verbose!(
+            "sidebar",
+            "layout: panel {visible} px, minimum {}, position {}, window {} px",
+            self.sidebar.minimum_width(),
+            self.paned.position(),
+            self.window.width()
+        );
         self.sidebar.set_rest(collapsed);
     }
 
@@ -1116,6 +1147,264 @@ impl EditorWindow {
 
     pub fn search_step(self: &Rc<Self>, forward: bool) {
         self.sidebar.search_step(forward);
+    }
+
+    /// `search.replace-in-files`: the Search page with its replace field.
+    pub fn replace_in_files(self: &Rc<Self>) {
+        if self.sidebar_collapsed.get() {
+            self.toggle_sidebar(true);
+        }
+        self.sidebar.replace_in_files();
+    }
+
+    /// `search.toggle-replace`: show or hide the replace field.
+    pub fn toggle_replace(self: &Rc<Self>) {
+        if self.sidebar_collapsed.get() {
+            self.toggle_sidebar(true);
+        }
+        self.sidebar.toggle_replace();
+    }
+
+    /// `search.replace-all`: the Search page owns the confirmation dialog.
+    pub fn replace_all_in_files(self: &Rc<Self>) {
+        self.sidebar.replace_all();
+    }
+
+    /// `search.replace-in-file`: Replace All narrowed to one result file.
+    pub fn replace_in_file(self: &Rc<Self>, path: &Path) {
+        let Some(plan) = self.sidebar.replace_plan_for_file(path) else {
+            self.toast("Search for something first.");
+            return;
+        };
+        self.start_replace(plan);
+    }
+
+    /// `search.replace-match`: one match, by its 1-based line and character
+    /// offsets from the result row.
+    pub fn replace_match(self: &Rc<Self>, path: &Path, line: u32, start: u32, end: u32) {
+        let Some(plan) = self.sidebar.replace_plan_for_file(path) else {
+            self.toast("Search for something first.");
+            return;
+        };
+        let before = std::fs::read(path).ok();
+        crate::log!(
+            "search",
+            "replace-match: {}:{} chars {start}..{end}",
+            path.display(),
+            line
+        );
+        self.replace_match_step(plan, path.to_path_buf(), line, start, end, before);
+    }
+
+    /// Begin a Replace All. Every affected file opens as a tab and its edits
+    /// are one undo step; nothing is written to disk.
+    pub fn start_replace(self: &Rc<Self>, plan: ReplacePlan) {
+        let mut before = HashMap::new();
+        for (path, _) in &plan.files {
+            before.insert(path.clone(), std::fs::read(path).ok());
+        }
+        let matches: usize = plan.files.iter().map(|(_, count)| *count).sum();
+        crate::log!(
+            "search",
+            "replace-all: {matches} match(es) in {} file(s)",
+            plan.files.len()
+        );
+        let stats = ReplaceStats {
+            before,
+            ..ReplaceStats::default()
+        };
+        self.replace_step(plan, 0, stats);
+    }
+
+    fn replace_step(self: &Rc<Self>, plan: ReplacePlan, index: usize, stats: ReplaceStats) {
+        if index >= plan.files.len() {
+            self.finish_replace(plan, stats);
+            return;
+        }
+        let (path, expected) = plan.files[index].clone();
+        let Some((tab, created)) = self.open_tab_at(&path, None, None) else {
+            let mut stats = stats;
+            stats.failed += 1;
+            self.replace_step(plan, index + 1, stats);
+            return;
+        };
+        if !tab.loaded.get() {
+            if tab.loading.get() {
+                let weak = Rc::downgrade(self);
+                let next_plan = plan.clone();
+                glib::timeout_add_local_once(Duration::from_millis(20), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.replace_step(next_plan, index, stats);
+                    }
+                });
+            } else {
+                let mut stats = stats;
+                stats.failed += 1;
+                self.discard_failed_replace_tab(&tab, created);
+                crate::log!("search", "could not open {} for replace", path.display());
+                self.replace_step(plan, index + 1, stats);
+            }
+            return;
+        }
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        let (_, edits, count) =
+            search::replace_in_text(&text, &plan.query, plan.options, &plan.replacement, None);
+        let mut stats = stats;
+        if count != expected {
+            stats.changed += 1;
+        }
+        if count > 0 {
+            Self::apply_replace_edits(&tab, &edits);
+            stats.matches += count;
+            stats.files += 1;
+            crate::log!(
+                "search",
+                "replaced {count} match(es) in {} (modified: {})",
+                path.display(),
+                tab.is_modified()
+            );
+        } else {
+            crate::log!("search", "no matches now in {}", path.display());
+        }
+        self.replace_step(plan, index + 1, stats);
+    }
+
+    fn replace_match_step(
+        self: &Rc<Self>,
+        plan: ReplacePlan,
+        path: PathBuf,
+        line: u32,
+        start: u32,
+        end: u32,
+        before: Option<Vec<u8>>,
+    ) {
+        let Some((tab, created)) = self.open_tab_at(&path, Some(line), None) else {
+            self.toast("That file could not be opened.");
+            self.sidebar.search_again();
+            return;
+        };
+        if !tab.loaded.get() {
+            if tab.loading.get() {
+                let weak = Rc::downgrade(self);
+                glib::timeout_add_local_once(Duration::from_millis(20), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.replace_match_step(plan, path, line, start, end, before);
+                    }
+                });
+            } else {
+                self.discard_failed_replace_tab(&tab, created);
+                self.toast("That file could not be opened.");
+                self.sidebar.search_again();
+            }
+            return;
+        }
+        let Some(range) = char_range_on_line(&tab, line, start, end) else {
+            self.toast("That match is no longer there.");
+            self.sidebar.search_again();
+            return;
+        };
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        let (_, edits, count) = search::replace_in_text(
+            &text,
+            &plan.query,
+            plan.options,
+            &plan.replacement,
+            Some(&[range]),
+        );
+        if count > 0 {
+            Self::apply_replace_edits(&tab, &edits);
+            crate::log!(
+                "search",
+                "replaced {count} match(es) in {}:{} (modified: {})",
+                path.display(),
+                line,
+                tab.is_modified()
+            );
+            self.toast("Replaced 1 match. Review the tab, then Save.");
+        } else {
+            crate::log!("search", "the match at {}:{line} is gone", path.display());
+            self.toast("That match is no longer there.");
+        }
+        let after = std::fs::read(&path).ok();
+        log_disk_result(&path, before.as_deref(), after.as_deref());
+        self.header.refresh(self);
+        self.sidebar.search_again();
+    }
+
+    fn discard_failed_replace_tab(self: &Rc<Self>, tab: &Rc<Tab>, created: bool) {
+        if created
+            && self.tabs.borrow().len() > 1
+            && let Some(index) = self.index_of(tab)
+        {
+            self.close_tab_now(index);
+        }
+    }
+
+    /// Apply one tab's edits inside a single undo step, keeping the cursor as
+    /// near its old place as the edits allow.
+    fn apply_replace_edits(tab: &Tab, edits: &[ReplaceEdit]) {
+        let cursor = tab.buffer.cursor_position().max(0) as u32;
+        tab.buffer.begin_user_action();
+        for edit in edits.iter().rev() {
+            let mut start = tab.buffer.iter_at_offset(edit.start as i32);
+            let mut end = tab.buffer.iter_at_offset(edit.end as i32);
+            tab.buffer.delete(&mut start, &mut end);
+            tab.buffer.insert(&mut start, &edit.text);
+        }
+        tab.buffer.end_user_action();
+        let target = search::cursor_after_edits(edits, cursor);
+        tab.buffer
+            .place_cursor(&tab.buffer.iter_at_offset(target as i32));
+    }
+
+    fn finish_replace(self: &Rc<Self>, plan: ReplacePlan, stats: ReplaceStats) {
+        for (path, before) in &stats.before {
+            let after = std::fs::read(path).ok();
+            log_disk_result(path, before.as_deref(), after.as_deref());
+        }
+        let mut text = if stats.matches == 0 {
+            "No matches were replaced.".to_string()
+        } else {
+            format!(
+                "Replaced {} match{} in {} file{}. Review the tabs, then Save All.",
+                stats.matches,
+                if stats.matches == 1 { "" } else { "es" },
+                stats.files,
+                if stats.files == 1 { "" } else { "s" }
+            )
+        };
+        if stats.changed > 0 {
+            text.push_str(&format!(
+                " · {} file{} changed since the search",
+                stats.changed,
+                if stats.changed == 1 { "" } else { "s" }
+            ));
+        }
+        if stats.failed > 0 {
+            text.push_str(&format!(
+                " · {} file{} couldn't be opened",
+                stats.failed,
+                if stats.failed == 1 { "" } else { "s" }
+            ));
+        }
+        crate::log!(
+            "search",
+            "replace done: {} match(es) in {} file(s), {} changed since the search, {} couldn't open",
+            stats.matches,
+            stats.files,
+            stats.changed,
+            stats.failed
+        );
+        let _ = plan;
+        self.toast(&text);
+        self.header.refresh(self);
+        self.sidebar.search_again();
     }
 
     pub fn tree_open(self: &Rc<Self>, path: &Path) {
@@ -1758,6 +2047,29 @@ impl EditorWindow {
             return;
         };
         self.save_tab(&tab, save_as, close_after);
+    }
+
+    /// `file.save-all`: the same chain the close dialog uses, without closing
+    /// the window. An untitled tab opens Save As and an administrator file
+    /// shows its banner, exactly as a single save does.
+    pub fn save_all(self: &Rc<Self>) {
+        let modified = self.modified_tabs();
+        if modified.is_empty() {
+            self.toast("No unsaved changes.");
+            return;
+        }
+        let count = modified.len();
+        let weak = Rc::downgrade(self);
+        let after: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.toast(&format!(
+                    "Saved {count} file{}.",
+                    if count == 1 { "" } else { "s" }
+                ));
+            }
+        });
+        crate::log!("file", "saving all {count} modified tab(s)");
+        self.save_tabs_then(modified, 0, after);
     }
 
     /// The banner's **Save as Administrator**. Always explicit, never
@@ -3176,6 +3488,9 @@ impl EditorWindow {
             let Some(tab) = weak.upgrade() else {
                 return;
             };
+            // The source has fired: clear its slot before doing any work, so a
+            // later edit's `schedule_recovery` does not try to remove it.
+            *tab.snapshot.borrow_mut() = None;
             if !tab.buffer.is_modified() {
                 store.remove(&id);
                 return;
@@ -3279,7 +3594,7 @@ impl EditorWindow {
         );
     }
 
-    fn toast(&self, text: &str) {
+    pub(crate) fn toast(&self, text: &str) {
         self.toast.add_toast(adw::Toast::new(text));
     }
 
@@ -3465,6 +3780,44 @@ enum CloseAnswer {
     SaveAll,
     DiscardAll,
     Cancel,
+}
+
+/// The running totals of one Replace All. `before` holds each result file's
+/// bytes from before the run, so the end can prove nothing touched the disk.
+#[derive(Clone, Debug, Default)]
+struct ReplaceStats {
+    matches: usize,
+    files: usize,
+    changed: usize,
+    failed: usize,
+    before: HashMap<PathBuf, Option<Vec<u8>>>,
+}
+
+/// The buffer's character range for one result row: `line` is 1-based and
+/// `start`/`end` are character offsets on it.
+fn char_range_on_line(tab: &Tab, line: u32, start: u32, end: u32) -> Option<std::ops::Range<u32>> {
+    let line_iter = tab.buffer.iter_at_line(line.saturating_sub(1) as i32)?;
+    let base = line_iter.offset().max(0) as u32;
+    Some(base + start..base + end)
+}
+
+/// Log whether a result file's bytes changed while the replace ran. The safety
+/// rule is that replacing never writes to disk by itself, so this is the live
+/// check for it.
+fn log_disk_result(path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) {
+    match (before, after) {
+        (Some(before), Some(after)) if before == after => {
+            crate::log!("search", "disk unchanged: {}", path.display())
+        }
+        (Some(_), Some(_)) => {
+            crate::log!("search", "disk CHANGED during replace: {}", path.display())
+        }
+        _ => crate::log!(
+            "search",
+            "disk not comparable (unreadable): {}",
+            path.display()
+        ),
+    }
 }
 
 fn close_answer(response: &str) -> CloseAnswer {

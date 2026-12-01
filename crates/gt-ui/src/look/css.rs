@@ -171,6 +171,14 @@ window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimb
 .gl-field entry > text > selection {{ background-color: {SELECTION}; color: {BG}; }}
 .gl-field entry > text > placeholder {{ color: {PLACEHOLDER}; }}
 .gl-search {{ padding: {gs}px {gm}px; }}
+.gl-search-entry {{ margin-right: {gs}px; }}
+.gl-search-expander {{ all: unset; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; color: {FG}; -gtk-icon-size: {ismall}px; margin-right: {gs}px; }}
+.gl-search-expander:hover {{ background-color: {HOVER}; }}
+.gl-search-expander:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-search-replace {{ margin-top: {gs}px; }}
+.gl-search-replace-all {{ all: unset; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; color: {FG}; -gtk-icon-size: {ismall}px; margin-left: {gs}px; }}
+.gl-search-replace-all:hover {{ background-color: {HOVER}; }}
+.gl-search-replace-all:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-search-error {{ color: {ERROR}; }}
 .gl-field-toggle {{ all: unset; min-width: {ismall}px; min-height: {toggle_h}px; padding: 0; margin-left: {gs}px; border-radius: {ri}px; color: {FG}; font-size: {tsmall}px; }}
 .gl-field-toggle:hover {{ background-color: {HOVER}; }}
