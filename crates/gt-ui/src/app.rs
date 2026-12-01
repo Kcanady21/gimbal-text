@@ -13,6 +13,7 @@ use crate::look::Look;
 use crate::window::EditorWindow;
 use gt_core::command::{self, ArgValue, Caller, Invocation};
 use gt_core::config::{self, Config, MAX_EDITOR_ZOOM, MAX_SCALE, MIN_EDITOR_ZOOM, MIN_SCALE};
+use gt_core::paths;
 
 /// One step of `view.scale-up`/`down`, in the same hundredths the config
 /// stores.
@@ -365,6 +366,8 @@ impl State {
             "file.open"
             | "file.save"
             | "file.save-as"
+            | "file.save-as-admin"
+            | "file.open-as-admin"
             | "file.reload"
             | "file.keep-mine"
             | "file.dismiss-notice"
@@ -392,11 +395,19 @@ impl State {
                     "file.open" => window.open_dialog(),
                     "file.open-path" => {
                         if let Some(ArgValue::Text(path)) = invocation.get("path") {
-                            window.open_path(Path::new(path));
+                            // Gimbal Files' "Open as Administrator" sends
+                            // `admin:///…`; the helper reads it when needed.
+                            if let Some(path) = paths::admin_path(path) {
+                                window.open_admin_path(&path);
+                            } else {
+                                window.open_path(Path::new(path));
+                            }
                         }
                     }
                     "file.save" => window.save_current(false, false),
                     "file.save-as" => window.save_current(true, false),
+                    "file.save-as-admin" => window.save_as_admin(),
+                    "file.open-as-admin" => window.open_as_admin(),
                     "file.reload" => window.reload_current(),
                     "file.keep-mine" => window.keep_mine(),
                     "file.dismiss-notice" => window.dismiss_notice(),

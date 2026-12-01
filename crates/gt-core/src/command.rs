@@ -99,6 +99,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "file.save-as-admin",
+        summary: "Save the current file with administrator rights.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "file.open-as-admin",
+        summary: "Open the current file with administrator rights.",
+        args: &[],
+    },
+    CommandSpec {
         name: "file.reload",
         summary: "Reload the current file from disk.",
         args: &[],
@@ -618,6 +628,8 @@ mod tests {
             "file.open",
             "file.save",
             "file.save-as",
+            "file.save-as-admin",
+            "file.open-as-admin",
             "file.reload",
             "file.keep-mine",
             "file.dismiss-notice",

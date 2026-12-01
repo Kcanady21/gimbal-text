@@ -27,6 +27,11 @@ gdk4-wayland = { version = "=0.11.5", features = ["wayland_crate"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 toml_edit = "=0.25.17"
+# access(2) with ACL and supplementary-group rules; std has no safe wrapper
+# and both crates forbid unsafe code. rustix is MIT/Apache-2.0; xattr is
+# MIT/Apache-2.0 and uses rustix on Linux.
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+xattr = "=1.6.1"
 gt-core = { path = "crates/gt-core" }
 gt-ui = { path = "crates/gt-ui" }
 gt-save-root = { path = "crates/gt-save-root" }

@@ -1074,6 +1074,13 @@ fn tab_content(view: &TabView) -> gtk::Box {
         dot.set_valign(gtk::Align::Center);
         content.append(&dot);
     }
+    if view.admin {
+        let shield = gtk::Image::from_icon_name("security-high-symbolic");
+        shield.add_css_class("gl-tab-shield");
+        shield.set_valign(gtk::Align::Center);
+        shield.set_tooltip_text(Some("Saved as administrator"));
+        content.append(&shield);
+    }
     let label = gtk::Label::builder()
         .label(&view.title)
         .ellipsize(pango::EllipsizeMode::End)

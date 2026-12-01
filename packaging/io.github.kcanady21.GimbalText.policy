@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Gimbal</vendor>
+  <vendor_url>https://github.com/Kcanady21/gimbal-text</vendor_url>
+
+  <!--
+    pkexec maps the helper program to this action through exec.path. Keep the
+    path in step with gt-core's paths::SAVE_ROOT_PATH and the packaging install
+    destination.
+  -->
+  <action id="io.github.kcanady21.GimbalText.save-root">
+    <description>Save a file as administrator</description>
+    <message>Authentication is required to save a file as administrator.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gimbal-text-save-root</annotate>
+  </action>
+</policyconfig>

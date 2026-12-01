@@ -16,12 +16,14 @@ use crate::find::{FindBar, SearchPrefs};
 use crate::header::Header;
 use crate::look::blur::Blur;
 use crate::look::tokens::{DEFAULT_H, DEFAULT_W, scaled};
+use crate::root;
 use crate::spell;
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
 use gt_core::document;
 use gt_core::editorconfig::EditorSettings;
 use gt_core::format::LineEnding;
+use gt_core::paths;
 use gt_core::recovery::{self, Meta, Recovered};
 
 /// What the header needs to draw one tab.
@@ -30,6 +32,7 @@ pub struct TabView {
     pub title: String,
     pub active: bool,
     pub modified: bool,
+    pub admin: bool,
 }
 
 /// A per-tab message shown in the banner above the editor.
@@ -42,6 +45,12 @@ pub enum Notice {
     Deleted,
     /// The buffer was restored from crash recovery.
     Recovered,
+    /// Saving needs the administrator helper.
+    NeedsAdmin,
+    /// The user cannot read the file; the helper can.
+    Unreadable,
+    /// The file comes from the Nix store and is read-only.
+    Generated,
 }
 
 struct Vim {
@@ -70,6 +79,13 @@ struct Tab {
     loading: Cell<bool>,
     suppress_monitor: Cell<bool>,
     notice: Cell<Notice>,
+    /// The file's contents have arrived; an unreadable or still-loading path
+    /// must never be saved as an empty buffer.
+    loaded: Cell<bool>,
+    /// The path is in the Nix store, directly or through a link.
+    generated: Cell<bool>,
+    /// A save went through the helper, so later saves do too.
+    admin: Cell<bool>,
 }
 
 impl Tab {
@@ -169,6 +185,8 @@ struct Banner {
     keep: gtk::Button,
     save_as: gtk::Button,
     dismiss: gtk::Button,
+    save_admin: gtk::Button,
+    open_admin: gtk::Button,
     ui: RefCell<Weak<EditorWindow>>,
 }
 
@@ -191,10 +209,14 @@ impl Banner {
         let keep = banner_button("Keep Mine");
         let save_as = banner_button("Save As…");
         let dismiss = banner_button("Dismiss");
+        let save_admin = banner_button("Save as Administrator");
+        let open_admin = banner_button("Open as Administrator");
         row.append(&reload);
         row.append(&keep);
         row.append(&save_as);
         row.append(&dismiss);
+        row.append(&save_admin);
+        row.append(&open_admin);
         revealer.set_child(Some(&row));
 
         Self {
@@ -204,6 +226,8 @@ impl Banner {
             keep,
             save_as,
             dismiss,
+            save_admin,
+            open_admin,
             ui: RefCell::new(Weak::new()),
         }
     }
@@ -219,6 +243,8 @@ impl Banner {
             (self.keep.clone(), "file.keep-mine"),
             (self.save_as.clone(), "file.save-as"),
             (self.dismiss.clone(), "file.dismiss-notice"),
+            (self.save_admin.clone(), "file.save-as-admin"),
+            (self.open_admin.clone(), "file.open-as-admin"),
         ] {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -237,11 +263,18 @@ impl Banner {
         self.save_as.set_visible(matches!(notice, Notice::Deleted));
         self.dismiss
             .set_visible(matches!(notice, Notice::Deleted | Notice::Recovered));
+        self.save_admin
+            .set_visible(matches!(notice, Notice::NeedsAdmin));
+        self.open_admin
+            .set_visible(matches!(notice, Notice::Unreadable));
         self.label.set_text(&match notice {
             Notice::None => String::new(),
             Notice::Reload => format!("“{name}” changed on disk."),
             Notice::Deleted => format!("“{name}” was deleted from disk."),
             Notice::Recovered => "Recovered unsaved changes.".to_string(),
+            Notice::NeedsAdmin => "You don't have permission to save this file.".to_string(),
+            Notice::Unreadable => format!("“{name}” can't be read by this user."),
+            Notice::Generated => paths::generated_message(Path::new(paths::GIMBAL_CONFIG).is_dir()),
         });
         self.revealer.set_reveal_child(notice != Notice::None);
     }
@@ -433,6 +466,7 @@ impl EditorWindow {
                 title: tab.name.borrow().clone(),
                 active: index == active,
                 modified: tab.is_modified(),
+                admin: tab.admin.get(),
             })
             .collect()
     }
@@ -508,6 +542,67 @@ impl EditorWindow {
         self.load_file(&tab, gio::File::for_path(path), None, None);
     }
 
+    /// Open an `admin://` path: normally when the user can read it, through
+    /// the helper when they cannot.
+    pub fn open_admin_path(self: &Rc<Self>, path: &Path) {
+        if paths::can_read(path) {
+            self.open_path(path);
+            return;
+        }
+        if let Some(index) = self
+            .tabs
+            .borrow()
+            .iter()
+            .position(|tab| tab.path.borrow().as_deref() == Some(path))
+        {
+            self.activate_tab(index);
+            return;
+        }
+        let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
+        *tab.path.borrow_mut() = Some(path.to_path_buf());
+        *tab.file.borrow_mut() = Some(gio::File::for_path(path));
+        self.push_tab(tab.clone());
+        tab.notice.set(Notice::Unreadable);
+        self.sync_banner();
+        self.request_admin_read(&tab, path.to_path_buf());
+    }
+
+    /// The banner's **Open as Administrator**: read the current tab's path
+    /// through the helper.
+    pub fn open_as_admin(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let Some(path) = tab.path.borrow().clone() else {
+            self.toast("This document has no file to open as administrator.");
+            return;
+        };
+        self.request_admin_read(&tab, path);
+    }
+
+    fn request_admin_read(self: &Rc<Self>, tab: &Rc<Tab>, path: PathBuf) {
+        if tab.loading.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        crate::log_verbose!("admin", "reading {}", path.display());
+        let request_path = path.clone();
+        root::read(&request_path, move |result| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            tab.loading.set(false);
+            match result {
+                Ok(bytes) => ui.finish_admin_load(&tab, &path, &bytes),
+                Err(message) => {
+                    crate::log!("admin", "cannot read {}: {message}", path.display());
+                    ui.toast(&format!("Cannot open as administrator: {message}"));
+                }
+            }
+        });
+    }
+
     /// Show the file chooser portal and open the chosen file.
     pub fn open_dialog(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::new();
@@ -542,6 +637,15 @@ impl EditorWindow {
         self.save_tab(&tab, save_as, close_after);
     }
 
+    /// The banner's **Save as Administrator**. Always explicit, never
+    /// automatic.
+    pub fn save_as_admin(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        self.save_admin(&tab, false);
+    }
+
     fn index_of(&self, tab: &Rc<Tab>) -> Option<usize> {
         self.tabs
             .borrow()
@@ -552,12 +656,39 @@ impl EditorWindow {
     /// The banner and dialogs choose the tab by pointer, so keep this public
     /// to the window's commands.
     fn save_tab(self: &Rc<Self>, tab: &Rc<Tab>, save_as: bool, close_after: bool) {
-        if !save_as && tab.path.borrow().is_some() {
-            let Some(file) = tab.file.borrow().clone() else {
-                return;
-            };
-            self.save_to(tab, file, close_after);
+        if let Some(path) = tab.path.borrow().clone()
+            && !tab.loaded.get()
+        {
+            if !paths::can_read(&path) {
+                tab.notice.set(Notice::Unreadable);
+                self.sync_banner();
+            }
+            self.toast("Open this file as administrator before saving it.");
             return;
+        }
+        if !save_as {
+            if tab.generated.get() {
+                self.toast(&paths::generated_message(
+                    Path::new(paths::GIMBAL_CONFIG).is_dir(),
+                ));
+                return;
+            }
+            if let Some(path) = tab.path.borrow().clone() {
+                if tab.admin.get() {
+                    self.save_admin(tab, close_after);
+                    return;
+                }
+                if paths::needs_admin(&path) {
+                    tab.notice.set(Notice::NeedsAdmin);
+                    self.sync_banner();
+                    return;
+                }
+                let Some(file) = tab.file.borrow().clone() else {
+                    return;
+                };
+                self.save_to(tab, file, close_after);
+                return;
+            }
         }
         let dialog = gtk::FileDialog::new();
         dialog.set_title("Save File");
@@ -616,6 +747,12 @@ impl EditorWindow {
         let Some(tab) = self.current_tab() else {
             return;
         };
+        if tab.generated.get() {
+            self.toast(&paths::generated_message(
+                Path::new(paths::GIMBAL_CONFIG).is_dir(),
+            ));
+            return;
+        }
         let newline = match ending {
             LineEnding::Lf => sourceview5::NewlineType::Lf,
             LineEnding::CrLf => sourceview5::NewlineType::CrLf,
@@ -935,6 +1072,12 @@ impl EditorWindow {
         let Some(tab) = self.current_tab() else {
             return;
         };
+        if tab.generated.get() {
+            self.toast(&paths::generated_message(
+                Path::new(paths::GIMBAL_CONFIG).is_dir(),
+            ));
+            return;
+        }
         let Some(context) = self.search_context() else {
             return;
         };
@@ -955,6 +1098,12 @@ impl EditorWindow {
         let Some(tab) = self.current_tab() else {
             return 0;
         };
+        if tab.generated.get() {
+            self.toast(&paths::generated_message(
+                Path::new(paths::GIMBAL_CONFIG).is_dir(),
+            ));
+            return 0;
+        }
         let Some(context) = self.search_context() else {
             return 0;
         };
@@ -1052,6 +1201,14 @@ impl EditorWindow {
     // ----- spell ----------------------------------------------------------
 
     fn apply_spelling(self: &Rc<Self>, tab: &Rc<Tab>) {
+        if tab.generated.get() {
+            if let Some(adapter) = tab.spell.borrow_mut().take() {
+                adapter.set_enabled(false);
+                tab.view
+                    .insert_action_group("spelling", None::<&gio::ActionGroup>);
+            }
+            return;
+        }
         let config = self.state.config();
         let language_id = tab.language_id();
         let enabled = config.spelling_enabled_for(language_id.as_deref());
@@ -1119,6 +1276,9 @@ impl EditorWindow {
             loading: Cell::new(false),
             suppress_monitor: Cell::new(false),
             notice: Cell::new(Notice::None),
+            loaded: Cell::new(false),
+            generated: Cell::new(false),
+            admin: Cell::new(false),
         });
         {
             let config = self.state.config();
@@ -1265,7 +1425,17 @@ impl EditorWindow {
                 }
                 Err(error) => {
                     crate::log!("file", "cannot load {}: {error}", file.uri());
-                    if !file.query_exists(None::<&gio::Cancellable>) {
+                    let path = file.path();
+                    let denied = error.matches(gio::IOErrorEnum::PermissionDenied);
+                    if denied && let Some(path) = path {
+                        *tab.file.borrow_mut() = Some(file.clone());
+                        *tab.path.borrow_mut() = Some(path.clone());
+                        *tab.name.borrow_mut() = document::title_for_path(&path);
+                        tab.notice.set(Notice::Unreadable);
+                        ui.sync_banner();
+                        ui.header.refresh(&ui);
+                        ui.update_title();
+                    } else if !file.query_exists(None::<&gio::Cancellable>) {
                         tab.notice.set(Notice::Deleted);
                         ui.sync_banner();
                     } else {
@@ -1332,6 +1502,80 @@ impl EditorWindow {
         crate::log!("file", "reopened {} as {charset}", path.display());
     }
 
+    /// Install bytes read through the helper. The helper has no encoding
+    /// detector, so valid UTF-8 is used as-is and anything else is decoded as
+    /// Latin-1; that is also the encoding a later admin save writes back.
+    fn finish_admin_load(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, bytes: &[u8]) {
+        let (text, charset) = match decode_text(bytes) {
+            Ok(decoded) => decoded,
+            Err(message) => {
+                self.toast(&format!("Cannot open as administrator: {message}"));
+                return;
+            }
+        };
+        let encoding = sourceview5::Encoding::from_charset(charset)
+            .unwrap_or_else(sourceview5::Encoding::utf8);
+        let newline = match LineEnding::detect(bytes) {
+            LineEnding::Lf => sourceview5::NewlineType::Lf,
+            LineEnding::CrLf => sourceview5::NewlineType::CrLf,
+            LineEnding::Cr => sourceview5::NewlineType::Cr,
+        };
+        tab.loading.set(true);
+        tab.buffer.set_text(&text);
+        // The decoded text is explicit, including any final newline.
+        tab.buffer.set_implicit_trailing_newline(false);
+        tab.loading.set(false);
+        *tab.file.borrow_mut() = Some(gio::File::for_path(path));
+        *tab.path.borrow_mut() = Some(path.to_path_buf());
+        *tab.encoding.borrow_mut() = Some(encoding);
+        tab.newline.set(newline);
+        *tab.name.borrow_mut() = document::title_for_path(path);
+        let language = language_for(Some(path), None);
+        tab.buffer.set_language(language.as_ref());
+        *tab.language.borrow_mut() = language;
+        let (editorconfig, warning) = gt_core::editorconfig::load(path);
+        if let Some(warning) = warning {
+            crate::log!("editorconfig", "{warning}");
+        }
+        *tab.editorconfig.borrow_mut() = editorconfig;
+
+        let generated = paths::is_generated(path);
+        tab.generated.set(generated);
+        tab.view.set_editable(!generated);
+        if generated {
+            self.disable_vim(tab);
+        }
+        tab.admin.set(!generated);
+        self.apply_editorconfig_override(tab);
+        let config = self.state.config();
+        tab.apply_options(&config);
+        tab.buffer.set_modified(false);
+        tab.buffer
+            .set_style_scheme(self.state.look.style_scheme().as_ref());
+        self.apply_spelling(tab);
+        self.watch_monitor(tab);
+        self.add_recent(&Some(path.to_path_buf()));
+        tab.loaded.set(true);
+        tab.notice.set(if generated {
+            Notice::Generated
+        } else {
+            Notice::None
+        });
+        self.header.refresh(self);
+        self.update_title();
+        self.update_status();
+        self.sync_banner();
+        self.sync_vim();
+        tab.put_cursor(0, 0);
+        crate::log!(
+            "admin",
+            "loaded {} ({}, {}) through the helper",
+            path.display(),
+            tab.encoding_name(),
+            tab.newline_ending().label()
+        );
+    }
+
     fn finish_load(
         self: &Rc<Self>,
         tab: &Rc<Tab>,
@@ -1380,6 +1624,13 @@ impl EditorWindow {
             tab.loading.set(false);
         }
         self.apply_editorconfig_override(tab);
+        let generated = path.as_deref().is_some_and(paths::is_generated);
+        tab.generated.set(generated);
+        tab.view.set_editable(!generated);
+        if generated {
+            self.disable_vim(tab);
+        }
+        tab.admin.set(false);
         let config = self.state.config();
         tab.apply_options(&config);
         tab.buffer.set_modified(false);
@@ -1388,11 +1639,17 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&path);
-        tab.notice.set(Notice::None);
+        tab.loaded.set(true);
+        tab.notice.set(if generated {
+            Notice::Generated
+        } else {
+            Notice::None
+        });
         self.header.refresh(self);
         self.update_title();
         self.update_status();
         self.sync_banner();
+        self.sync_vim();
         if let Some((line, column)) = restore {
             tab.put_cursor(line, column);
         }
@@ -1418,7 +1675,9 @@ impl EditorWindow {
         }
     }
 
-    fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, close_after: bool) {
+    /// Apply the `.editorconfig` transforms immediately before a save, keeping
+    /// one undo step (M1c r1). Both the normal and administrator paths use it.
+    fn prepare_buffer_for_save(tab: &Tab) -> EditorSettings {
         let editorconfig = tab.editorconfig.borrow().clone();
         let text = tab
             .buffer
@@ -1462,6 +1721,120 @@ impl EditorWindow {
         if editorconfig.final_newline.is_some() {
             tab.buffer.set_implicit_trailing_newline(false);
         }
+        editorconfig
+    }
+
+    /// Save the tab's bytes through the helper. The buffer is already the
+    /// final text (the `.editorconfig` edits were applied by
+    /// [`Self::prepare_buffer_for_save`]); only the newline spelling and the
+    /// encoding remain.
+    fn save_admin(self: &Rc<Self>, tab: &Rc<Tab>, close_after: bool) {
+        if !tab.loaded.get() {
+            self.toast("Open this file as administrator before saving it.");
+            return;
+        }
+        if tab.generated.get() {
+            self.toast(&paths::generated_message(
+                Path::new(paths::GIMBAL_CONFIG).is_dir(),
+            ));
+            return;
+        }
+        let Some(path) = tab.path.borrow().clone() else {
+            self.toast("This document has no file to save as administrator.");
+            return;
+        };
+        let editorconfig = Self::prepare_buffer_for_save(tab);
+        let text = tab
+            .buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string();
+        let text = gt_core::format::text_for_disk(
+            &text,
+            tab.newline_ending(),
+            tab.buffer.is_implicit_trailing_newline(),
+        );
+        let charset = editorconfig
+            .charset
+            .as_deref()
+            .filter(|charset| !charset.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                tab.encoding
+                    .borrow()
+                    .as_ref()
+                    .map(|e| e.charset().to_string())
+            })
+            .unwrap_or_else(|| "UTF-8".to_string());
+        let bytes = match encode_text(&text, &charset) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                self.toast(&format!("Cannot save as administrator: {message}"));
+                return;
+            }
+        };
+        if let Some(encoding) = sourceview5::Encoding::from_charset(&charset) {
+            *tab.encoding.borrow_mut() = Some(encoding);
+        }
+        tab.suppress_monitor.set(true);
+        crate::log!("admin", "saving {} as {charset}", path.display());
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        let request_path = path.clone();
+        root::write(&request_path, bytes, move |result| {
+            let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            let clear = Rc::downgrade(&tab);
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                if let Some(tab) = clear.upgrade() {
+                    tab.suppress_monitor.set(false);
+                }
+            });
+            match result {
+                Ok(()) => ui.finish_admin_save(&tab, &path, close_after),
+                Err(message) => {
+                    crate::log!("admin", "cannot save {}: {message}", path.display());
+                    ui.toast(&format!("Cannot save as administrator: {message}"));
+                }
+            }
+        });
+    }
+
+    fn finish_admin_save(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, close_after: bool) {
+        tab.buffer.set_modified(false);
+        tab.admin.set(true);
+        *tab.file.borrow_mut() = Some(gio::File::for_path(path));
+        *tab.path.borrow_mut() = Some(path.to_path_buf());
+        *tab.name.borrow_mut() = document::title_for_path(path);
+        let language = language_for(Some(path), None);
+        tab.buffer.set_language(language.as_ref());
+        *tab.language.borrow_mut() = language;
+        let (editorconfig, warning) = gt_core::editorconfig::load(path);
+        if let Some(warning) = warning {
+            crate::log!("editorconfig", "{warning}");
+        }
+        *tab.editorconfig.borrow_mut() = editorconfig;
+        self.apply_editorconfig_override(tab);
+        let config = self.state.config();
+        tab.apply_options(&config);
+        self.apply_spelling(tab);
+        self.watch_monitor(tab);
+        self.add_recent(&Some(path.to_path_buf()));
+        recovery_store().remove(&tab.recovery_id);
+        tab.notice.set(Notice::None);
+        self.header.refresh(self);
+        self.update_title();
+        self.update_status();
+        self.sync_banner();
+        crate::log!("admin", "saved {} as administrator", path.display());
+        self.toast(&format!("Saved “{}” as administrator.", tab.name.borrow()));
+        if close_after && let Some(index) = self.index_of(tab) {
+            self.close_tab_now(index);
+        }
+    }
+
+    fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, close_after: bool) {
+        let editorconfig = Self::prepare_buffer_for_save(tab);
 
         let source = sourceview5::File::new();
         if let Some(existing) = tab.file.borrow().clone() {
@@ -1512,6 +1885,19 @@ impl EditorWindow {
         let path = target.path();
         *tab.file.borrow_mut() = Some(target.clone());
         *tab.path.borrow_mut() = path.clone();
+        let generated = path.as_deref().is_some_and(paths::is_generated);
+        tab.generated.set(generated);
+        tab.view.set_editable(!generated);
+        tab.admin.set(false);
+        tab.loaded.set(true);
+        if !generated && self.state.config().vim_mode {
+            self.enable_vim(tab);
+        }
+        tab.notice.set(if generated {
+            Notice::Generated
+        } else {
+            Notice::None
+        });
         if let Some(path) = &path {
             *tab.name.borrow_mut() = document::title_for_path(path);
             let language = language_for(Some(path), None);
@@ -1533,6 +1919,7 @@ impl EditorWindow {
         self.header.refresh(self);
         self.update_title();
         self.update_status();
+        self.sync_banner();
         crate::log!(
             "file",
             "saved {} ({} tabs)",
@@ -1675,6 +2062,7 @@ impl EditorWindow {
                 .implicit_trailing_newline
                 .unwrap_or_else(|| recovered.text.ends_with('\n')),
         );
+        tab.loaded.set(true);
         tab.loading.set(false);
         tab.buffer.set_modified(true);
         if let Some(path) = recovered.meta.path.clone() {
@@ -1689,6 +2077,12 @@ impl EditorWindow {
                 crate::log!("editorconfig", "{warning}");
             }
             *tab.editorconfig.borrow_mut() = editorconfig;
+            let generated = paths::is_generated(&path);
+            tab.generated.set(generated);
+            tab.view.set_editable(!generated);
+            if generated {
+                self.disable_vim(&tab);
+            }
             self.watch_monitor(&tab);
         }
         if let Some(encoding) = recovered
@@ -1769,7 +2163,11 @@ impl EditorWindow {
     fn sync_banner(&self) {
         match self.current_tab() {
             Some(tab) => {
-                let notice = tab.notice.get();
+                let notice = if tab.generated.get() {
+                    Notice::Generated
+                } else {
+                    tab.notice.get()
+                };
                 if notice == Notice::None {
                     self.banner.hide();
                 } else {
@@ -1810,7 +2208,7 @@ impl EditorWindow {
     // ----- Vim ------------------------------------------------------------
 
     fn enable_vim(self: &Rc<Self>, tab: &Rc<Tab>) {
-        if tab.vim.borrow().is_some() {
+        if tab.generated.get() || tab.vim.borrow().is_some() {
             return;
         }
         let context = sourceview5::VimIMContext::new();
@@ -1915,6 +2313,35 @@ fn banner_button(label: &str) -> gtk::Button {
     button
 }
 
+/// Encode the buffer for the helper's stdin. UTF-8 needs no conversion; every
+/// other charset goes through GLib, the same converter GtkSourceView uses.
+fn encode_text(text: &str, charset: &str) -> Result<Vec<u8>, String> {
+    if charset.eq_ignore_ascii_case("utf-8") {
+        return Ok(text.as_bytes().to_vec());
+    }
+    glib::convert(text.as_bytes(), charset, "UTF-8")
+        .map(|(bytes, _)| bytes.to_vec())
+        .map_err(|error| format!("cannot encode as {charset}: {error}"))
+}
+
+/// Decode the helper's stdout. Valid UTF-8 is used directly; anything else is
+/// read as Latin-1, the same fallback for the next administrator save.
+fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), String> {
+    let (text, charset) = match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), "UTF-8"),
+        Err(_) => {
+            let (decoded, _) = glib::convert(bytes, "UTF-8", "ISO-8859-1")
+                .map_err(|error| format!("cannot decode the file: {error}"))?;
+            let text = String::from_utf8(decoded.to_vec())
+                .map_err(|error| format!("cannot decode the file: {error}"))?;
+            (text, "ISO-8859-1")
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+    let text = gt_core::format::normalize_newlines(&text);
+    Ok((text, charset))
+}
+
 /// GtkSourceView's language for a file name and content type. An untitled
 /// tab has neither; M1c passes the opened file's path.
 fn language_for(
@@ -1955,5 +2382,23 @@ mod tests {
     fn notices_drive_the_banner_actions() {
         assert!(matches!(Notice::Reload, Notice::Reload));
         assert_ne!(Notice::None, Notice::Deleted);
+        assert_ne!(Notice::NeedsAdmin, Notice::Unreadable);
+        assert_ne!(Notice::Generated, Notice::None);
+    }
+
+    #[test]
+    fn admin_bytes_round_trip_through_latin1() {
+        let (text, charset) = decode_text(b"caf\xe9\n").expect("Latin-1");
+        assert_eq!(text, "café\n");
+        assert_eq!(charset, "ISO-8859-1");
+        assert_eq!(encode_text(&text, charset).unwrap(), b"caf\xe9\n");
+    }
+
+    #[test]
+    fn admin_utf8_loses_the_bom_and_normalises_newlines() {
+        let (text, charset) = decode_text(b"\xef\xbb\xbfone\r\ntwo\r\n").expect("UTF-8");
+        assert_eq!(text, "one\ntwo\n");
+        assert_eq!(charset, "UTF-8");
+        assert_eq!(encode_text(&text, charset).unwrap(), b"one\ntwo\n");
     }
 }

@@ -403,12 +403,16 @@ name = "gt-core"
 version = "0.1.0"
 dependencies = [
  "ec4rs",
+ "rustix",
  "toml_edit",
 ]
 
 [[package]]
 name = "gt-save-root"
 version = "0.1.0"
+dependencies = [
+ "xattr",
+]
 
 [[package]]
 name = "gt-ui"
@@ -976,4 +980,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "xattr"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+dependencies = [
+ "libc",
+ "rustix",
 ]

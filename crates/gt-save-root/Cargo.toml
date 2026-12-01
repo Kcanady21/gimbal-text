@@ -12,5 +12,8 @@ repository.workspace = true
 name = "gimbal-text-save-root"
 path = "src/main.rs"
 
+[dependencies]
+xattr.workspace = true
+
 [lints]
 workspace = true

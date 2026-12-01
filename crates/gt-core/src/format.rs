@@ -89,6 +89,24 @@ pub fn file_has_final_newline(path: &Path) -> std::io::Result<bool> {
     Ok(has_final_newline(&byte))
 }
 
+/// The exact text a save writes, for the administrator path (which cannot use
+/// `GtkSourceFileSaver` because the bytes go to the helper's stdin).
+///
+/// The buffer stores one `\n` per line. GtkSourceView's implicit trailing
+/// newline is not in the buffer, so it is added here when the file had one;
+/// an explicit final newline is already in `text`.
+pub fn text_for_disk(text: &str, ending: LineEnding, implicit_trailing_newline: bool) -> String {
+    let mut text = text.to_string();
+    if implicit_trailing_newline && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    match ending {
+        LineEnding::Lf => text,
+        LineEnding::CrLf => text.replace('\n', "\r\n"),
+        LineEnding::Cr => text.replace('\n', "\r"),
+    }
+}
+
 /// GtkSourceFileLoader keeps the file's line-ending bytes in the buffer. The
 /// editor and the saver want a buffer with one `\n` per line, and the saver
 /// then writes the chosen ending back.
@@ -268,6 +286,30 @@ mod tests {
         assert_eq!(
             normalize_newlines("one\r\ntwo\rthree\n"),
             "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn the_bytes_for_an_admin_save_keep_the_files_ending_and_final_newline() {
+        assert_eq!(
+            text_for_disk("one\ntwo", LineEnding::Lf, true),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            text_for_disk("one\ntwo\n", LineEnding::Lf, true),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            text_for_disk("one\ntwo", LineEnding::CrLf, true),
+            "one\r\ntwo\r\n"
+        );
+        assert_eq!(
+            text_for_disk("one\ntwo\n", LineEnding::Cr, false),
+            "one\rtwo\r"
+        );
+        assert_eq!(
+            text_for_disk("one\ntwo", LineEnding::CrLf, false),
+            "one\r\ntwo"
         );
     }
 

@@ -15,4 +15,5 @@ pub mod config;
 pub mod document;
 pub mod editorconfig;
 pub mod format;
+pub mod paths;
 pub mod recovery;

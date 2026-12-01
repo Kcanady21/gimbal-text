@@ -131,6 +131,7 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 window.gimbal-look .gl-editor, window.gimbal-look .gl-editor > text, window.gimbal-look .gl-editor > border.left, window.gimbal-look .gl-editor > border.right, window.gimbal-look .gl-editor > border.left > gutter, window.gimbal-look .gl-editor > border.right > gutter, window.gimbal-look .gl-editor-scroll, window.gimbal-look .gl-editor-scroll > viewport {{ background-color: transparent; }}
 .gl-newtab {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; margin-right: {gs}px; }}
 .gl-tab-dot {{ min-width: {dot}px; min-height: {dot}px; border-radius: {rp}px; background-color: {OUTLINE}; margin-right: {gs}px; }}
+.gl-tab-shield {{ -gtk-icon-size: {trow}px; color: {FG}; margin-right: {gs}px; }}
 .gl-pill.accordion:hover {{ background-color: {pill_selected}; }}
 .gl-field {{ min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-field:focus-within {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}

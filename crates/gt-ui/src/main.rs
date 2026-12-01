@@ -7,6 +7,7 @@ mod header;
 mod log;
 mod look;
 mod platform;
+mod root;
 mod spell;
 mod window;
 
