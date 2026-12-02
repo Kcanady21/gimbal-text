@@ -503,6 +503,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "split.focus-previous",
+        summary: "Move the focus to the previous tile in reading order.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "split.focus-next",
+        summary: "Move the focus to the next tile in reading order.",
+        args: &[],
+    },
+    CommandSpec {
         name: "view.scale-up",
         summary: "Increase the interface scale by one step.",
         args: &[],

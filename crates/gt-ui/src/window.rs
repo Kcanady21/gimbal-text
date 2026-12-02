@@ -894,6 +894,7 @@ impl EditorWindow {
             code: code_actions::CodeActions::default(),
             outline: outline::OutlineState::default(),
         });
+        ui.install_history_buttons();
         // `destroy` runs after the window can no longer be closed and before
         // its GObject goes away. `close-request` is the reliable moment to ask
         // about unsaved tabs, unregister the window and report its tabs closed.
@@ -2674,6 +2675,40 @@ impl EditorWindow {
             );
         }
     }
+    /// The mouse's back and forward buttons (8 and 9) step the history from
+    /// anywhere in the window. They are capture-phase gestures so a scroll
+    /// area or text view cannot swallow them first.
+    fn install_history_buttons(self: &Rc<Self>) {
+        for button in [8_u32, 9_u32] {
+            let click = gtk::GestureClick::new();
+            click.set_button(button);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.history_step(button);
+                }
+            });
+            self.window.add_controller(click);
+        }
+    }
+
+    /// The command a mouse history button runs, if it is one of the two.
+    fn history_command(button: u32) -> Option<&'static str> {
+        match button {
+            8 => Some("navigate.back"),
+            9 => Some("navigate.forward"),
+            _ => None,
+        }
+    }
+
+    /// Step the history for button 8 (back) or 9 (forward).
+    fn history_step(self: &Rc<Self>, button: u32) {
+        if let Some(command) = Self::history_command(button) {
+            self.state.dispatch(Caller::Ui, Invocation::new(command));
+        }
+    }
+
     /// Move the focused tile one step and refresh the layout.
     pub fn move_tile(self: &Rc<Self>, direction: FocusDir) {
         match self.model_mut(|window| window.move_tile(direction)) {
@@ -2762,10 +2797,47 @@ impl EditorWindow {
         }
     }
 
+    /// Move the focus one tile forwards or backwards in reading order.
+    pub fn focus_reading(self: &Rc<Self>, forward: bool) {
+        match self.model_mut(|window| window.focus_reading(forward)) {
+            Some(Ok(())) => {
+                self.sync_order();
+                self.set_active(self.active.get());
+                self.header.refresh(self);
+                if let Some(id) = self.model(|window| window.focused_tab)
+                    && let Some(preview) = self.preview_by_id(id)
+                {
+                    preview.grab_focus();
+                } else if let Some(tab) = self.current_tab() {
+                    tab.view.grab_focus();
+                }
+                crate::log!(
+                    "split",
+                    "focus moved {} in reading order",
+                    if forward { "forward" } else { "back" }
+                );
+            }
+            Some(Err(error)) => crate::log_verbose!("split", "cannot move the focus: {error}"),
+            None => {}
+        }
+    }
+
     /// The model's focused tab.
     #[cfg(test)]
     pub fn focused_tab_id(&self) -> Option<TabId> {
         self.model(|window| window.focused_tab)
+    }
+
+    /// The focused group's columns, for the M4a reading-order test.
+    #[cfg(test)]
+    pub(crate) fn split_columns(&self) -> Vec<Vec<TabId>> {
+        self.model(|window| {
+            window
+                .focused_group()
+                .map(|group| group.layout.columns.clone())
+        })
+        .flatten()
+        .unwrap_or_default()
     }
 
     /// Focus one tile by id, used by a tile's pill and its menu.
@@ -8703,6 +8775,45 @@ mod tests {
         let exe = std::env::current_exe().ok()?;
         let candidate = exe.parent()?.parent()?.join("gt-lsp-fake");
         candidate.is_file().then_some(candidate)
+    }
+
+    #[gtk::test]
+    fn mouse_buttons_eight_and_nine_step_the_history() {
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        let controllers = ui.gtk_window().observe_controllers();
+        let buttons: Vec<u32> = (0..controllers.n_items())
+            .filter_map(|index| controllers.item(index))
+            .filter_map(|object| object.downcast::<gtk::GestureClick>().ok())
+            .map(|click| click.button())
+            .collect();
+        assert!(buttons.contains(&8), "a back-button gesture is installed");
+        assert!(
+            buttons.contains(&9),
+            "a forward-button gesture is installed"
+        );
+        let first = project.join("first.txt");
+        let second = project.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        ui.open_path(&first);
+        settle(|| ui.current_path().as_deref() == Some(first.as_path()));
+        ui.jump_search_match(&second, 0, 0, 0);
+        settle(|| ui.current_path().as_deref() == Some(second.as_path()));
+        ui.jump_search_match(&first, 0, 0, 0);
+        settle(|| ui.current_path().as_deref() == Some(first.as_path()));
+
+        ui.history_step(8);
+        settle(|| ui.current_path().as_deref() == Some(second.as_path()));
+        assert_eq!(ui.current_path().as_deref(), Some(second.as_path()));
+
+        ui.history_step(9);
+        settle(|| ui.current_path().as_deref() == Some(first.as_path()));
+        assert_eq!(ui.current_path().as_deref(), Some(first.as_path()));
+
+        ui.finish_session_switch();
+        ui.state.lsp.borrow_mut().stop_all();
+        let _ = std::fs::remove_dir_all(project);
     }
 
     pub(super) fn test_window_with_project() -> (Rc<EditorWindow>, PathBuf) {

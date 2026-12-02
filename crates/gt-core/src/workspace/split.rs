@@ -498,6 +498,19 @@ pub fn neighbour(columns: &Columns, focus: TabId, dir: FocusDir) -> Option<TabId
     }
 }
 
+/// The previous or next tile in reading order: column by column, left to
+/// right, and top to bottom within a column. The walk wraps at both ends.
+pub fn reading_order(columns: &Columns, focus: TabId, forward: bool) -> Option<TabId> {
+    let order: Vec<TabId> = columns.iter().flatten().copied().collect();
+    let index = order.iter().position(|id| *id == focus)?;
+    let next = if forward {
+        (index + 1) % order.len()
+    } else {
+        (index + order.len() - 1) % order.len()
+    };
+    order.get(next).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +811,29 @@ mod tests {
         assert_eq!(neighbour(&four, tab(2), FocusDir::Up), Some(tab(0)));
         assert_eq!(neighbour(&four, tab(0), FocusDir::Left), None);
         assert_eq!(neighbour(&four, tab(3), FocusDir::Down), None);
+    }
+
+    #[test]
+    fn reading_order_walks_uneven_columns_and_wraps() {
+        let columns = vec![tabs(&[0, 1, 2]), tabs(&[3, 4]), tabs(&[5])];
+        let order = [tab(0), tab(1), tab(2), tab(3), tab(4), tab(5)];
+        for (index, focused) in order.iter().enumerate() {
+            let next = order[(index + 1) % order.len()];
+            let previous = order[(index + order.len() - 1) % order.len()];
+            assert_eq!(reading_order(&columns, *focused, true), Some(next));
+            assert_eq!(reading_order(&columns, *focused, false), Some(previous));
+        }
+        assert_eq!(
+            reading_order(&columns, order[0], false),
+            Some(order[order.len() - 1]),
+            "previous wraps to the last tile"
+        );
+        assert_eq!(
+            reading_order(&columns, order[order.len() - 1], true),
+            Some(order[0]),
+            "next wraps to the first tile"
+        );
+        assert_eq!(reading_order(&columns, tab(99), true), None);
     }
 
     #[test]

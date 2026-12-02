@@ -196,6 +196,8 @@ pub const NAMES: &[(&str, &str)] = &[
     ("split.focus-right", "Focus the tile on the right"),
     ("split.focus-up", "Focus the tile above"),
     ("split.focus-down", "Focus the tile below"),
+    ("split.focus-previous", "Focus the previous tile"),
+    ("split.focus-next", "Focus the next tile"),
     ("view.sidebar", "Toggle the sidebar"),
     ("view.focus-sidebar", "Focus the sidebar"),
     ("view.show-ignored", "Show or hide ignored files"),
@@ -810,6 +812,7 @@ impl Editor {
             }
             None => None,
         });
+        let live = self.ui.state().desktop_keys();
         let mut reveal: Option<gtk::Widget> = None;
         let mut rows = 0;
         let focus = self.focus.borrow().clone();
@@ -848,7 +851,7 @@ impl Editor {
                 if place.is_some() {
                     *self.focus.borrow_mut() = None;
                 }
-                let row = self.row(&config, command, notice.as_ref(), place);
+                let row = self.row(&config, command, notice.as_ref(), place, live);
                 self.list.append(&row);
                 if Some(command) == active.as_deref() {
                     reveal = Some(row);
@@ -912,6 +915,7 @@ impl Editor {
         command: &'static str,
         notice: Option<&Notice>,
         focus: Option<FocusPlace>,
+        live: &[gt_core::desktop_keys::KeyBind],
     ) -> gtk::Widget {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_S / 2.0, self.scale));
         let line = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_S, self.scale));
@@ -927,6 +931,7 @@ impl Editor {
         name.add_css_class("gl-shortcut-name");
         line.append(&name);
 
+        let shortcuts = shortcuts_for(config, command);
         let capturing = self.capturing.borrow().as_deref() == Some(command);
         if capturing {
             let prompt = gtk::Label::builder()
@@ -943,6 +948,7 @@ impl Editor {
             line.append(&cancel);
             outer.append(&line);
             outer.append(&self.notice_widget(command, notice));
+            outer.append(&self.desktop_warnings(&shortcuts, live));
             // Every rebuild while capturing puts focus back on the prompt, so
             // the dialog's capture controller keeps seeing the keys (M2e r1).
             let target = cancel;
@@ -952,7 +958,6 @@ impl Editor {
             return outer.upcast();
         }
 
-        let shortcuts = shortcuts_for(config, command);
         let chips = gtk::Box::new(
             gtk::Orientation::Horizontal,
             scaled(GAP_S / 2.0, self.scale),
@@ -1023,7 +1028,41 @@ impl Editor {
 
         outer.append(&line);
         outer.append(&self.notice_widget(command, notice));
+        outer.append(&self.desktop_warnings(&shortcuts, live));
         outer.upcast()
+    }
+
+    /// The warning lines under a row, one per distinct desktop-owned key. A
+    /// row built from an old override therefore still says why it is dead when
+    /// Settings opens (M4a).
+    fn desktop_warnings(
+        &self,
+        shortcuts: &[String],
+        live: &[gt_core::desktop_keys::KeyBind],
+    ) -> gtk::Widget {
+        let boxed = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_S / 4.0, self.scale));
+        let mut seen: Vec<String> = Vec::new();
+        for accelerator in shortcuts {
+            let Some(text) = gt_core::desktop_keys::warning(accelerator, live) else {
+                continue;
+            };
+            if !seen.contains(&text) {
+                seen.push(text.clone());
+                crate::log!("shortcuts", "desktop warning: {text}");
+                let label = gtk::Label::builder()
+                    .label(text)
+                    .wrap(true)
+                    .halign(gtk::Align::Start)
+                    .xalign(0.0)
+                    .build();
+                label.add_css_class("gl-shortcut-warning");
+                boxed.append(&label);
+            }
+        }
+        if seen.is_empty() {
+            boxed.set_visible(false);
+        }
+        boxed.upcast()
     }
 
     fn notice_widget(self: &Rc<Self>, command: &str, notice: Option<&Notice>) -> gtk::Widget {
@@ -1456,5 +1495,72 @@ mod tests {
             }
         }
         out
+    }
+
+    fn labels_under(widget: &gtk::Widget) -> Vec<String> {
+        let mut labels = Vec::new();
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(label) = current.downcast_ref::<gtk::Label>() {
+                labels.push(label.label().to_string());
+            }
+            labels.extend(labels_under(&current));
+            child = current.next_sibling();
+        }
+        labels
+    }
+
+    const DESKTOP_WARNING: &str =
+        "Your desktop uses this key (Mango: resize window), so Gimbal Text won't receive it.";
+
+    #[gtk::test]
+    fn a_captured_desktop_key_shows_the_warning_and_is_saved() {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.TestDesktopKey")
+            .build();
+        let state = State::new(&application);
+        let _ = state.take_recovery();
+        let ui = EditorWindow::new(&state, &application);
+        let (body, editor, keys) = page(&ui);
+        let dialog = adw::Dialog::new();
+        dialog.set_child(Some(&body));
+        dialog.add_controller(keys.clone());
+        dialog.present(None::<&gtk::Widget>);
+        settle(|| dialog.is_realized());
+
+        editor.begin_capture("file.dismiss-notice");
+        let (key, modifiers) =
+            gtk::accelerator_parse("<Control><Alt>Up").expect("a parsable desktop key");
+        let handled = keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &modifiers]);
+        assert!(handled, "the dialog takes the key");
+        assert!(editor.capturing.borrow().is_none());
+        assert_eq!(
+            state.config().accelerators("file.dismiss-notice"),
+            ["<Control><Alt>Up"],
+            "the binding is still saved"
+        );
+        let labels = labels_under(body.upcast_ref::<gtk::Widget>());
+        assert!(
+            labels.iter().any(|label| label == DESKTOP_WARNING),
+            "{labels:?}"
+        );
+        dialog.close();
+    }
+
+    #[gtk::test]
+    fn a_saved_desktop_key_warns_when_the_page_opens() {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.TestDesktopKeyOpen")
+            .build();
+        let state = State::new(&application);
+        let _ = state.take_recovery();
+        state.set_shortcut("<Control><Alt>Up", "file.reload");
+        let ui = EditorWindow::new(&state, &application);
+        let (body, _editor, _keys) = page(&ui);
+        let labels = labels_under(body.upcast_ref::<gtk::Widget>());
+        assert!(
+            labels.iter().any(|label| label == DESKTOP_WARNING),
+            "{labels:?}"
+        );
     }
 }

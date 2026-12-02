@@ -1094,4 +1094,50 @@ mod tests {
         assert_column_in_view(&ui, 1, 3);
         ui.gtk_window().destroy();
     }
+
+    #[gtk::test]
+    fn next_focus_walks_three_columns_and_wraps() {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.TestM4aReading")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(gtk::gio::Cancellable::NONE)
+            .expect("register the test application");
+        let state = crate::app::State::new(&application);
+        let _ = state.take_recovery();
+        let ui = EditorWindow::new(&state, &application);
+        state.register_window(&ui);
+        ui.gtk_window().set_default_size(1024, 720);
+        for _ in 1..5 {
+            ui.new_tab();
+        }
+        for index in 0..5 {
+            ui.pill_clicked(index, true, false);
+        }
+        state.dispatch(Caller::Ui, Invocation::new("group.split"));
+        state.dispatch(Caller::Ui, Invocation::new("split.add-column"));
+        let columns = ui.split_columns();
+        assert_eq!(
+            columns.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![2, 2, 1],
+            "three uneven columns"
+        );
+        let order: Vec<_> = columns.iter().flatten().copied().collect();
+        let start = ui.focused_tab_id().expect("a focused tile");
+        let start_index = order.iter().position(|id| *id == start).unwrap();
+        for step in 1..=order.len() {
+            state.dispatch(Caller::Ui, Invocation::new("split.focus-next"));
+            let expected = order[(start_index + step) % order.len()];
+            assert_eq!(ui.focused_tab_id(), Some(expected), "step {step}");
+        }
+        assert_eq!(ui.focused_tab_id(), Some(start), "next wraps to the start");
+        state.dispatch(Caller::Ui, Invocation::new("split.focus-previous"));
+        assert_eq!(
+            ui.focused_tab_id(),
+            Some(order[(start_index + order.len() - 1) % order.len()]),
+            "previous wraps backwards"
+        );
+        ui.gtk_window().destroy();
+    }
 }

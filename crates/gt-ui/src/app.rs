@@ -82,6 +82,9 @@ pub struct State {
     /// cleared: GTK runs them before the dialog's Capture-phase controller
     /// (M2e r2).
     accelerators_suspended: Cell<bool>,
+    /// The live Mango config's bindings, if the file exists (M4a). Read once
+    /// at start and never written.
+    desktop_keys: Vec<gt_core::desktop_keys::KeyBind>,
     /// Every language server in this process. A window asks it for a client
     /// and sends its documents' changes; the manager owns the processes.
     pub lsp: RefCell<LspManager>,
@@ -98,7 +101,14 @@ struct Waiter {
 
 impl State {
     pub fn new(application: &adw::Application) -> Rc<Self> {
-        let config_path = config::default_path();
+        // Tests must never write a developer's real `config.toml` when they
+        // dispatch a `shortcut.*` command. A test that needs a file sets
+        // `GIMBAL_TEXT_TEST_CONFIG`, the same shape as the session guard.
+        let config_path = if cfg!(test) && std::env::var_os("GIMBAL_TEXT_TEST_CONFIG").is_none() {
+            None
+        } else {
+            config::default_path()
+        };
         let loaded = config::load(config_path.as_deref());
         for warning in &loaded.warnings {
             crate::log!("config", "{warning}");
@@ -106,6 +116,10 @@ impl State {
         let config = loaded.config;
         if config_path.is_none() {
             crate::log!("config", "no config path; using defaults");
+        }
+        let desktop_keys = gt_core::desktop_keys::load_live();
+        for warning in &desktop_keys.warnings {
+            crate::log!("desktop-keys", "{warning}");
         }
         let look = Look::new(&config);
         let recovered = gt_core::recovery::Store::default_store()
@@ -149,6 +163,7 @@ impl State {
             session_started: Cell::new(false),
             session_restore_loads: Cell::new(0),
             accelerators_suspended: Cell::new(false),
+            desktop_keys: desktop_keys.keys,
             lsp: RefCell::new(LspManager::new()),
         });
         state.install_actions();
@@ -1024,6 +1039,12 @@ impl State {
 
     pub fn scale(&self) -> f64 {
         self.scale.get()
+    }
+
+    /// The live Mango bindings read at start, for the shortcut editor's
+    /// warning (M4a).
+    pub fn desktop_keys(&self) -> &[gt_core::desktop_keys::KeyBind] {
+        &self.desktop_keys
     }
 
     pub fn set_scale(&self, scale: f64) {
@@ -2344,7 +2365,9 @@ impl State {
             | "split.focus-left"
             | "split.focus-right"
             | "split.focus-up"
-            | "split.focus-down" => {
+            | "split.focus-down"
+            | "split.focus-previous"
+            | "split.focus-next" => {
                 let Some(window) = self.active_window() else {
                     crate::log!("command", "{caller}: no active window");
                     return;
@@ -2373,6 +2396,8 @@ impl State {
                     "split.focus-right" => window.focus_tile(FocusDir::Right),
                     "split.focus-up" => window.focus_tile(FocusDir::Up),
                     "split.focus-down" => window.focus_tile(FocusDir::Down),
+                    "split.focus-previous" => window.focus_reading(false),
+                    "split.focus-next" => window.focus_reading(true),
                     _ => {}
                 }
             }

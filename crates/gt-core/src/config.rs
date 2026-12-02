@@ -110,7 +110,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("view.goto-line", &["<Control>i"]),
     ("view.sidebar", &["F9"]),
     ("view.focus-sidebar", &["<Control><Shift>e"]),
-    ("view.word-wrap", &["<Alt>z"]),
+    ("view.word-wrap", &["<Control><Alt>w"]),
     (
         "view.text-zoom-in",
         &["<Control>equal", "<Control>plus", "<Control>KP_Add"],
@@ -124,14 +124,12 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("lsp.goto-definition", &["F12"]),
     ("lsp.find-references", &["<Shift>F12"]),
     ("lsp.rename", &["F2"]),
-    ("navigate.back", &["<Alt>Left"]),
-    ("navigate.forward", &["<Alt>Right"]),
+    ("navigate.back", &["<Control><Alt>minus"]),
+    ("navigate.forward", &["<Control><Shift>underscore"]),
     ("editor.format", &["<Control><Shift>i"]),
     ("editor.signature-help", &["<Control><Shift>space"]),
-    ("split.focus-left", &["<Control><Alt>Left"]),
-    ("split.focus-right", &["<Control><Alt>Right"]),
-    ("split.focus-up", &["<Control><Alt>Up"]),
-    ("split.focus-down", &["<Control><Alt>Down"]),
+    ("split.focus-previous", &["<Control><Alt>Page_Up"]),
+    ("split.focus-next", &["<Control><Alt>Page_Down"]),
     ("split.move-tile-left", &["<Control><Alt><Shift>Left"]),
     ("split.move-tile-right", &["<Control><Alt><Shift>Right"]),
     ("split.move-tile-up", &["<Control><Alt><Shift>Up"]),
@@ -1349,6 +1347,58 @@ mod tests {
     }
 
     #[test]
+    fn the_m4a_defaults_are_the_briefs_values() {
+        assert_eq!(default_shortcuts("navigate.back"), ["<Control><Alt>minus"]);
+        assert_eq!(
+            default_shortcuts("navigate.forward"),
+            ["<Control><Shift>underscore"]
+        );
+        assert_eq!(default_shortcuts("view.word-wrap"), ["<Control><Alt>w"]);
+        assert_eq!(
+            default_shortcuts("split.focus-previous"),
+            ["<Control><Alt>Page_Up"]
+        );
+        assert_eq!(
+            default_shortcuts("split.focus-next"),
+            ["<Control><Alt>Page_Down"]
+        );
+        for command in [
+            "split.focus-left",
+            "split.focus-right",
+            "split.focus-up",
+            "split.focus-down",
+        ] {
+            assert!(
+                default_shortcuts(command).is_empty(),
+                "{command} must have no default key"
+            );
+        }
+    }
+
+    #[test]
+    fn the_new_navigation_keys_do_not_take_text_zoom() {
+        for command in ["navigate.back", "navigate.forward"] {
+            for accelerator in default_shortcuts(command) {
+                assert!(
+                    !crate::desktop_keys::same_shortcut(accelerator, "<Control>minus"),
+                    "{command} would trigger text zoom out"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_override_is_kept_and_the_rest_take_the_new_defaults() {
+        let loaded = parse("[shortcuts]\nnavigate.back = [\"<Alt>Left\"]\n");
+        assert_eq!(loaded.config.accelerators("navigate.back"), ["<Alt>Left"]);
+        assert_eq!(
+            loaded.config.accelerators("navigate.forward"),
+            ["<Control><Shift>underscore"],
+            "an absent entry still takes the new default"
+        );
+    }
+
+    #[test]
     fn the_sidebar_shortcuts_are_free_and_unique() {
         let mut owner: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
         for (command, shortcuts) in DEFAULT_SHORTCUTS {
@@ -1368,7 +1418,7 @@ mod tests {
         );
         assert_eq!(owner.get("f8"), Some(&"search.next-result"));
         assert_eq!(owner.get("<shift>f8"), Some(&"search.previous-result"));
-        assert_eq!(owner.get("<alt>z"), Some(&"view.word-wrap"));
+        assert_eq!(owner.get("<control><alt>w"), Some(&"view.word-wrap"));
         assert_eq!(
             owner.get("<control><shift>h"),
             Some(&"search.replace-in-files")
@@ -1385,8 +1435,8 @@ mod tests {
             ("lsp.goto-definition", "F12"),
             ("lsp.find-references", "<Shift>F12"),
             ("lsp.rename", "F2"),
-            ("navigate.back", "<Alt>Left"),
-            ("navigate.forward", "<Alt>Right"),
+            ("navigate.back", "<Control><Alt>minus"),
+            ("navigate.forward", "<Control><Shift>underscore"),
             ("editor.format", "<Control><Shift>i"),
         ] {
             assert_eq!(config.accelerator(command).as_deref(), Some(accelerator));

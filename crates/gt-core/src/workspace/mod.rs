@@ -18,7 +18,7 @@ pub use split::{
     AddColumn, Columns, Drop, FocusDir, Heights, Selection, Width, add_column, add_column_plan,
     add_to_shorter, apply_drop, column_counts, columns_after_insert, columns_after_new_column,
     columns_after_swap, columns_without, heights_after_change, initial_columns, move_to_column,
-    move_within_column, neighbour, push_size, selection_after, widths_after_change,
+    move_within_column, neighbour, push_size, reading_order, selection_after, widths_after_change,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -820,6 +820,15 @@ impl Window {
     pub fn focus_dir(&mut self, direction: FocusDir) -> Result<(), WorkspaceError> {
         let group = self.focused_group().ok_or(WorkspaceError::EmptyWindow)?;
         let next = neighbour(&group.layout.columns, self.focused_tab, direction)
+            .ok_or(WorkspaceError::DropRefused)?;
+        self.focused_tab = next;
+        Ok(())
+    }
+
+    /// Move the focus one tile forwards or backwards in reading order.
+    pub fn focus_reading(&mut self, forward: bool) -> Result<(), WorkspaceError> {
+        let group = self.focused_group().ok_or(WorkspaceError::EmptyWindow)?;
+        let next = reading_order(&group.layout.columns, self.focused_tab, forward)
             .ok_or(WorkspaceError::DropRefused)?;
         self.focused_tab = next;
         Ok(())
