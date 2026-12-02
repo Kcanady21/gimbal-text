@@ -23,7 +23,9 @@ step() {
 
 step "cargo fmt --all --check" cargo fmt --all --check
 step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings
-step "cargo test --workspace" cargo test --workspace
+# The UI tests open real windows; run them on a private display so they never
+# appear on the desktop or take its focus (scripts/headless.sh).
+step "cargo test --workspace" "${script_dir}/headless.sh" cargo test --workspace
 step "cargo build --workspace --release" cargo build --workspace --release
 step "cargo deny check" cargo deny check
 

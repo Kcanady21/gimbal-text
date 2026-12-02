@@ -52,6 +52,11 @@ PATH="$T:$PATH" cargo deny check
 ```
 
 `scripts/check.sh` runs all five in order and stops at the first failure.
+It runs the tests on a private display (`scripts/headless.sh`: a headless
+Mango, or Broadway), because the UI tests open real windows, and on Kyle's
+desktop they take his keyboard focus. Run any other UI test command the same
+way: `scripts/headless.sh cargo test -p gt-ui <name>`. Never run UI tests on
+the desktop's own display.
 
 ## What you may run
 
