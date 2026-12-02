@@ -272,6 +272,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("edit.replace", "Replace"),
     ("edit.find-next", "Find next"),
     ("edit.find-previous", "Find previous"),
+    ("edit.find-select-all", "Select all find matches"),
     ("edit.replace-one", "Replace this match"),
     ("edit.replace-all", "Replace all"),
     ("edit.find-regex", "Use a regular expression"),

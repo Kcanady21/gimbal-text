@@ -669,6 +669,8 @@ impl EditorWindow {
             self.toast("This language server can't format");
             return;
         }
+        // M4e: formatting rewrites whole regions, so it works on one cursor.
+        tab.view.collapse_cursors();
         let (method, params) = format_request(&tab, &document, range);
         self.flush_lsp_changes(&tab.doc);
         self.code_request(
@@ -701,6 +703,7 @@ impl EditorWindow {
             save(self, tab);
             return;
         };
+        tab.view.collapse_cursors();
         let (method, params) = format_request(tab, &document, None);
         self.flush_lsp_changes(&tab.doc);
         let weak = Rc::downgrade(tab);
@@ -1184,6 +1187,9 @@ fn commit_workspace_edit(staged: &[StagedEdit], client: ClientId) -> Result<usiz
     let count = ready.len();
     for (ui, tab, edits) in ready {
         apply_buffer_edits(&tab.buffer, &edits);
+        // M4e: rename and code actions keep the extra cursors; the marks
+        // moved with the edits, so cursors that met merge.
+        tab.view.after_external_edit();
         ui.flush_lsp_changes(&tab.doc);
         crate::log!(
             "workspace-edit",
@@ -1248,6 +1254,8 @@ fn format_reply(tab: &Tab, reply: Option<Result<Value, String>>) -> Result<usize
     if edits.is_empty() {
         return Ok(0);
     }
+    // Cursors added while the request was out go too (M4e).
+    tab.view.collapse_cursors();
     let map = |offset| workspace_edit::formatted_offset(&before, &edits, offset);
     let cursor = map(tab.buffer.cursor_position());
     let bound = map(tab

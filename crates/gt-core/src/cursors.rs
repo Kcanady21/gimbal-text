@@ -235,7 +235,13 @@ pub enum KeyAction {
 pub enum KeyEdit {
     /// Text is inserted. When the primary had a selection, typing replaces
     /// it; at a caret extra the insertion must not delete a character.
-    Insert { replaces_selection: bool },
+    ///
+    /// `newline` marks Return (M4e): the view gives each extra its own
+    /// line's indentation instead of copying the primary's.
+    Insert {
+        replaces_selection: bool,
+        newline: bool,
+    },
     /// Backspace or Delete.
     Delete(DeleteRequest),
 }
@@ -276,6 +282,7 @@ pub fn key_plan(
             action: KeyAction::Proceed,
             edit: Some(KeyEdit::Insert {
                 replaces_selection: primary_has_selection,
+                newline: key == Key::Return,
             }),
         },
         // Plain Tab inserts; Shift+Tab and the other chords are not replayed.
@@ -284,6 +291,7 @@ pub fn key_plan(
             action: KeyAction::Proceed,
             edit: Some(KeyEdit::Insert {
                 replaces_selection: primary_has_selection,
+                newline: false,
             }),
         },
         // Shift+Delete is Cut, and Ctrl+Shift+Delete/Backspace delete a
@@ -956,6 +964,52 @@ pub fn paste_pieces(clipboard: &str, cursors: usize) -> Vec<String> {
     }
 }
 
+// ----- M4e: the rest of the editor ------------------------------------------
+
+/// The leading spaces and tabs of the line holding `offset`: the indent a new
+/// line after it gets, which is what GtkSourceView's default indenter does
+/// (it copies the current line's indentation). M4e gives each extra cursor
+/// its own line's indent this way instead of the primary's.
+pub fn line_indent(text: &str, offset: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let (start, end) = line_bounds(&chars, offset);
+    chars[start..end]
+        .iter()
+        .take_while(|character| **character == ' ' || **character == '\t')
+        .collect()
+}
+
+/// Where an accepted completion goes at an extra cursor (M4e): the same
+/// typed `prefix` before it and `suffix` after it as at the primary are
+/// replaced, when that text is there. Returns `(start, end, prefix_matched)`;
+/// a prefix that doesn't match is left alone (the text is inserted at the
+/// cursor) and reported so the caller can log it.
+pub fn completion_span(
+    text: &str,
+    head: usize,
+    prefix: &str,
+    suffix: &str,
+) -> (usize, usize, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let head = head.min(chars.len());
+    let prefix: Vec<char> = prefix.chars().collect();
+    let suffix: Vec<char> = suffix.chars().collect();
+    let prefix_matched = head >= prefix.len() && chars[head - prefix.len()..head] == prefix[..];
+    let start = if prefix_matched {
+        head - prefix.len()
+    } else {
+        head
+    };
+    let suffix_matched =
+        head + suffix.len() <= chars.len() && chars[head..head + suffix.len()] == suffix[..];
+    let end = if suffix_matched {
+        head + suffix.len()
+    } else {
+        head
+    };
+    (start, end, prefix_matched || prefix.is_empty())
+}
+
 // ----- M4d: block selection --------------------------------------------------
 
 /// A block corner: a line (0-based) and a display column (tabs counted to the
@@ -1403,6 +1457,7 @@ mod tests {
                 plain(),
                 KeyEdit::Insert {
                     replaces_selection: false,
+                    newline: false,
                 },
             ),
             (
@@ -1410,6 +1465,7 @@ mod tests {
                 plain(),
                 KeyEdit::Insert {
                     replaces_selection: false,
+                    newline: true,
                 },
             ),
             (
@@ -1417,6 +1473,7 @@ mod tests {
                 plain(),
                 KeyEdit::Insert {
                     replaces_selection: false,
+                    newline: false,
                 },
             ),
         ] {
@@ -1942,5 +1999,46 @@ mod tests {
         let set = CursorSet::new(Selection::caret(1));
         let below = set.line_caret(text, 4, true).expect("line 2");
         assert_eq!(below.head, 6, "after e + U+0301, not between them");
+    }
+
+    // ----- M4e ---------------------------------------------------------------
+
+    #[test]
+    fn a_new_line_gets_its_own_lines_indent() {
+        let text = "fn a() {\n    one\n\ttwo\nzero";
+        assert_eq!(line_indent(text, 14), "    ");
+        assert_eq!(line_indent(text, 20), "\t");
+        assert_eq!(line_indent(text, 24), "");
+        assert_eq!(line_indent("", 0), "");
+        assert_eq!(
+            line_indent("   ", 3),
+            "   ",
+            "a blank line keeps its spaces"
+        );
+    }
+
+    #[test]
+    fn a_completion_replaces_the_same_prefix_at_an_extra_when_it_is_there() {
+        // `pri|nt` at the primary: prefix "pri", suffix "nt".
+        let text = "pri\nxpri\nfoo";
+        assert_eq!(completion_span(text, 3, "pri", ""), (0, 3, true));
+        assert_eq!(completion_span(text, 8, "pri", ""), (5, 8, true));
+        assert_eq!(
+            completion_span(text, 12, "pri", ""),
+            (12, 12, false),
+            "a cursor after foo has no such prefix: insert only"
+        );
+        assert_eq!(completion_span("prnt", 2, "pr", "nt"), (0, 4, true));
+        assert_eq!(
+            completion_span("prxy", 2, "pr", "nt"),
+            (0, 2, true),
+            "no suffix there"
+        );
+        assert_eq!(
+            completion_span("é", 1, "é", ""),
+            (0, 1, true),
+            "characters, not bytes"
+        );
+        assert_eq!(completion_span("ab", 1, "", ""), (1, 1, true));
     }
 }

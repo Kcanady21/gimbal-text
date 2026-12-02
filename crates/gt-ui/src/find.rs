@@ -251,6 +251,18 @@ impl FindBar {
         self.replacement.text().to_string()
     }
 
+    /// Tests: type into the search entry (its `changed` handler updates the
+    /// search context, as typing does).
+    #[cfg(test)]
+    pub fn set_search_text_for_test(&self, text: &str) {
+        self.search.set_text(text);
+    }
+
+    #[cfg(test)]
+    pub fn set_replacement_for_test(&self, text: &str) {
+        self.replacement.set_text(text);
+    }
+
     pub fn apply_prefs(&self, prefs: SearchPrefs) {
         self.regex.set_active(prefs.regex);
         self.case.set_active(prefs.case_sensitive);

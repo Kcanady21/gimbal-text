@@ -32,9 +32,9 @@ thread_local! {
 use gt_core::cursors::{
     BlockGesture, BlockPoint, BlockRelease, CursorSet, DeleteDirection, DeleteRequest, DeleteUnit,
     Key, KeyAction, KeyEdit, KeyPlan, Modifiers, Selection, block_gesture, block_paste_plan,
-    block_point_at, block_point_offset, block_release, block_selections, copy_rows, copy_text,
-    find_matches, line_count, line_end_column, nearest_offset, next_match, passed_drag_threshold,
-    paste_pieces, selections_conflict, widest_line_end, word_at,
+    block_point_at, block_point_offset, block_release, block_selections, completion_span,
+    copy_rows, copy_text, find_matches, line_count, line_end_column, line_indent, nearest_offset,
+    next_match, passed_drag_threshold, paste_pieces, selections_conflict, widest_line_end, word_at,
 };
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, pango, prelude::*};
@@ -90,6 +90,12 @@ pub struct BlockDrag {
 pub enum PendingEdit {
     Insert(String),
     Delete(DeleteRequest),
+    /// Return (M4e): a newline, then the extra's own line's indent.
+    Newline,
+    /// A delete that ended at the primary while an insert key was handled:
+    /// a word completion replacing what was typed. At an extra, the same text
+    /// before the caret is deleted only when it is there.
+    DeleteBeforeText(String),
 }
 
 mod imp {
@@ -150,7 +156,35 @@ mod imp {
         }
     }
 
-    impl ViewImpl for GimbalView {}
+    impl ViewImpl for GimbalView {
+        /// M4e: a snippet expands at the primary only. Every expansion goes
+        /// through this vfunc (a trigger + Tab, or a completion's snippet),
+        /// so the extras collapse first; snippet placeholders at several
+        /// cursors are out of scope.
+        fn push_snippet(&self, snippet: &sourceview5::Snippet, location: &gtk::TextIter) {
+            let view = self.obj();
+            if view.extra_count() > 0 {
+                crate::log!(
+                    "cursors",
+                    "a snippet expands at the primary only; collapsing"
+                );
+                view.collapse_cursors();
+            }
+            self.parent_push_snippet(snippet, location);
+        }
+
+        /// GtkSourceView's Alt+Up/Down move the primary's lines only, so the
+        /// extras collapse first (Mango takes these keys anyway).
+        fn move_lines(&self, down: bool) {
+            self.obj().collapse_cursors();
+            self.parent_move_lines(down);
+        }
+
+        fn move_words(&self, steps: i32) {
+            self.obj().collapse_cursors();
+            self.parent_move_words(steps);
+        }
+    }
 }
 
 glib::wrapper! {
@@ -520,6 +554,28 @@ impl GimbalView {
         true
     }
 
+    /// After GtkTextView's menu pops up (M4e): with extras, Copy follows any
+    /// cursor's selection, not just the primary's, and Cut too when the view
+    /// is editable. Returns whether it enabled anything.
+    pub fn enable_clipboard_actions_for_extras(&self) -> bool {
+        if self.imp().extras.borrow().is_empty() {
+            return false;
+        }
+        let any = self
+            .cursor_set()
+            .selections()
+            .iter()
+            .any(|selection| !selection.is_empty());
+        if !any {
+            return false;
+        }
+        self.action_set_enabled("clipboard.copy", true);
+        if self.is_editable() {
+            self.action_set_enabled("clipboard.cut", true);
+        }
+        true
+    }
+
     /// The status bar's hook: called whenever the extras change.
     pub fn set_on_change(&self, callback: impl Fn() + 'static) {
         *self.imp().on_change.borrow_mut() = Some(Box::new(callback));
@@ -705,6 +761,39 @@ impl GimbalView {
                     self.delete_unit(start, *request);
                 }
             }
+            PendingEdit::Newline => {
+                if end > start {
+                    let mut begin = buffer.iter_at_offset(start as i32);
+                    let mut finish = buffer.iter_at_offset(end as i32);
+                    buffer.delete(&mut begin, &mut finish);
+                }
+                // The indent comes from this extra's own line, as
+                // GtkSourceView's default indenter does for the primary.
+                let indent = if self.is_auto_indent() {
+                    line_indent(&self.full_text(), start)
+                } else {
+                    String::new()
+                };
+                let mut at = buffer.iter_at_offset(start as i32);
+                buffer.insert(&mut at, &format!("\n{indent}"));
+            }
+            PendingEdit::DeleteBeforeText(typed) => {
+                if end > start {
+                    let mut begin = buffer.iter_at_offset(start as i32);
+                    let mut finish = buffer.iter_at_offset(end as i32);
+                    buffer.delete(&mut begin, &mut finish);
+                    return;
+                }
+                let length = typed.chars().count();
+                if start < length {
+                    return;
+                }
+                let mut begin = buffer.iter_at_offset((start - length) as i32);
+                let mut finish = buffer.iter_at_offset(start as i32);
+                if buffer.text(&begin, &finish, true).as_str() == typed {
+                    buffer.delete(&mut begin, &mut finish);
+                }
+            }
         }
     }
 
@@ -740,7 +829,7 @@ impl GimbalView {
             return;
         }
         let Some(KeyPlan {
-            edit: Some(KeyEdit::Insert { .. }),
+            edit: Some(KeyEdit::Insert { newline, .. }),
             ..
         }) = self.imp().plan.get()
         else {
@@ -750,10 +839,28 @@ impl GimbalView {
         if buffer.cursor_position() != location.offset() {
             return;
         }
-        self.imp()
-            .pending
-            .borrow_mut()
-            .push(PendingEdit::Insert(text.to_string()));
+        let blank = |text: &str| {
+            text.chars()
+                .all(|character| character == ' ' || character == '\t')
+        };
+        let edit = if newline && text.starts_with('\n') && blank(&text[1..]) {
+            // GtkSourceView's Return: the newline, perhaps with the primary
+            // line's indent in the same insert. Each extra takes its own.
+            PendingEdit::Newline
+        } else if newline
+            && blank(text)
+            && matches!(
+                self.imp().pending.borrow().last(),
+                Some(PendingEdit::Newline)
+            )
+        {
+            // The indenter's separate insert after the newline: the extras
+            // already get their own indent from `Newline`.
+            return;
+        } else {
+            PendingEdit::Insert(text.to_string())
+        };
+        self.imp().pending.borrow_mut().push(edit);
         self.schedule_flush();
     }
 
@@ -774,14 +881,27 @@ impl GimbalView {
             // the character before it.
             Some(KeyEdit::Insert {
                 replaces_selection: true,
+                ..
             }) => return,
-            // Overwrite mode deletes one character, then inserts.
+            // Overwrite mode deletes the character after the cursor, then
+            // inserts; a word completion accepted with Return or Tab deletes
+            // what was typed before it (M4e), which only goes at an extra
+            // with the same text before it.
             Some(KeyEdit::Insert {
                 replaces_selection: false,
-            }) => PendingEdit::Delete(DeleteRequest::new(
-                DeleteDirection::After,
-                DeleteUnit::Grapheme,
-            )),
+                ..
+            }) => {
+                if from == cursor {
+                    PendingEdit::Delete(DeleteRequest::new(
+                        DeleteDirection::After,
+                        DeleteUnit::Grapheme,
+                    ))
+                } else if to == cursor {
+                    PendingEdit::DeleteBeforeText(buffer.text(start, end, true).to_string())
+                } else {
+                    return;
+                }
+            }
             // Backspace/Delete: the key, not the primary's range, says which
             // direction and unit each extra uses.
             Some(KeyEdit::Delete(request)) => PendingEdit::Delete(request),
@@ -1386,6 +1506,153 @@ impl GimbalView {
         );
     }
 
+    // ----- M4e: the rest of the editor -------------------------------------
+
+    /// Run `edit` with the replay recorder off, then forget anything it
+    /// queued: for an edit the caller applies at the extras itself (an
+    /// accepted completion), or one that must not reach them.
+    pub fn without_replay<R>(&self, edit: impl FnOnce() -> R) -> R {
+        self.flush();
+        let was = REPLAYING.with(|flag| flag.replace(true));
+        let result = edit();
+        REPLAYING.with(|flag| flag.set(was));
+        self.imp().pending.borrow_mut().clear();
+        result
+    }
+
+    /// An accepted completion at every extra (M4e): the same typed `prefix`
+    /// before the cursor and `suffix` after it as at the primary are
+    /// replaced by `text`, where they are there; elsewhere `text` is
+    /// inserted at the cursor. Called inside the primary's user action, so
+    /// it is the same undo step.
+    pub fn apply_completion_at_extras(&self, prefix: &str, suffix: &str, text: &str) {
+        if self.imp().extras.borrow().is_empty() || !self.is_editable() {
+            return;
+        }
+        let buffer = self.buffer();
+        let was = REPLAYING.with(|flag| flag.replace(true));
+        let mut unmatched = 0;
+        for (start, end) in self.extras_back_to_front() {
+            let current = self.full_text();
+            let (from, to) = if end > start {
+                (start, end)
+            } else {
+                let (from, to, matched) = completion_span(&current, start, prefix, suffix);
+                if !matched {
+                    unmatched += 1;
+                }
+                (from, to)
+            };
+            let mut begin = buffer.iter_at_offset(from as i32);
+            let mut finish = buffer.iter_at_offset(to as i32);
+            buffer.delete(&mut begin, &mut finish);
+            let mut at = buffer.iter_at_offset(from as i32);
+            buffer.insert(&mut at, text);
+        }
+        REPLAYING.with(|flag| flag.set(was));
+        self.clear_goals();
+        self.imp().block.set(None);
+        self.merge_extras();
+        self.queue_draw();
+        crate::log!(
+            "cursors",
+            "completion {text:?} at {} extras ({unmatched} without the typed prefix)",
+            self.cursor_count() - 1
+        );
+    }
+
+    /// After an edit the language server or a search made to the buffer
+    /// (M4e): the marks have moved with it; merge the cursors that met.
+    pub fn after_external_edit(&self) {
+        if self.imp().extras.borrow().is_empty() {
+            return;
+        }
+        self.clear_goals();
+        self.imp().block.set(None);
+        self.merge_extras();
+        self.queue_draw();
+        self.changed();
+    }
+
+    /// Make `primary` the buffer's selection and `extras` the extra cursors,
+    /// as Find's select-all does.
+    pub fn set_selections(&self, primary: Selection, extras: &[Selection]) {
+        self.flush();
+        let buffer = self.buffer();
+        buffer.select_range(
+            &buffer.iter_at_offset(primary.head as i32),
+            &buffer.iter_at_offset(primary.anchor as i32),
+        );
+        self.imp().block.set(None);
+        self.set_extras(extras);
+        self.queue_draw();
+        self.changed();
+    }
+
+    /// Tests: GtkSourceView's Return, as the key handler does it: a newline,
+    /// then the indenter's copy of the primary line's indent as a second
+    /// insert, inside the key's user action.
+    #[cfg(test)]
+    pub(crate) fn return_at_all_cursors(&self) {
+        // GtkTextView refuses a user edit in a read-only view.
+        if !self.is_editable() {
+            return;
+        }
+        let buffer = self.buffer();
+        let replaces_selection = buffer.selection_bounds().is_some();
+        self.imp().plan.set(Some(KeyPlan {
+            arm: true,
+            action: KeyAction::Proceed,
+            edit: Some(KeyEdit::Insert {
+                replaces_selection,
+                newline: true,
+            }),
+        }));
+        self.arm();
+        if let Some((mut start, mut end)) = buffer.selection_bounds() {
+            buffer.delete(&mut start, &mut end);
+        }
+        let indent = if self.is_auto_indent() {
+            line_indent(&self.full_text(), buffer.cursor_position().max(0) as usize)
+        } else {
+            String::new()
+        };
+        let mut at = buffer.iter_at_offset(buffer.cursor_position());
+        buffer.insert(&mut at, "\n");
+        if !indent.is_empty() {
+            let mut at = buffer.iter_at_offset(buffer.cursor_position());
+            buffer.insert(&mut at, &indent);
+        }
+        self.flush();
+    }
+
+    /// Tests: a word completion accepted with Return, as GtkSourceView's
+    /// words provider does it: delete the typed prefix, insert the word.
+    #[cfg(test)]
+    pub(crate) fn accept_word_at_all_cursors(&self, typed: &str, word: &str) {
+        // GtkTextView refuses a user edit in a read-only view.
+        if !self.is_editable() {
+            return;
+        }
+        let buffer = self.buffer();
+        self.imp().plan.set(Some(KeyPlan {
+            arm: true,
+            action: KeyAction::Proceed,
+            edit: Some(KeyEdit::Insert {
+                replaces_selection: false,
+                newline: true,
+            }),
+        }));
+        self.arm();
+        let cursor = buffer.cursor_position();
+        let mut begin = buffer.iter_at_offset(cursor - typed.chars().count() as i32);
+        let mut finish = buffer.iter_at_offset(cursor);
+        buffer.delete(&mut begin, &mut finish);
+        let mut at = buffer.iter_at_offset(buffer.cursor_position());
+        buffer.insert(&mut at, word);
+        self.flush();
+    }
+
     // ----- M4c: matches ----------------------------------------------------
 
     fn full_text(&self) -> String {
@@ -1699,12 +1966,19 @@ impl GimbalView {
     /// then inserts at the cursor, inside one user action. Calling the same
     /// buffer API gives the tests the real replay path.
     pub fn type_at_all_cursors(&self, text: &str) {
+        // GtkTextView refuses a user edit in a read-only view.
+        if !self.is_editable() {
+            return;
+        }
         let buffer = self.buffer();
         let replaces_selection = buffer.selection_bounds().is_some();
         self.imp().plan.set(Some(KeyPlan {
             arm: true,
             action: KeyAction::Proceed,
-            edit: Some(KeyEdit::Insert { replaces_selection }),
+            edit: Some(KeyEdit::Insert {
+                replaces_selection,
+                newline: text == "\n" || (text.starts_with('\n') && text[1..].trim().is_empty()),
+            }),
         }));
         self.arm();
         if let Some((mut start, mut end)) = buffer.selection_bounds() {
@@ -1749,6 +2023,10 @@ impl GimbalView {
     }
 
     fn delete_key_at_all_cursors(&self, request: DeleteRequest) {
+        // GtkTextView refuses a user edit in a read-only view.
+        if !self.is_editable() {
+            return;
+        }
         let buffer = self.buffer();
         let selection = buffer.selection_bounds();
         let cursor = buffer.cursor_position();

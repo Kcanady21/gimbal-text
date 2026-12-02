@@ -2227,6 +2227,7 @@ impl State {
             | "edit.replace"
             | "edit.find-next"
             | "edit.find-previous"
+            | "edit.find-select-all"
             | "edit.replace-one"
             | "edit.replace-all"
             | "edit.find-regex"
@@ -2275,6 +2276,7 @@ impl State {
                     "edit.replace" => window.open_find(true),
                     "edit.find-next" => window.find_next(true),
                     "edit.find-previous" => window.find_next(false),
+                    "edit.find-select-all" => window.find_select_all(),
                     "edit.replace-one" => window.replace_one(),
                     "edit.replace-all" => {
                         let replaced = window.replace_all();

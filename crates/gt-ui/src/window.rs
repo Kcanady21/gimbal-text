@@ -56,6 +56,8 @@ mod block_tests;
 mod code_actions;
 #[cfg(test)]
 mod cursor_tests;
+#[cfg(test)]
+mod m4e_tests;
 mod outline;
 
 #[cfg(debug_assertions)]
@@ -1928,6 +1930,7 @@ impl EditorWindow {
         let target = search::cursor_after_edits(edits, cursor);
         tab.buffer
             .place_cursor(&tab.buffer.iter_at_offset(target as i32));
+        tab.view.after_external_edit();
     }
 
     fn finish_replace(self: &Rc<Self>, plan: ReplacePlan, stats: ReplaceStats) {
@@ -4388,6 +4391,8 @@ impl EditorWindow {
         let Some(tab) = self.current_tab() else {
             return;
         };
+        // M4e: Find moves one selection, so the extras go first.
+        tab.view.collapse_cursors();
         let Some(context) = self.search_context() else {
             return;
         };
@@ -4427,6 +4432,7 @@ impl EditorWindow {
         let Some(context) = self.search_context() else {
             return;
         };
+        tab.view.collapse_cursors();
         let replacement = self.find.replacement();
         let start = match tab.buffer.selection_bounds() {
             Some((_, end)) => end,
@@ -4459,6 +4465,9 @@ impl EditorWindow {
         settings.set_wrap_around(false);
         let mut iter = tab.buffer.start_iter();
         let mut replaced = 0;
+        // M4e: one user action around the loop, so Replace All is one undo
+        // step (each `replace` is its own action otherwise).
+        tab.buffer.begin_user_action();
         while let Some((mut start, mut end, _)) = context.forward(&iter) {
             if context.replace(&mut start, &mut end, &replacement).is_err() {
                 break;
@@ -4470,10 +4479,71 @@ impl EditorWindow {
                 break;
             }
         }
+        tab.buffer.end_user_action();
+        tab.view.after_external_edit();
         settings.set_wrap_around(wrap);
         crate::log!("search", "replaced {replaced} match(es)");
         self.update_find_count();
         replaced
+    }
+
+    /// Alt+Return (M4e): a cursor on every match of the find bar's search,
+    /// by its options (regex, case, whole word), and the editor focused.
+    /// The primary is the first match at or after the cursor.
+    pub fn find_select_all(self: &Rc<Self>) {
+        let Some(tab) = self.cursor_tab("find matches") else {
+            return;
+        };
+        if self.find.search_text().is_empty() {
+            return;
+        }
+        let Some(context) = self.search_context() else {
+            return;
+        };
+        let settings = context.settings();
+        let wrap = settings.wraps_around();
+        settings.set_wrap_around(false);
+        let mut matches = Vec::new();
+        let mut iter = tab.buffer.start_iter();
+        while let Some((start, end, _)) = context.forward(&iter) {
+            if start.offset() == end.offset() && end.offset() == iter.offset() {
+                // An empty regex match; step over it.
+                if !iter.forward_char() {
+                    break;
+                }
+                continue;
+            }
+            matches.push(gt_core::cursors::Selection::new(
+                start.offset().max(0) as usize,
+                end.offset().max(0) as usize,
+            ));
+            if end.offset() <= iter.offset() || matches.len() >= 100_000 {
+                break;
+            }
+            iter = end;
+        }
+        settings.set_wrap_around(wrap);
+        if matches.is_empty() {
+            crate::log!("search", "select all: no matches");
+            return;
+        }
+        let cursor = tab.buffer.cursor_position().max(0) as usize;
+        let primary_index = matches
+            .iter()
+            .position(|selection| selection.start() >= cursor)
+            .unwrap_or(0);
+        let primary = matches[primary_index];
+        let extras: Vec<_> = matches
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != primary_index)
+            .map(|(_, selection)| *selection)
+            .collect();
+        // Focus first: the view puts its saved place back when it gets the
+        // focus (M2c1), which would undo the selection made before it.
+        tab.view.grab_focus();
+        tab.view.set_selections(primary, &extras);
+        crate::log!("search", "select all: {} cursors", matches.len());
     }
 
     pub fn replaced_toast(&self, replaced: u32) {
@@ -4552,6 +4622,7 @@ impl EditorWindow {
                 adapter.set_enabled(false);
                 tab.view
                     .insert_action_group("spelling", None::<&gio::ActionGroup>);
+                tab.view.set_extra_menu(None::<&gio::MenuModel>);
             }
             return;
         }
@@ -4563,6 +4634,7 @@ impl EditorWindow {
                 adapter.set_enabled(false);
                 tab.view
                     .insert_action_group("spelling", None::<&gio::ActionGroup>);
+                tab.view.set_extra_menu(None::<&gio::MenuModel>);
             }
             return;
         }
@@ -4576,6 +4648,10 @@ impl EditorWindow {
             let adapter = spell::adapter(&tab.buffer, language.as_deref());
             tab.view
                 .insert_action_group("spelling", Some(adapter.upcast_ref::<gio::ActionGroup>()));
+            // M4e: the corrections are GtkTextView's extra menu, so the right
+            // click shows the editor's own menu (Cut, Copy, Paste, Undo...)
+            // with the spelling section added, as libspelling intends.
+            tab.view.set_extra_menu(Some(&adapter.menu_model()));
             *tab.spell.borrow_mut() = Some(adapter);
         }
     }
@@ -5027,30 +5103,54 @@ impl EditorWindow {
         }
     }
 
-    fn spelling_menu(self: &Rc<Self>, tab: &Rc<Tab>, gesture: &gtk::GestureClick, x: f64, y: f64) {
-        let Some(adapter) = tab.spell.borrow().clone() else {
-            return;
-        };
+    /// The right-click press, before GtkTextView's own menu (M4e).
+    ///
+    /// It never claims the press: GtkTextView shows its own menu, with the
+    /// spelling corrections as its extra menu. Before M4e this handler showed
+    /// a popover with only the spelling model, so a spell-checked document
+    /// (plain text, Markdown) lost Cut, Copy and Paste.
+    ///
+    /// The corrections follow the word at the cursor, so a click outside
+    /// every selection moves the cursor there first, as before; a click on a
+    /// selection, or with extra cursors, leaves them alone so Copy and Cut
+    /// still have something to act on.
+    fn spelling_menu(self: &Rc<Self>, tab: &Rc<Tab>, _gesture: &gtk::GestureClick, x: f64, y: f64) {
         let (buffer_x, buffer_y) =
             tab.view
                 .window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-        if let Some((iter, _)) = tab.view.iter_at_position(buffer_x, buffer_y) {
-            tab.buffer.place_cursor(&iter);
+        let clicked = tab
+            .view
+            .iter_at_position(buffer_x, buffer_y)
+            .map(|(iter, _)| iter.offset().max(0) as usize);
+        let in_selection = clicked.is_some_and(|offset| {
+            tab.view
+                .cursor_set()
+                .selections()
+                .iter()
+                .any(|selection| selection.start() <= offset && offset < selection.end())
+        });
+        let adapter = tab.spell.borrow().clone();
+        if let Some(adapter) = adapter {
+            if !in_selection
+                && tab.view.cursor_count() == 1
+                && let Some(offset) = clicked
+            {
+                tab.buffer
+                    .place_cursor(&tab.buffer.iter_at_offset(offset as i32));
+            }
+            adapter.update_corrections();
+            crate::log_verbose!("spell", "corrections updated for {:?}", tab.path.borrow());
         }
-        adapter.update_corrections();
-        let model = adapter.menu_model();
-        if model.n_items() == 0 {
-            return;
-        }
-        if gesture.set_state(gtk::EventSequenceState::Claimed) {
-            crate::log_verbose!("spell", "showing corrections for {:?}", tab.path.borrow());
-        }
-        let popover = gtk::PopoverMenu::from_model(Some(&model));
-        popover.set_parent(&tab.view);
-        popover.set_has_arrow(false);
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.connect_closed(|popover| popover.unparent());
-        popover.popup();
+        // GtkTextView enables Copy and Cut from the primary's own selection
+        // when it pops the menu up (`gtktextview.c:9442`). With extra cursors
+        // (a block whose head row is a short line, say) some other cursor may
+        // hold the selection, so enable them again once the menu is up.
+        let weak_tab = Rc::downgrade(tab);
+        glib::idle_add_local_once(move || {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.view.enable_clipboard_actions_for_extras();
+            }
+        });
     }
 
     fn push_tab(self: &Rc<Self>, tab: Rc<Tab>) {
@@ -7059,6 +7159,13 @@ impl EditorWindow {
         if tab.generated.get() || !tab.view.is_editable() {
             return;
         }
+        // M4e: the replay recorder stays out of this; the extras get the
+        // item explicitly below, which also covers accepting with the mouse.
+        tab.view
+            .without_replay(|| self.apply_completion(tab, item, default));
+    }
+
+    fn apply_completion(self: &Rc<Self>, tab: &Rc<Tab>, item: &CompletionItem, default: Range) {
         let edits = requests::item_edits(item, default);
         crate::log!(
             "completion",
@@ -7075,6 +7182,26 @@ impl EditorWindow {
             return;
         };
         let (main_start, main_end) = (main_start.min(main_end), main_start.max(main_end));
+        // What the item replaces around the primary's cursor: the typed
+        // prefix and any text after it. The extras get the same span.
+        let cursor = buffer.cursor_position();
+        let (prefix, suffix) = if (main_start..=main_end).contains(&cursor) {
+            let at = |offset: i32| buffer.iter_at_offset(offset);
+            (
+                buffer.text(&at(main_start), &at(cursor), true).to_string(),
+                buffer.text(&at(cursor), &at(main_end), true).to_string(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let (_, is_snippet) = completion::insertion_text(item);
+        if is_snippet && tab.view.extra_count() > 0 {
+            crate::log!(
+                "completion",
+                "a snippet item expands at the primary only; collapsing"
+            );
+            tab.view.collapse_cursors();
+        }
         let mut before_delta = 0i32;
         buffer.begin_user_action();
         // Edits after the main one first, then before, so every range still
@@ -7131,6 +7258,9 @@ impl EditorWindow {
             let mut location = buffer.iter_at_offset(start_at.max(0));
             buffer.insert(&mut location, &text);
             buffer.place_cursor(&location);
+            // The additional edits went in once, above; the main edit goes
+            // to every extra too, in the same user action.
+            tab.view.apply_completion_at_extras(&prefix, &suffix, &text);
             crate::log_verbose!("completion", "accepted {:?}", text);
         }
         buffer.end_user_action();

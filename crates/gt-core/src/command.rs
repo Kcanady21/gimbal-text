@@ -1030,6 +1030,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "edit.find-select-all",
+        summary: "Put a cursor on every match of the find bar's search.",
+        args: &[],
+    },
+    CommandSpec {
         name: "edit.replace-one",
         summary: "Replace the next match.",
         args: &[],

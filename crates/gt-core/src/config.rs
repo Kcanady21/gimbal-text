@@ -102,6 +102,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("edit.replace", &["<Control>h"]),
     ("edit.find-next", &["<Control>g"]),
     ("edit.find-previous", &["<Control><Shift>g"]),
+    ("edit.find-select-all", &["<Alt>Return"]),
     ("search.quick-open", &["<Control>p"]),
     ("search.find-in-files", &["<Control><Shift>f"]),
     ("search.replace-in-files", &["<Control><Shift>h"]),

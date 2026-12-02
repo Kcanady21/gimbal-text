@@ -463,3 +463,69 @@ fn real_marksman_renames_heading_and_incoming_link() {
     );
     clean(&ui, &project);
 }
+
+/// M4e: Format Document collapses the extra cursors; a rename keeps them,
+/// and a cursor inside the renamed name ends up after the new name.
+#[gtk::test]
+fn m4e_formatting_collapses_and_a_rename_keeps_extra_cursors() {
+    let Some(fake) = fake_server_path() else {
+        return;
+    };
+    let (ui, project) = test_window_with_project();
+    let main = project.join("main.rs");
+    let lib = project.join("lib.rs");
+    ui.state
+        .set_lsp_command_for_test("rust", vec![fake.to_string_lossy().into_owned()]);
+    ui.state.register_window(&ui);
+    std::fs::write(&main, MAIN).unwrap();
+    std::fs::write(&lib, LIB).unwrap();
+    std::fs::write(
+        project.join(".editorconfig"),
+        "root = true\n[*.rs]\nindent_style = space\nindent_size = 4\ntab_width = 4\n",
+    )
+    .unwrap();
+    let source = open(&ui, &main);
+    ui.present();
+    open_client(&source);
+
+    // A caret inside the second `add` and one in `main`.
+    let body = text(&source.buffer);
+    let second_add = body.match_indices("add").nth(1).unwrap().0;
+    let inside = body[..second_add].chars().count() + 1;
+    let in_main = body[..body.find("main").unwrap()].chars().count() + 2;
+    source.view.toggle_cursor_at(inside);
+    source.view.toggle_cursor_at(in_main);
+    assert_eq!(source.view.extra_count(), 2);
+    do_rename(&ui, &source, "add", "plus");
+    settle(|| text(&source.buffer).contains("plus(3, 4)"));
+    assert_eq!(source.view.extra_count(), 2, "the rename keeps them");
+    let after = text(&source.buffer);
+    let second_plus = after.match_indices("plus").nth(1).unwrap().0;
+    let after_plus = after[..second_plus].chars().count() + 4;
+    let heads: Vec<usize> = source
+        .view
+        .cursor_set()
+        .selections()
+        .iter()
+        .map(|selection| selection.head)
+        .collect();
+    assert!(
+        heads.contains(&after_plus),
+        "the cursor inside `add` moved after `plus` ({heads:?}, {after_plus})"
+    );
+
+    // The rename may have made lib.rs current; switch back to main.rs's
+    // own tab (opening the path again could load the unsaved file afresh).
+    let index = ui.existing_view_for(&main).expect("main.rs is open");
+    ui.set_active(index);
+    settle(|| ui.current_path().as_deref() == Some(main.as_path()));
+    let source = tab(&ui, &main);
+    point(&source, "plus");
+    source.view.toggle_cursor_at(in_main);
+    assert_eq!(source.view.extra_count(), 1);
+    assert_eq!(ui.current_path().as_deref(), Some(main.as_path()));
+    command(&ui, "editor.format");
+    await_reply(&ui);
+    assert_eq!(source.view.extra_count(), 0, "formatting collapses");
+    clean(&ui, &project);
+}
