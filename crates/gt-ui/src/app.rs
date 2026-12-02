@@ -249,12 +249,21 @@ impl State {
         match &event {
             ServerEvent::ApplyEdit(_) => unreachable!(),
             ServerEvent::Started {
-                name, command, key, ..
-            } => crate::log!(
-                "lsp",
-                "{name} starting: {command} (root {})",
-                key.root.display()
-            ),
+                name,
+                command,
+                key,
+                startup_note,
+                ..
+            } => {
+                crate::log!(
+                    "lsp",
+                    "{name} starting: {command} (root {})",
+                    key.root.display()
+                );
+                if let Some(note) = startup_note {
+                    crate::log!("lsp", "{note}");
+                }
+            }
             ServerEvent::Ready {
                 name,
                 sync,
@@ -2242,6 +2251,8 @@ impl State {
                 }
             }
             "view.problems"
+            | "view.outline"
+            | "outline.jump"
             | "lsp.next-diagnostic"
             | "lsp.previous-diagnostic"
             | "lsp.restart"
@@ -2253,6 +2264,12 @@ impl State {
                 };
                 match invocation.name() {
                     "view.problems" => window.show_problems(),
+                    "view.outline" => window.show_outline(),
+                    "outline.jump" => {
+                        if let Some(ArgValue::Number(row)) = invocation.get("row") {
+                            window.activate_outline_row(*row as u32);
+                        }
+                    }
                     "lsp.next-diagnostic" => window.next_diagnostic(true),
                     "lsp.previous-diagnostic" => window.next_diagnostic(false),
                     "lsp.restart" => window.restart_lsp(),

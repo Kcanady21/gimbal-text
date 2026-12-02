@@ -134,18 +134,18 @@ impl EditorWindow {
         tab.view.add_controller(click);
     }
 
-    fn code_request(
+    pub(super) fn code_request(
         self: &Rc<Self>,
         client: ClientId,
         method: &str,
         params: Value,
         limit: Duration,
         reply: Reply,
-    ) {
+    ) -> Option<i64> {
         let id = self.state.lsp.borrow_mut().request(client, method, params);
         let Some(id) = id else {
             reply(self, None);
-            return;
+            return None;
         };
         let weak = Rc::downgrade(self);
         let deadline = Instant::now() + limit;
@@ -166,6 +166,14 @@ impl EditorWindow {
                 reply,
             },
         );
+        Some(id)
+    }
+
+    pub(super) fn cancel_code_request(&self, id: i64) {
+        if let Some(request) = self.code.pending.borrow_mut().remove(&id) {
+            request.timer.remove();
+            self.state.lsp.borrow().cancel_request(request.client, id);
+        }
     }
 
     pub(super) fn code_response(
@@ -551,7 +559,7 @@ impl EditorWindow {
         for (path, edit) in files {
             let identity = std::fs::canonicalize(&path)
                 .map_err(|_| format!("Could not open {} for editing", path.display()))?;
-            if !identity.is_file() || paths::is_generated(&identity) {
+            if !identity.is_file() || paths::is_generated(&path) || paths::is_generated(&identity) {
                 return Err(format!("This file cannot be edited: {}", path.display()));
             }
             if !identities.insert(identity.clone()) {
@@ -741,6 +749,18 @@ impl EditorWindow {
     pub(crate) fn jump_search_match(self: &Rc<Self>, path: &Path, line: u32, start: u32, end: u32) {
         let point = (line.saturating_sub(1), start);
         self.jump(path, Jump::Place(point, (point.0, end)), true);
+    }
+
+    pub(super) fn jump_outline(&self, tab: &Tab, range: Range) {
+        let path = tab.path.borrow().clone();
+        let Some(path) = path else {
+            return;
+        };
+        let generation = self.code.jump_generation.get().wrapping_add(1);
+        self.code.jump_generation.set(generation);
+        let origin = current_place(tab);
+        self.finish_jump(tab, &path, Jump::Protocol(range), origin, true);
+        tab.view.grab_focus();
     }
 
     pub(crate) fn jump_target(self: &Rc<Self>, target: Target) {

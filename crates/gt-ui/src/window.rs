@@ -50,6 +50,7 @@ use gt_core::workspace::{self, FocusDir, TabId};
 use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
 mod code_actions;
+mod outline;
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -697,6 +698,7 @@ pub struct EditorWindow {
     signature_index: Cell<usize>,
     signature_tab: RefCell<Option<Weak<Tab>>>,
     code: code_actions::CodeActions,
+    outline: outline::OutlineState,
 }
 
 impl EditorWindow {
@@ -890,6 +892,7 @@ impl EditorWindow {
             signature_index: Cell::new(0),
             signature_tab: RefCell::new(None),
             code: code_actions::CodeActions::default(),
+            outline: outline::OutlineState::default(),
         });
         // `destroy` runs after the window can no longer be closed and before
         // its GObject goes away. `close-request` is the reliable moment to ask
@@ -1490,6 +1493,7 @@ impl EditorWindow {
         let collapsed = !self.sidebar_collapsed.get();
         self.sidebar_collapsed.set(collapsed);
         self.state.set_sidebar_visible(!collapsed);
+        self.outline_sync();
         crate::log!(
             "sidebar",
             "{}",
@@ -2781,6 +2785,7 @@ impl EditorWindow {
             }
             self.header.refresh(self);
             self.update_status();
+            self.outline_sync();
             preview.grab_focus();
         }
     }
@@ -3904,6 +3909,9 @@ impl EditorWindow {
         for tab in self.tabs.borrow().iter() {
             self.style_tab(tab);
         }
+        self.sidebar
+            .outline_page
+            .set_accent(self.state.look.diagnostic_palette().2.to_hex());
         self.preview_style_changed();
     }
 
@@ -4533,6 +4541,13 @@ impl EditorWindow {
     fn wire_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
         self.install_completion(tab);
         let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        tab.view.connect_editable_notify(move |_| {
+            if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                ui.apply_word_completion(&tab);
+            }
+        });
+        let weak = Rc::downgrade(self);
         tab.buffer.connect_modified_changed(move |buffer| {
             if let Some(ui) = weak.upgrade() {
                 ui.tab_changed(buffer.is_modified());
@@ -4540,9 +4555,16 @@ impl EditorWindow {
         });
 
         let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
         tab.buffer.connect_cursor_position_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.update_status();
+                if weak_tab
+                    .upgrade()
+                    .is_some_and(|tab| ui.current_tab().is_some_and(|current| current.id == tab.id))
+                {
+                    ui.outline_schedule_follow();
+                }
                 ui.state.schedule_session_save();
             }
         });
@@ -4561,10 +4583,14 @@ impl EditorWindow {
         // the pre-edit positions LSP ranges use.
         if !tab.doc.lsp.borrow().wired {
             tab.doc.lsp.borrow_mut().wired = true;
+            let weak = Rc::downgrade(self);
             let weak_doc = Rc::downgrade(&tab.doc);
             tab.buffer.connect_changed(move |_| {
                 if let Some(doc) = weak_doc.upgrade() {
                     doc.revision.set(doc.revision.get().wrapping_add(1));
+                    if let Some(ui) = weak.upgrade() {
+                        ui.outline_edited(&doc);
+                    }
                 }
             });
             let weak = Rc::downgrade(self);
@@ -5725,6 +5751,7 @@ impl EditorWindow {
         }
         let path = self.current_path();
         self.sidebar.highlight_path(path.as_deref());
+        self.outline_sync();
         self.state.schedule_session_save();
     }
 
@@ -6328,7 +6355,7 @@ impl EditorWindow {
     }
 
     fn completion_available(&self, tab: &Tab) -> bool {
-        if self.state.config().word_completion {
+        if tab.view.is_editable() && self.state.config().word_completion {
             return true;
         }
         let lsp = tab.lsp.borrow();
@@ -6486,7 +6513,9 @@ impl EditorWindow {
             tab.view.completion().block_interactive();
             tab.completion_blocked.set(true);
         }
-        let wanted = self.state.config().word_completion;
+        // The built-in word provider writes directly to the buffer on
+        // activation. Generated files can still browse LSP suggestions.
+        let wanted = tab.view.is_editable() && self.state.config().word_completion;
         let current = tab.words_provider.borrow().clone();
         if wanted && current.is_none() {
             let words = sourceview5::CompletionWords::new(Some("Words"));
@@ -6682,6 +6711,9 @@ impl EditorWindow {
         item: &CompletionItem,
         default: Range,
     ) {
+        if tab.generated.get() || !tab.view.is_editable() {
+            return;
+        }
         let edits = requests::item_edits(item, default);
         crate::log!(
             "completion",
@@ -7289,6 +7321,11 @@ impl EditorWindow {
     /// Resolve this document's server, start it if needed, and record the key.
     /// Called after a load and whenever the project or a setting changes.
     fn attach_lsp(self: &Rc<Self>, doc: &Rc<Document>) {
+        self.attach_lsp_document(doc);
+        self.outline_sync();
+    }
+
+    fn attach_lsp_document(self: &Rc<Self>, doc: &Rc<Document>) {
         let Some(path) = doc.path() else {
             return;
         };
@@ -7322,6 +7359,7 @@ impl EditorWindow {
             key: key.clone(),
             command: resolved.command,
             settings: resolved.settings,
+            startup_note: resolved.startup_note,
         };
         let client = self.state.lsp.borrow_mut().ensure(spec);
         let (state, name, negotiated) = {
@@ -7726,10 +7764,20 @@ impl EditorWindow {
             | ServerEvent::ApplyEdit(_) => {}
         }
         self.update_status();
+        if matches!(
+            event,
+            ServerEvent::Ready { .. }
+                | ServerEvent::Started { .. }
+                | ServerEvent::Crashed { .. }
+                | ServerEvent::Stopped { .. }
+                | ServerEvent::Failed { .. }
+        ) {
+            self.outline_sync();
+        }
     }
 
     /// A language's servers were stopped by `lsp.stop` or its Settings switch.
-    pub fn lsp_language_stopped(&self, language: &str) {
+    pub fn lsp_language_stopped(self: &Rc<Self>, language: &str) {
         for doc in self.unique_documents() {
             let current = doc
                 .language
@@ -7743,6 +7791,7 @@ impl EditorWindow {
             }
         }
         self.update_status();
+        self.outline_sync();
         self.sidebar.refresh_problems();
     }
 
@@ -7794,7 +7843,19 @@ impl EditorWindow {
             lsp.open = false;
         }
         self.update_status();
+        self.outline_sync();
         self.sidebar.refresh_problems();
+    }
+
+    pub(crate) fn sidebar_outline(&self) -> &crate::outline_page::OutlinePage {
+        &self.sidebar.outline_page
+    }
+
+    pub(crate) fn show_outline(self: &Rc<Self>) {
+        if self.sidebar_collapsed.get() {
+            self.toggle_sidebar(true);
+        }
+        self.sidebar.show_outline();
     }
 
     /// `view.problems`: expand the sidebar and show its Problems page.
@@ -7908,6 +7969,7 @@ impl EditorWindow {
     }
 
     fn close_all_lsp_documents(self: &Rc<Self>) {
+        self.outline_cancel();
         for doc in self.unique_documents() {
             self.close_lsp_document(&doc);
         }

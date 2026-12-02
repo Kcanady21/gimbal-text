@@ -701,6 +701,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "view.outline",
+        summary: "Show the Outline sidebar page.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "outline.jump",
+        summary: "Jump to a row in the Outline sidebar page.",
+        args: &[ArgSpec {
+            name: "row",
+            kind: TEXT_INDEX,
+            required: true,
+        }],
+    },
+    CommandSpec {
         name: "view.problems",
         summary: "Show the Problems sidebar page.",
         args: &[],

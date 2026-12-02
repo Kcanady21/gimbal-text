@@ -4,6 +4,7 @@
 pub mod client;
 pub mod features;
 pub mod frame;
+mod nixd;
 pub mod position;
 pub mod requests;
 pub mod servers;

@@ -10,6 +10,7 @@ mod header;
 mod hover;
 mod log;
 mod look;
+mod outline_page;
 mod platform;
 mod preview;
 mod quick_open;
@@ -27,6 +28,7 @@ mod window;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -86,11 +88,33 @@ fn open(application: &adw::Application, files: &[gio::File], _hint: &str) {
             column: None,
         })
         .collect();
-    if targets.is_empty() {
+    let (folder, targets) = split_open_targets(targets, |path| path.is_dir());
+    if folder.is_none() && targets.is_empty() {
         state.show_window();
     } else {
-        state.open_files(&targets, false);
+        state.open_with_project(&targets, folder, false);
     }
+}
+
+/// A folder sent by `Open` becomes the window's project, as it does on the
+/// command line; the remaining files become tabs, and later folders are
+/// ignored like later command-line folders.
+fn split_open_targets(
+    targets: Vec<OpenRequest>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> (Option<PathBuf>, Vec<OpenRequest>) {
+    let mut folder = None;
+    let mut files = Vec::new();
+    for target in targets {
+        if is_dir(&target.path) {
+            if folder.is_none() {
+                folder = Some(target.path);
+            }
+        } else {
+            files.push(target);
+        }
+    }
+    (folder, files)
 }
 
 /// A launch, local or forwarded by GApplication to the running instance.
@@ -221,7 +245,7 @@ fn resolve_path(path: std::path::PathBuf, cwd: Option<&std::path::Path>) -> std:
 
 #[cfg(test)]
 mod tests {
-    use super::{from_uri_argument, resolve_against};
+    use super::{from_uri_argument, resolve_against, split_open_targets};
     use gt_core::cli::OpenRequest;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
@@ -289,5 +313,36 @@ mod tests {
         assert_eq!(absolute, Path::new("/work"));
         let nowhere = super::resolve_path(PathBuf::from("work"), None);
         assert!(nowhere.is_relative());
+    }
+
+    #[test]
+    fn open_makes_the_first_folder_the_project_and_the_rest_tabs() {
+        let is_dir = |path: &Path| path == Path::new("/work") || path == Path::new("/other");
+        let (folder, files) = split_open_targets(
+            vec![
+                request("/work/a.txt", None),
+                request("/work", None),
+                request("/work/b.txt", Some(4)),
+                request("/other", None),
+            ],
+            is_dir,
+        );
+        assert_eq!(folder, Some(PathBuf::from("/work")));
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("/work/a.txt"), Path::new("/work/b.txt")]
+        );
+        assert_eq!(files[1].line, Some(4));
+
+        let (folder, files) = split_open_targets(vec![request("/work", None)], is_dir);
+        assert_eq!(folder, Some(PathBuf::from("/work")));
+        assert!(files.is_empty());
+
+        let (folder, files) = split_open_targets(vec![request("/work/a.txt", None)], is_dir);
+        assert!(folder.is_none());
+        assert_eq!(files.len(), 1);
     }
 }

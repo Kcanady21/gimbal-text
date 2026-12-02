@@ -52,6 +52,7 @@ pub struct ServerSpec {
     pub key: ServerKey,
     pub command: Vec<String>,
     pub settings: Option<Value>,
+    pub startup_note: Option<String>,
 }
 
 impl ServerSpec {
@@ -118,6 +119,7 @@ pub enum ServerEvent {
         key: ServerKey,
         name: String,
         command: String,
+        startup_note: Option<String>,
     },
     Ready {
         client: ClientId,
@@ -600,6 +602,7 @@ fn supervise(
             key: key.clone(),
             name: name.clone(),
             command: spec.command.join(" "),
+            startup_note: spec.startup_note.clone(),
         });
         let initialize = initialize_message(&spec);
         let _ = outgoing.try_send(frame::encode(&initialize));
@@ -868,11 +871,15 @@ fn handle_incoming(
                         .and_then(Value::as_array)
                         .map(Vec::len)
                         .unwrap_or(0);
-                    Value::Array(
-                        (0..count)
-                            .map(|_| settings.cloned().unwrap_or(Value::Null))
-                            .collect(),
-                    )
+                    // nixd asks for its section and expects an object even
+                    // when the editor has no settings to supply.
+                    let default =
+                        if key.language == "nix" && matches!(name, "nixd" | "nixd-unwrapped") {
+                            json!({})
+                        } else {
+                            Value::Null
+                        };
+                    Value::Array(vec![settings.cloned().unwrap_or(default); count])
                 }
                 // The M3a client creates no work-done progress and registers no
                 // dynamic capability; acknowledging is the honest answer.
@@ -1051,6 +1058,10 @@ fn initialize_message(spec: &ServerSpec) -> String {
                     "dynamicRegistration": false,
                     "contentFormat": ["markdown", "plaintext"],
                 },
+                "documentSymbol": {
+                    "hierarchicalDocumentSymbolSupport": true,
+                    "symbolKind": { "valueSet": (1..=26).collect::<Vec<_>>() },
+                },
                 "definition": { "linkSupport": true },
                 "references": {},
                 "rename": { "prepareSupport": true },
@@ -1152,6 +1163,7 @@ mod tests {
             },
             command: vec!["rust-analyzer".to_string()],
             settings: Some(serde_json::json!({ "check": true })),
+            startup_note: None,
         }
     }
 
@@ -1161,6 +1173,14 @@ mod tests {
         let capabilities = &message["params"]["capabilities"];
         let text = &capabilities["textDocument"];
         assert_eq!(text["definition"]["linkSupport"], true);
+        assert_eq!(
+            text["documentSymbol"]["hierarchicalDocumentSymbolSupport"],
+            true
+        );
+        assert_eq!(
+            text["documentSymbol"]["symbolKind"]["valueSet"],
+            json!((1..=26).collect::<Vec<_>>())
+        );
         assert_eq!(text["rename"]["prepareSupport"], true);
         for key in ["references", "formatting", "rangeFormatting"] {
             assert!(text[key].is_object());

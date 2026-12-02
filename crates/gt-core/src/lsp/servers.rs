@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
-use crate::config::{Config, LspOverride};
+use crate::config::Config;
+
+use super::nixd;
 
 /// One language's built-in server choices, in preference order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +176,7 @@ pub struct ResolvedServer {
     pub root: PathBuf,
     pub command: Vec<String>,
     pub settings: Option<Json>,
+    pub startup_note: Option<String>,
 }
 
 impl ResolvedServer {
@@ -196,25 +199,44 @@ pub fn resolve(
         return None;
     }
     let command = command_for(language, config, path_env)?;
-    let settings = settings_for(language, over);
+    let overrides = over.and_then(|over| over.settings.as_ref());
+    let (settings, startup_note) = if language == "nix"
+        && matches!(
+            super::server_name(&command).as_str(),
+            "nixd" | "nixd-unwrapped"
+        ) {
+        let flake = nixd::find_flake(project).filter(|folder| folder.to_str().is_some());
+        let hostname = nixd::hostname();
+        let nixfmt = program_on_path("nixfmt", path_env);
+        let settings = nixd::settings(flake.as_deref(), &hostname, nixfmt, overrides);
+        let selection = flake.as_ref().map_or_else(
+            || "no system flake, using nixd defaults".to_owned(),
+            |flake| {
+                format!(
+                    "flake {}, configuration by hostname {hostname:?} (first by name if missing)",
+                    flake.display()
+                )
+            },
+        );
+        let formatting = settings
+            .as_ref()
+            .and_then(|settings| settings.pointer("/formatting/command"));
+        let note = format!(
+            "nixd settings: {selection}, user overrides {}, formatting command {}",
+            overrides.is_some(),
+            formatting.map_or_else(|| "unset".to_owned(), ToString::to_string)
+        );
+        (settings, Some(note))
+    } else {
+        (overrides.cloned(), None)
+    };
     Some(ResolvedServer {
         language: language.to_string(),
         root: root_for(path, project, language),
         command,
         settings,
+        startup_note,
     })
-}
-
-/// The config's settings, else the built-in defaults. Nix's defaults are a
-/// placeholder in M3a: M3d fills in Gimbal OS's `/etc/gimbal` flake options.
-fn settings_for(language: &str, over: Option<&LspOverride>) -> Option<Json> {
-    if let Some(settings) = over.and_then(|over| over.settings.clone()) {
-        return Some(settings);
-    }
-    // `nixd`: M3d supplies the options expression for Gimbal OS. Do not guess
-    // the `nixd` `nixpkgs.expr`/`options` values here.
-    let _ = language;
-    None
 }
 
 #[cfg(test)]
@@ -223,6 +245,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::config::LspOverride;
 
     fn config_with(language: &str, over: LspOverride) -> Config {
         let mut config = Config::default();
@@ -231,11 +254,17 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let path =
+        let base =
             std::env::temp_dir().join(format!("gimbal-text-lsp-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
+        for attempt in 0.. {
+            let path = base.with_extension(attempt.to_string());
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(code) if code.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(code) => panic!("{code}"),
+            }
+        }
+        unreachable!("unbounded scratch sequence")
     }
 
     fn make_executable(path: &Path) {

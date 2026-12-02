@@ -29,7 +29,7 @@ const ATTRIBUTES: &str =
     "standard::name,standard::display-name,standard::type,standard::content-type";
 
 /// Which page the sidebar shows. Files is the project tree; Search is find in
-/// files; Outline is M3d's placeholder; Problems is diagnostics.
+/// files; Outline is document symbols; Problems is diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Files,
@@ -132,7 +132,7 @@ pub struct Sidebar {
     empty: gtk::Box,
     tree_page: gtk::Box,
     search_page: gtk::Box,
-    outline_page: gtk::Box,
+    pub(crate) outline_page: Rc<crate::outline_page::OutlinePage>,
     problems_page: gtk::Box,
     list: gtk::ListView,
     selection: gtk::SingleSelection,
@@ -482,18 +482,8 @@ impl Sidebar {
         search_page.append(&search_pages);
         pages.add_named(&search_page, Some("search"));
 
-        // ----- Outline page (M3d fills it in) -----
-        let outline_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        outline_page.add_css_class("gl-outline-page");
-        outline_page.set_vexpand(true);
-        let outline_empty = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        outline_empty.add_css_class("gl-tree-empty");
-        let outline_label = gtk::Label::new(Some("Symbols arrive with M3d."));
-        outline_label.set_xalign(0.0);
-        outline_label.set_wrap(true);
-        outline_empty.append(&outline_label);
-        outline_page.append(&outline_empty);
-        pages.add_named(&outline_page, Some("outline"));
+        let outline_page = crate::outline_page::OutlinePage::new();
+        pages.add_named(&outline_page.root, Some("outline"));
 
         // ----- Problems page -----
         let problems_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -728,6 +718,24 @@ impl Sidebar {
             glib::Propagation::Proceed
         });
         self.search_list.add_controller(key);
+        let weak_ui = Rc::downgrade(ui);
+        self.outline_page.filter.connect_search_changed(move |_| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.sidebar_outline().refilter();
+                ui.outline_schedule_follow();
+            }
+        });
+        let weak_ui = Rc::downgrade(ui);
+        self.outline_page.list.connect_activate(move |_, position| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.state().dispatch(
+                    Caller::Ui,
+                    Invocation::new("outline.jump").arg("row", i64::from(position)),
+                );
+            }
+        });
+        self.outline_page
+            .set_accent(ui.state().look.diagnostic_palette().2.to_hex());
         self.wire_search();
         self.install_keys();
     }
@@ -902,6 +910,7 @@ impl Sidebar {
         self.host
             .set_width_request(sidebar_layout::strip_width(scale));
         self.empty.set_margin_top(scaled(GAP_M, scale));
+        self.outline_page.set_scale(scale);
         // The static minimum until the next layout measures the pages. Keep a
         // measured minimum that is already larger; the next measurement
         // replaces it with the value for this scale.
@@ -1012,7 +1021,10 @@ impl Sidebar {
         let title_min = title_min.max(switch_min);
         let (files_min, _, _, _) = self.tree_page.measure(gtk::Orientation::Horizontal, -1);
         let (search_min, _, _, _) = self.search_page.measure(gtk::Orientation::Horizontal, -1);
-        let (outline_min, _, _, _) = self.outline_page.measure(gtk::Orientation::Horizontal, -1);
+        let (outline_min, _, _, _) = self
+            .outline_page
+            .root
+            .measure(gtk::Orientation::Horizontal, -1);
         let (problems_min, _, _, _) = self.problems_page.measure(gtk::Orientation::Horizontal, -1);
         let (replace_min, _, _, _) = self
             .search_replace_row
@@ -1068,7 +1080,7 @@ impl Sidebar {
         for (name, page) in [
             ("files", &self.tree_page),
             ("search", &self.search_page),
-            ("outline", &self.outline_page),
+            ("outline", &self.outline_page.root),
             ("problems", &self.problems_page),
         ] {
             let (minimum, natural, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
@@ -1220,6 +1232,9 @@ impl Sidebar {
         if page == Page::Problems {
             self.refresh_problems();
         }
+        if let Some(ui) = self.ui.borrow().upgrade() {
+            ui.outline_sync();
+        }
         crate::log!(
             "sidebar",
             "page {}",
@@ -1230,6 +1245,14 @@ impl Sidebar {
                 Page::Problems => "problems",
             }
         );
+    }
+
+    pub(crate) fn show_outline(self: &Rc<Self>) {
+        self.set_page(Page::Outline);
+    }
+
+    pub(crate) fn showing_outline(&self) -> bool {
+        self.page.get() == Page::Outline
     }
 
     /// The `view.problems` entry point.

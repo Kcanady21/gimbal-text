@@ -32,6 +32,7 @@ fn spec(root: &Path, extra: &[&str]) -> ServerSpec {
         },
         command,
         settings: Some(serde_json::json!({ "fake": true })),
+        startup_note: None,
     }
 }
 

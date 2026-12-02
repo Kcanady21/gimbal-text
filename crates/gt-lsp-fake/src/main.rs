@@ -26,6 +26,7 @@ const CAPABILITIES: &str = r#"{
     "triggerCharacters": [".", ":", "("]
   },
   "hoverProvider": true,
+  "documentSymbolProvider": true,
   "definitionProvider": true,
   "referencesProvider": true,
   "renameProvider": { "prepareProvider": true },
@@ -45,6 +46,9 @@ struct Doc {
 struct Options {
     crash_after: Option<u32>,
     full_sync: bool,
+    flat_symbols: bool,
+    no_symbols: bool,
+    symbol_delay_ms: Option<u64>,
     log: Option<File>,
 }
 
@@ -52,6 +56,9 @@ fn main() {
     let mut options = Options {
         crash_after: None,
         full_sync: false,
+        flat_symbols: false,
+        no_symbols: false,
+        symbol_delay_ms: None,
         log: None,
     };
     let mut args = std::env::args().skip(1);
@@ -61,6 +68,11 @@ fn main() {
                 options.crash_after = args.next().and_then(|value| value.parse().ok());
             }
             "--full-sync" => options.full_sync = true,
+            "--flat-symbols" => options.flat_symbols = true,
+            "--no-symbols" => options.no_symbols = true,
+            "--delay-first-symbols" => {
+                options.symbol_delay_ms = args.next().and_then(|value| value.parse().ok());
+            }
             "--log" => {
                 if let Some(path) = args.next() {
                     options.log = OpenOptions::new().create(true).append(true).open(path).ok();
@@ -97,6 +109,9 @@ fn main() {
                     let mut capabilities = capabilities;
                     if options.full_sync {
                         capabilities["textDocumentSync"]["change"] = json!(1);
+                    }
+                    if options.no_symbols {
+                        capabilities["documentSymbolProvider"] = json!(false);
                     }
                     reply(
                         &mut output,
@@ -217,6 +232,13 @@ fn main() {
                         &format!("fake: signature help at {line}:{character}, parameter {active}"),
                     );
                     reply(&mut output, &mut options, id, help);
+                }
+                "textDocument/documentSymbol" => {
+                    if let Some(delay) = options.symbol_delay_ms.take() {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    let result = document_symbols(&params, &docs, options.flat_symbols);
+                    reply(&mut output, &mut options, id, result);
                 }
                 "textDocument/definition" => {
                     let uri = text_of(&params["textDocument"], "uri");
@@ -655,6 +677,62 @@ fn word_range(docs: &HashMap<String, Doc>, params: &Value, line: u32, character:
         "start": { "line": line, "character": text[..start].encode_utf16().count() },
         "end": { "line": line, "character": text[..cursor.min(text.len())].encode_utf16().count() },
     })
+}
+
+fn document_symbols(params: &Value, docs: &HashMap<String, Doc>, flat: bool) -> Value {
+    let uri = text_of(&params["textDocument"], "uri");
+    let Some(doc) = docs.get(uri) else {
+        return Value::Null;
+    };
+    let lines: Vec<_> = doc.text.split('\n').collect();
+    let last_line = lines.len() - 1;
+    let end = json!({"line": last_line, "character": lines[last_line].encode_utf16().count()});
+    let start = json!({"line": 0, "character": 0});
+    let whole = json!({"start": start, "end": end});
+    let top_name = "Server outline";
+    let root_name = json!({"start": start, "end": {
+        "line": 0, "character": lines[0].encode_utf16().count()
+    }});
+    let starts: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.strip_prefix("## ").map(|heading| (index, heading)))
+        .collect();
+    let children: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .map(|(index, &(line, heading))| {
+            let selection = json!({
+                "start": {"line": line, "character": 3},
+                "end": {"line": line, "character": lines[line].encode_utf16().count()}
+            });
+            let end = starts.get(index + 1).map_or_else(
+                || end.clone(),
+                |&(next, _)| json!({"line": next, "character": 0}),
+            );
+            if flat {
+                json!({
+                    "name": heading, "kind": 12, "containerName": top_name,
+                    "location": {"uri": uri, "range": selection}
+                })
+            } else {
+                let range = json!({"start": {"line": line, "character": 0}, "end": end});
+                json!({
+                    "name": heading, "detail": "fake detail", "kind": 12,
+                    "range": range, "selectionRange": selection
+                })
+            }
+        })
+        .collect();
+    if flat {
+        let parent = json!({"name": top_name, "kind": 2, "location": {"uri": uri, "range": whole}});
+        json!(std::iter::once(parent).chain(children).collect::<Vec<_>>())
+    } else {
+        json!([{
+            "name": top_name, "kind": 2,
+            "range": whole, "selectionRange": root_name, "children": children
+        }])
+    }
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {

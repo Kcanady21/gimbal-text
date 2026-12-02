@@ -24,6 +24,7 @@ pub struct ServerFeatures {
     pub signature_triggers: Vec<String>,
     /// `signatureHelpProvider.retriggerCharacters`.
     pub signature_retriggers: Vec<String>,
+    pub document_symbol: bool,
     pub definition: bool,
     pub references: bool,
     pub rename: bool,
@@ -57,6 +58,7 @@ impl ServerFeatures {
             signature_retriggers: signature
                 .and_then(|options| options.retrigger_characters.clone())
                 .unwrap_or_default(),
+            document_symbol: enabled(&capabilities.document_symbol_provider),
             definition: enabled(&capabilities.definition_provider),
             references: enabled(&capabilities.references_provider),
             rename: enabled(&capabilities.rename_provider),

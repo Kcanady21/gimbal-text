@@ -229,6 +229,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("view.show-whitespace", "Show whitespace"),
     ("view.word-wrap", "Cycle word wrap"),
     ("view.goto-line", "Go to a line"),
+    ("view.outline", "Show Outline"),
     ("view.problems", "Show Problems"),
     ("editor.complete", "Complete at the cursor"),
     ("editor.signature-help", "Show the call's signature"),

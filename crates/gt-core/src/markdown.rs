@@ -34,6 +34,13 @@ impl PageTheme {
     }
 }
 
+pub(crate) fn parser_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+}
+
 /// Render Markdown into a full HTML page. `base_dir` is the document's folder:
 /// relative images and links resolve against it, and images may not escape it.
 pub fn render(text: &str, base_dir: &Path, theme: &PageTheme) -> String {
@@ -51,12 +58,10 @@ pub fn render_with(
     theme: &PageTheme,
     highlight: &dyn Fn(&str, Option<&str>) -> Option<String>,
 ) -> String {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES;
     let offset_events: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(text, options).into_offset_iter().collect();
+        Parser::new_ext(text, parser_options())
+            .into_offset_iter()
+            .collect();
     let lines = LineIndex::new(text);
     let headings = heading_slugs(&offset_events);
 
@@ -159,11 +164,7 @@ pub fn render_with(
 /// The image URLs the page will refuse to load because they are remote. The
 /// preview logs each one, so a live run can show the block happened.
 pub fn remote_images(text: &str) -> Vec<String> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES;
-    Parser::new_ext(text, options)
+    Parser::new_ext(text, parser_options())
         .filter_map(|event| match event {
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let url = dest_url.to_string();
