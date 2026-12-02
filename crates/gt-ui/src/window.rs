@@ -52,6 +52,8 @@ use gt_core::workspace::{self, FocusDir, TabId};
 use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
 mod code_actions;
+#[cfg(test)]
+mod cursor_tests;
 mod outline;
 
 #[cfg(debug_assertions)]
@@ -4043,6 +4045,42 @@ impl EditorWindow {
         tab.view.add_cursor_line(down);
     }
 
+    /// The current tab, unless Vim mode owns the keyboard (M4 default: no
+    /// multiple cursors in Vim mode).
+    fn cursor_tab(&self, what: &str) -> Option<Rc<Tab>> {
+        let Some(tab) = self.current_tab() else {
+            crate::log!("cursors", "no editor for {what}");
+            return None;
+        };
+        if self.state.config().vim_mode || tab.vim.borrow().is_some() {
+            crate::log!("cursors", "Vim mode is on; no {what}");
+            return None;
+        }
+        Some(tab)
+    }
+
+    /// Ctrl+D (M4c).
+    pub fn add_next_match(&self) {
+        if let Some(tab) = self.cursor_tab("next match") {
+            tab.view.add_next_match();
+        }
+    }
+
+    /// Ctrl+Shift+L (M4c).
+    pub fn add_all_matches(&self) {
+        if let Some(tab) = self.cursor_tab("match cursors") {
+            tab.view.add_all_matches();
+        }
+    }
+
+    /// Ctrl+U (M4c). Removing is allowed in Vim mode too: there is nothing
+    /// to remove there, and it never adds.
+    pub fn remove_last_cursor(&self) {
+        if let Some(tab) = self.current_tab() {
+            tab.view.remove_last_cursor();
+        }
+    }
+
     /// Escape, `editor.collapse-cursors`, and the M4 undo default.
     pub fn collapse_cursors(&self) {
         let Some(tab) = self.current_tab() else {
@@ -4576,6 +4614,13 @@ impl EditorWindow {
                     gesture.current_button(),
                     modifier_names(state)
                 );
+                // M4c: a plain middle click now reaches the app (Mango moved
+                // its maximize to Ctrl+middle). GtkTextView pastes the primary
+                // selection at the click; with extras that is the click
+                // position only, so they collapse first.
+                if gesture.current_button() == gdk::BUTTON_MIDDLE {
+                    view.collapse_cursors();
+                }
             });
             view.add_controller(log);
         }
@@ -4726,6 +4771,15 @@ impl EditorWindow {
         tab.buffer.connect_modified_changed(move |buffer| {
             if let Some(ui) = weak.upgrade() {
                 ui.tab_changed(buffer.is_modified());
+            }
+        });
+
+        // M4c: the status bar's cursor count follows adds, removals, merges
+        // and collapses, which don't always move the primary.
+        let weak = Rc::downgrade(self);
+        tab.view.set_on_change(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_status();
             }
         });
 
@@ -6547,8 +6601,11 @@ impl EditorWindow {
         self.status_encoding.set_text(&tab.encoding_name());
         self.status_eol.set_text(tab.newline_ending().label());
         let (line, column) = tab.cursor_place();
-        self.status_cursor
-            .set_text(&format!("Ln {}, Col {}", line + 1, column + 1));
+        self.status_cursor.set_text(&cursor_status(
+            line + 1,
+            column + 1,
+            tab.view.cursor_count(),
+        ));
 
         let (errors, warnings) = self.problem_counts();
         self.status_problems
@@ -8709,6 +8766,16 @@ fn completion_popup_visible(completion: &sourceview5::Completion) -> bool {
     false
 }
 
+/// The status bar's position, with the cursor count once there are extras:
+/// `Ln 3, Col 5 · 4 cursors` (M4c).
+fn cursor_status(line: i32, column: i32, cursors: usize) -> String {
+    if cursors > 1 {
+        format!("Ln {line}, Col {column} · {cursors} cursors")
+    } else {
+        format!("Ln {line}, Col {column}")
+    }
+}
+
 /// The modifier part of a pointer log line, e.g. `<Shift><Alt>`.
 fn modifier_names(state: gdk::ModifierType) -> String {
     let mut names = String::new();
@@ -9019,7 +9086,7 @@ mod tests {
     }
 
     /// Open a scratch file and return its focused tab, with the text loaded.
-    fn open_cursor_scratch(
+    pub(super) fn open_cursor_scratch(
         ui: &Rc<EditorWindow>,
         project: &Path,
         name: &str,
@@ -9036,7 +9103,7 @@ mod tests {
         tab
     }
 
-    fn buffer_text(tab: &Tab) -> String {
+    pub(super) fn buffer_text(tab: &Tab) -> String {
         tab.buffer
             .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
             .to_string()
@@ -9240,7 +9307,55 @@ mod tests {
             println!(
                 "MEASURE cursors={count} type={typing:?} backspace={backspace:?} carets={draw:?}/frame"
             );
+
+            // M4c: every cursor moving, through the signal the keys emit.
+            let start = std::time::Instant::now();
+            tab.view
+                .emit_move_cursor(gtk::MovementStep::LogicalPositions, 1, false);
+            let right = start.elapsed();
+            let start = std::time::Instant::now();
+            tab.view
+                .emit_move_cursor(gtk::MovementStep::DisplayLines, 1, false);
+            let down = start.elapsed();
+            println!("MEASURE cursors={count} right={right:?} down={down:?}");
         }
+
+        // M4c culling: 1,000 extras spread over the whole file (every tenth
+        // line), the view at the top; only the visible ones are drawn.
+        tab.view.collapse_cursors();
+        tab.buffer.set_text(&text);
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+        let spread: Vec<usize> = line_starts
+            .iter()
+            .copied()
+            .skip(10)
+            .step_by(10)
+            .take(1_000)
+            .collect();
+        tab.view.set_test_cursors(&spread);
+        settle(|| true);
+        let draw = tab.view.draw_carets_for_test(100) / 100;
+        println!(
+            "MEASURE spread cursors={} carets={draw:?}/frame (culled)",
+            tab.view.extra_count() + 1
+        );
+
+        // M4c: Ctrl+Shift+L over 5,000 matches of a whole word.
+        tab.view.collapse_cursors();
+        let mut matches = String::new();
+        for index in 0..5_000 {
+            matches.push_str(&format!("let target = {index};\n"));
+        }
+        tab.buffer.set_text(&matches);
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(5));
+        let start = std::time::Instant::now();
+        let extras = tab.view.add_all_matches();
+        let all = start.elapsed();
+        println!(
+            "MEASURE add-all-matches cursors={} time={all:?}",
+            extras + 1
+        );
+        tab.view.collapse_cursors();
 
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);

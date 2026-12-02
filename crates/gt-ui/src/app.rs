@@ -2113,7 +2113,12 @@ impl State {
             }
             "view.word-wrap" => self.cycle_word_wrap(),
             "view.vim-mode" => self.toggle_vim_mode(),
-            "editor.add-cursor-above" | "editor.add-cursor-below" | "editor.collapse-cursors" => {
+            "editor.add-cursor-above"
+            | "editor.add-cursor-below"
+            | "editor.collapse-cursors"
+            | "editor.add-next-match"
+            | "editor.add-all-matches"
+            | "editor.remove-last-cursor" => {
                 let Some(window) = self.active_window() else {
                     crate::log!("cursors", "{caller}: no active window");
                     return;
@@ -2121,6 +2126,9 @@ impl State {
                 match invocation.name() {
                     "editor.add-cursor-above" => window.add_cursor_line(false),
                     "editor.add-cursor-below" => window.add_cursor_line(true),
+                    "editor.add-next-match" => window.add_next_match(),
+                    "editor.add-all-matches" => window.add_all_matches(),
+                    "editor.remove-last-cursor" => window.remove_last_cursor(),
                     _ => window.collapse_cursors(),
                 }
             }

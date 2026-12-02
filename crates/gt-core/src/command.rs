@@ -769,6 +769,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "editor.add-next-match",
+        summary: "Select the word at the cursor, then add a cursor at the next match.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.add-all-matches",
+        summary: "Add a cursor at every match of the selection.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.remove-last-cursor",
+        summary: "Remove the most recently added cursor.",
+        args: &[],
+    },
+    CommandSpec {
         name: "lsp.goto-definition",
         summary: "Go to the definition of the name at the cursor.",
         args: &[],

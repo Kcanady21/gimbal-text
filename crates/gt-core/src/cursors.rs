@@ -225,8 +225,6 @@ impl Modifiers {
 pub enum KeyAction {
     /// Let GtkTextView handle the key normally.
     Proceed,
-    /// A plain movement key with extras: drop them, then move the primary.
-    CollapseThenProceed,
     /// The primary has nothing to delete, so delete at the extras here.
     DeleteAtExtras(DeleteRequest),
 }
@@ -267,29 +265,9 @@ pub fn key_plan(
     at_start: bool,
     at_end: bool,
 ) -> KeyPlan {
-    let movement = matches!(
-        key,
-        Key::Up
-            | Key::Down
-            | Key::Left
-            | Key::Right
-            | Key::Home
-            | Key::End
-            | Key::PageUp
-            | Key::PageDown
-    );
-    if movement && modifiers.plain() {
-        return KeyPlan {
-            arm: false,
-            action: if has_extras {
-                KeyAction::CollapseThenProceed
-            } else {
-                KeyAction::Proceed
-            },
-            edit: None,
-        };
-    }
-
+    // Movement keys (M4c) never arm and never collapse here: GtkTextView
+    // turns them into `move-cursor`, and the view moves every cursor from
+    // that signal, so the step GTK chose is the step every cursor takes.
     match key {
         // A printable key, Return or an input-method commit. The commit is
         // still armed because the key that triggers it is one of these.
@@ -439,6 +417,16 @@ impl CursorSet {
         self.selections.len().saturating_sub(1)
     }
 
+    /// A set from a primary and any number of extras, merged once (M4c).
+    /// Adding them one by one sorts the whole set on every add, which is
+    /// quadratic at a thousand cursors.
+    pub fn with_extras(primary: Selection, extras: impl IntoIterator<Item = Selection>) -> Self {
+        let mut set = Self::new(primary);
+        set.selections.extend(extras);
+        set.normalize(primary);
+        set
+    }
+
     /// Replace the primary, keeping every extra. This is how a click, an
     /// arrow or GtkTextView's own edit enters the model. Overlaps merge.
     pub fn set_primary(&mut self, selection: Selection) {
@@ -513,6 +501,22 @@ impl CursorSet {
     /// selection in that direction, at the same display column, stopping at
     /// that line's end. The primary does not move.
     pub fn line_caret(&self, text: &str, tab_width: usize, down: bool) -> Option<Selection> {
+        self.line_caret_at(text, tab_width, down, None)
+            .map(|(selection, _)| selection)
+    }
+
+    /// [`Self::line_caret`] with a goal column (M4c). `goal` is the display
+    /// column the run of Shift+Alt+Up/Down started at; `None` takes the
+    /// outermost selection's own column. The column used is returned so the
+    /// caller can keep it for the next press, the way Up/Down keep theirs
+    /// across short lines.
+    pub fn line_caret_at(
+        &self,
+        text: &str,
+        tab_width: usize,
+        down: bool,
+        goal: Option<usize>,
+    ) -> Option<(Selection, usize)> {
         let chars: Vec<char> = text.chars().collect();
         let outer = if down {
             self.selections
@@ -538,9 +542,10 @@ impl CursorSet {
             line - 1
         };
         let (target_start, target_end) = line_range(&chars, target)?;
-        let column = display_column(&chars, line_start, origin.min(line_end), tab_width);
+        let column = goal
+            .unwrap_or_else(|| display_column(&chars, line_start, origin.min(line_end), tab_width));
         let offset = offset_at_column(&chars, target_start, target_end, column, tab_width);
-        Some(Selection::caret(offset))
+        Some((Selection::caret(offset), column))
     }
 
     /// Replace every selection by `text`.
@@ -614,7 +619,7 @@ impl CursorSet {
                 merged.push((selection, is_primary));
                 continue;
             };
-            if selection.start() <= current.end() {
+            if selections_conflict(*current, selection) {
                 let start = current.start().min(selection.start());
                 let end = current.end().max(selection.end());
                 let reversed = if *current_primary {
@@ -638,6 +643,17 @@ impl CursorSet {
             .unwrap_or(0);
         self.selections = merged.into_iter().map(|(selection, _)| selection).collect();
     }
+}
+
+/// Whether two selections are one cursor: they overlap, or they touch and
+/// at least one is a caret. Two selections that only touch (`0..2` and
+/// `2..4`, as Ctrl+Shift+L finds in `abab`) stay separate, as VS Code keeps
+/// them (M4c); a caret at a selection's edge, or two carets on one offset,
+/// merge.
+pub fn selections_conflict(a: Selection, b: Selection) -> bool {
+    let overlap = a.start() < b.end() && b.start() < a.end();
+    let touch = a.end() == b.start() || b.end() == a.start();
+    overlap || (touch && (a.is_empty() || b.is_empty()))
 }
 
 /// A plan of deletion ranges, overlapping ones merged, with no empty edits.
@@ -796,6 +812,143 @@ fn is_combining(character: char) -> bool {
         | 0x200d
         | 0xfe0e
         | 0xfe0f)
+}
+
+// ----- M4c: matches, copy and paste -----------------------------------------
+
+/// A character that belongs to a word for Ctrl+D: a letter, a digit or `_`,
+/// the identifier characters of most languages.
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// The word under or just before `offset`, as `[start, end)` character
+/// offsets. A caret right after a word picks that word, as VS Code's Ctrl+D
+/// does. `None` when neither side of the caret is a word character.
+pub fn word_at(text: &str, offset: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let offset = offset.min(chars.len());
+    let at = chars.get(offset).copied().is_some_and(is_word_char);
+    let before = offset > 0 && is_word_char(chars[offset - 1]);
+    if !at && !before {
+        return None;
+    }
+    let mut start = offset;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+/// Every occurrence of `needle` in `text`, left to right and not
+/// overlapping, as `[start, end)` character offsets. The match is
+/// case-sensitive. With `whole_word`, a match must not have a word character
+/// right before or right after it.
+pub fn find_matches(text: &str, needle: &str, whole_word: bool) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars = needle.chars().count();
+    let mut matches = Vec::new();
+    // Walk the byte matches once, counting characters as we go, so a long
+    // file costs one pass rather than one conversion per match.
+    let mut chars_so_far = 0;
+    let mut bytes_so_far = 0;
+    for (byte, _) in text.match_indices(needle) {
+        chars_so_far += text[bytes_so_far..byte].chars().count();
+        bytes_so_far = byte;
+        let start = chars_so_far;
+        if whole_word {
+            let before = text[..byte].chars().next_back().is_some_and(is_word_char);
+            let after = text[byte + needle.len()..]
+                .chars()
+                .next()
+                .is_some_and(is_word_char);
+            if before || after {
+                continue;
+            }
+        }
+        matches.push((start, start + needle_chars));
+    }
+    matches
+}
+
+/// Ctrl+D's next match: the first of `matches` that starts at or after
+/// `after` and overlaps none of `taken`, wrapping to the start of the file.
+/// `None` when every match is taken.
+pub fn next_match(
+    matches: &[(usize, usize)],
+    after: usize,
+    taken: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    // A taken caret (an empty range) blocks nothing; a taken selection blocks
+    // every match it overlaps.
+    let free = |range: &&(usize, usize)| {
+        !taken
+            .iter()
+            .any(|other| other.0 < other.1 && range.0 < other.1 && other.0 < range.1)
+    };
+    matches
+        .iter()
+        .filter(|range| range.0 >= after)
+        .find(free)
+        .or_else(|| matches.iter().find(free))
+        .copied()
+}
+
+/// What Copy puts on the clipboard with several cursors: every non-empty
+/// selection's text, in document order, joined by `\n`. `None` when no
+/// cursor has a selection, so the caller keeps GtkTextView's own copy.
+pub fn copy_text(text: &str, selections: &[Selection]) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ranges: Vec<(usize, usize)> = selections
+        .iter()
+        .filter(|selection| !selection.is_empty())
+        .map(|selection| {
+            (
+                selection.start().min(chars.len()),
+                selection.end().min(chars.len()),
+            )
+        })
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort();
+    Some(
+        ranges
+            .iter()
+            .map(|(start, end)| chars[*start..*end].iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// What Paste puts at each of `cursors` cursors, in document order. When
+/// the clipboard holds exactly one line per cursor (one trailing newline is
+/// ignored), each cursor gets its own line; otherwise every cursor gets the
+/// whole text. CRLF line ends split like LF.
+pub fn paste_pieces(clipboard: &str, cursors: usize) -> Vec<String> {
+    if cursors <= 1 {
+        return vec![clipboard.to_string(); cursors.max(1)];
+    }
+    let body = clipboard
+        .strip_suffix("\r\n")
+        .or_else(|| clipboard.strip_suffix('\n'))
+        .unwrap_or(clipboard);
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines.len() == cursors {
+        lines.into_iter().map(str::to_string).collect()
+    } else {
+        vec![clipboard.to_string(); cursors]
+    }
 }
 
 #[cfg(test)]
@@ -1087,21 +1240,36 @@ mod tests {
     }
 
     #[test]
-    fn plain_movement_collapses_only_when_extras_exist() {
-        let plan = key_plan(Key::Left, plain(), true, false, false, false);
-        assert_eq!(plan.action, KeyAction::CollapseThenProceed);
-        assert!(!plan.arm);
-        let plan = key_plan(Key::Left, plain(), false, false, false, false);
-        assert_eq!(plan.action, KeyAction::Proceed);
-        // Shift+Left selects at the primary and is not a collapse key.
+    fn movement_keys_never_arm_and_never_collapse() {
+        // M4c: every cursor moves from GtkTextView's `move-cursor`, so the
+        // key plan leaves movement alone, with or without extras.
         let shift = Modifiers {
             shift: true,
             ..Modifiers::default()
         };
-        assert_eq!(
-            key_plan(Key::Left, shift, true, false, false, false).action,
-            KeyAction::Proceed
-        );
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        for key in [
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ] {
+            for modifiers in [plain(), shift, control] {
+                for extras in [false, true] {
+                    let plan = key_plan(key, modifiers, extras, false, false, false);
+                    assert_eq!(plan.action, KeyAction::Proceed, "{key:?} {modifiers:?}");
+                    assert!(!plan.arm, "{key:?} {modifiers:?}");
+                    assert_eq!(plan.edit, None, "{key:?} {modifiers:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1182,5 +1350,148 @@ mod tests {
         // The last real line, past its end, is the line's end, which is the
         // buffer end when the file has no trailing newline.
         assert_eq!(nearest_offset(text, 1, 99, 4), end);
+    }
+
+    // ----- M4c ---------------------------------------------------------------
+
+    #[test]
+    fn with_extras_merges_like_adding_one_by_one() {
+        let extras = [
+            Selection::caret(9),
+            Selection::new(2, 4),
+            Selection::caret(9),
+            Selection::new(3, 6),
+            Selection::caret(0),
+        ];
+        let mut one_by_one = CursorSet::new(Selection::new(5, 7));
+        for extra in extras {
+            one_by_one.add(extra);
+        }
+        let at_once = CursorSet::with_extras(Selection::new(5, 7), extras);
+        assert_eq!(at_once, one_by_one);
+        assert_eq!(at_once.len(), 3, "0, 2..7 (swallowing the primary) and 9");
+        assert_eq!((at_once.primary().start(), at_once.primary().end()), (2, 7));
+    }
+
+    #[test]
+    fn adjacent_selections_stay_separate_but_a_touching_caret_merges() {
+        let mut set = CursorSet::new(Selection::new(0, 2));
+        set.add(Selection::new(2, 4));
+        assert_eq!(set.len(), 2, "abab: two matches of ab");
+        set.add(Selection::caret(4));
+        assert_eq!(set.len(), 2, "a caret at a selection's end merges into it");
+        set.add(Selection::caret(9));
+        set.add(Selection::caret(9));
+        assert_eq!(set.len(), 3, "two carets on one offset are one");
+        assert!(selections_conflict(
+            Selection::new(1, 3),
+            Selection::new(2, 5)
+        ));
+        assert!(selections_conflict(
+            Selection::caret(2),
+            Selection::new(1, 3)
+        ));
+        assert!(!selections_conflict(
+            Selection::caret(1),
+            Selection::caret(2)
+        ));
+    }
+
+    #[test]
+    fn shift_alt_down_keeps_the_first_column_across_a_short_line() {
+        // From 2:7 (column 6, 0-based) across a 4-character line, the next
+        // cursor lands at column 6 again, not at the short line's 4.
+        let text = "fn main() {\n    let a = 1;\n    \n    let b = 2;\n";
+        let line2 = 12;
+        let set = CursorSet::new(Selection::caret(line2 + 6));
+        let (short, column) = set.line_caret_at(text, 4, true, None).expect("line 3");
+        assert_eq!(column, 6);
+        assert_eq!(short.head, 27 + 4, "the short line's end");
+        let mut set = set;
+        set.add(short);
+        let (next, column) = set
+            .line_caret_at(text, 4, true, Some(column))
+            .expect("line 4");
+        assert_eq!(column, 6);
+        assert_eq!(next.head, 32 + 6, "column 6 on line 4, not 4");
+        // Without the goal the old behaviour stays: the short line's column.
+        let (plain, _) = set.line_caret_at(text, 4, true, None).expect("line 4");
+        assert_eq!(plain.head, 32 + 4);
+    }
+
+    #[test]
+    fn word_at_takes_the_word_under_or_just_before_the_caret() {
+        let text = "let foo_bar = 1;";
+        assert_eq!(word_at(text, 4), Some((4, 11)), "at the word's start");
+        assert_eq!(word_at(text, 7), Some((4, 11)), "inside");
+        assert_eq!(word_at(text, 11), Some((4, 11)), "right after it");
+        assert_eq!(word_at(text, 12), None, "between spaces and '='");
+        assert_eq!(word_at("été x", 1), Some((0, 3)), "letters beyond ASCII");
+        assert_eq!(word_at("", 0), None);
+    }
+
+    #[test]
+    fn find_matches_is_case_sensitive_and_counts_characters() {
+        let text = "Foo foo é foo foobar";
+        assert_eq!(
+            find_matches(text, "foo", false),
+            vec![(4, 7), (10, 13), (14, 17)]
+        );
+        assert_eq!(find_matches(text, "foo", true), vec![(4, 7), (10, 13)]);
+        assert_eq!(find_matches(text, "Foo", true), vec![(0, 3)]);
+        assert!(find_matches(text, "", false).is_empty());
+        assert!(find_matches(text, "zzz", false).is_empty());
+        // Offsets after a multi-byte character count characters, not bytes.
+        assert_eq!(find_matches("ééx ééx", "x", false), vec![(2, 3), (6, 7)]);
+        // `_` is a word character, so `foo` in `foo_x` is not a whole word.
+        assert!(find_matches("foo_x", "foo", true).is_empty());
+    }
+
+    #[test]
+    fn next_match_skips_taken_ranges_and_wraps() {
+        let matches = [(0, 3), (10, 13), (20, 23)];
+        assert_eq!(next_match(&matches, 4, &[(0, 3)]), Some((10, 13)));
+        assert_eq!(
+            next_match(&matches, 14, &[(0, 3), (10, 13)]),
+            Some((20, 23))
+        );
+        // Past the last match it wraps to the first free one.
+        assert_eq!(
+            next_match(&matches, 24, &[(10, 13), (20, 23)]),
+            Some((0, 3))
+        );
+        assert_eq!(next_match(&matches, 0, &[(0, 3), (10, 13), (20, 23)]), None);
+        // A caret inside a match does not block it.
+        assert_eq!(next_match(&matches, 0, &[(1, 1)]), Some((0, 3)));
+    }
+
+    #[test]
+    fn copy_joins_selections_in_document_order() {
+        let text = "alpha\nbeta\ngamma";
+        let selections = [
+            Selection::new(11, 16),
+            Selection::caret(2),
+            Selection::new(10, 6),
+        ];
+        assert_eq!(copy_text(text, &selections).as_deref(), Some("beta\ngamma"));
+        assert_eq!(copy_text(text, &[Selection::caret(1)]), None);
+        assert_eq!(
+            copy_text("été", &[Selection::new(1, 3)]).as_deref(),
+            Some("té")
+        );
+    }
+
+    #[test]
+    fn paste_spreads_one_line_per_cursor_or_repeats_the_whole_text() {
+        assert_eq!(paste_pieces("a\nb\nc", 3), vec!["a", "b", "c"]);
+        assert_eq!(
+            paste_pieces("a\nb\nc\n", 3),
+            vec!["a", "b", "c"],
+            "one trailing newline is ignored"
+        );
+        assert_eq!(paste_pieces("a\r\nb\r\n", 2), vec!["a", "b"], "CRLF");
+        assert_eq!(paste_pieces("a\nb", 3), vec!["a\nb", "a\nb", "a\nb"]);
+        assert_eq!(paste_pieces("x", 2), vec!["x", "x"]);
+        assert_eq!(paste_pieces("x\ny", 1), vec!["x\ny"]);
     }
 }
