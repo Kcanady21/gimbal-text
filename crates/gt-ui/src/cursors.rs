@@ -834,6 +834,13 @@ impl GimbalView {
     /// at the primary (Backspace at 0, Delete at the end).
     pub(crate) fn delete_at_extras(&self, request: DeleteRequest) {
         self.flush();
+        // A read-only view (a /nix/store file, say) must not change. GTK
+        // refuses its own edit at the primary, but this path writes the
+        // buffer directly, so it checks for itself.
+        if !self.is_editable() {
+            crate::log_verbose!("cursors", "read-only view: nothing deleted at the extras");
+            return;
+        }
         let ranges = self.extras_back_to_front();
         if ranges.is_empty() {
             return;

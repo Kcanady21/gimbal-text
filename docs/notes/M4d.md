@@ -209,6 +209,24 @@ culled carets 74 µs per frame).
   emit the signals. A fix would be to keep the primary on a non-empty row,
   or to override the clipboard actions' enabled state.
 
+## After the commit: read-only views
+**[observed]** `delete_at_extras` wrote the buffer directly, with no
+`is_editable` check. It handles Backspace at offset 0 and Delete at the end
+while extra cursors exist (M4b). So in a read-only view (a `/nix/store`
+file) that key deleted a character at every extra.
+- **The fix:** the path now checks for itself.
+- **The test:** `a_read_only_view_never_changes_through_the_extra_cursors`
+  covers Backspace, paste and cut. Without the guard it fails with
+  `abc\nbc\nbc`; with it, it passes.
+- **The checks:** `check.sh` then passed twice in a row (runs 5 and 6).
+  - **Run 4 failed two older tests:**
+    `the_fake_server_draws_and_replaces_diagnostics` ("ERR start": the
+    buffer wasn't loaded yet) and
+    `nix_rows_show_their_own_part_and_filter_by_the_full_path` (settle timed
+    out).
+  - Neither uses cursors. That run took 25 s against the usual 17.
+    **[inferred]** Load-timing flakes like M4b's gutter one.
+
 ## Needs a hand test
 - **On the real desktop:**
   - Shift+Alt+drag and a middle-button drag through Mango;

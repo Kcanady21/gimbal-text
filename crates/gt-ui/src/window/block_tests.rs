@@ -254,3 +254,21 @@ fn lines_paste_one_per_row_into_a_block() {
     assert_eq!(buffer_text(&tab), "a1d\na2d\na3d");
     done(&ui, &project);
 }
+
+#[gtk::test]
+fn a_read_only_view_never_changes_through_the_extra_cursors() {
+    let (ui, project) = test_window_with_project();
+    let text = "abc\nabc\nabc";
+    let tab = open_cursor_scratch(&ui, &project, "ro.txt", text);
+    tab.view.set_editable(false);
+    place(&tab, 0);
+    tab.view.toggle_cursor_at(5);
+    tab.view.toggle_cursor_at(9);
+    // Backspace at offset 0 goes straight to the extras (the edge path).
+    tab.view.backspace_at_all_cursors();
+    tab.view.use_test_clipboard("zz");
+    tab.view.emit_paste_clipboard();
+    tab.view.emit_cut_clipboard();
+    assert_eq!(buffer_text(&tab), text, "nothing changed");
+    done(&ui, &project);
+}
