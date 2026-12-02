@@ -15,6 +15,7 @@ use sourceview5::prelude::*;
 
 use crate::app::State;
 use crate::completion;
+use crate::cursors::GimbalView;
 use crate::diagnostics::{self, ProblemFile, ProblemFilter, Severity, UiDiagnostic};
 use crate::doc_markup;
 use crate::find::{FindBar, SearchPrefs};
@@ -36,6 +37,7 @@ use crate::title_bar::{
 };
 use gt_core::command::{Caller, Invocation};
 use gt_core::config::Config;
+use gt_core::cursors::{EscapeAction, escape_action};
 use gt_core::document;
 use gt_core::editorconfig::EditorSettings;
 use gt_core::format::LineEnding;
@@ -51,6 +53,12 @@ use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
 mod code_actions;
 mod outline;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The Broadway cursor run happens once per process.
+    static TEST_CURSORS_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,7 +211,7 @@ pub struct Tab {
     id: u64,
     /// The file this view shows. Two tabs may share it.
     doc: Rc<Document>,
-    view: sourceview5::View,
+    view: GimbalView,
     scroller: gtk::ScrolledWindow,
     vim: RefCell<Option<Vim>>,
     /// A selection to make once the file has loaded (a find-in-files row).
@@ -225,9 +233,6 @@ pub struct Tab {
     words_provider: RefCell<Option<sourceview5::CompletionWords>>,
     /// The as-you-type pause before `completion.show()`.
     completion_timer: RefCell<Option<glib::SourceId>>,
-    /// Whether GtkSourceView's completion popup is open, so the signature
-    /// popover can let Up and Down cycle overloads instead.
-    completion_visible: Cell<bool>,
     /// The 500 ms hover pause and the word the pointer is resting on.
     hover_timer: RefCell<Option<glib::SourceId>>,
     hover_word: RefCell<Option<(i32, i32)>>,
@@ -366,7 +371,7 @@ impl Tab {
 
     /// The editor view, for the preview's top-visible-line query.
     pub(crate) fn view(&self) -> sourceview5::View {
-        self.view.clone()
+        self.view.clone().upcast()
     }
 
     /// The language GtkSourceView guessed, for the preview command.
@@ -491,7 +496,7 @@ impl Tab {
         // often runs before the window and header have their final height;
         // line 1 then sits a few pixels under the header. Scroll once more as
         // soon as the view is mapped and laid out.
-        scroll_to_cursor_when_mapped(&self.view, &self.buffer);
+        scroll_to_cursor_when_mapped(self.view.upcast_ref(), &self.buffer);
     }
 
     /// Select a find-in-files match. `start` and `end` are character offsets
@@ -4024,11 +4029,52 @@ impl EditorWindow {
         }
     }
 
+    /// Shift+Alt+Up/Down. Vim owns the keyboard, so the command refuses while
+    /// it is on, as `M4-editing-power.md` decides.
+    pub fn add_cursor_line(&self, down: bool) {
+        let Some(tab) = self.current_tab() else {
+            crate::log!("cursors", "no editor to add a cursor to");
+            return;
+        };
+        if self.state.config().vim_mode || tab.vim.borrow().is_some() {
+            crate::log!("cursors", "Vim mode is on; no cursor added");
+            return;
+        }
+        tab.view.add_cursor_line(down);
+    }
+
+    /// Escape, `editor.collapse-cursors`, and the M4 undo default.
+    pub fn collapse_cursors(&self) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        tab.view.collapse_cursors();
+    }
+
+    /// Escape's second job: after the popovers and the completion list have
+    /// had their turn, drop the extras. Returns whether it collapsed. The
+    /// completion test reads the popup's actual visibility, not a show/hide
+    /// flag that can stick when a show never produced a popup.
+    pub(crate) fn escape_collapses(&self, tab: &Tab) -> bool {
+        match escape_action(
+            completion_popup_visible(&tab.view.completion()),
+            tab.view.extra_count(),
+        ) {
+            EscapeAction::CollapseCursors => {
+                tab.view.collapse_cursors();
+                true
+            }
+            EscapeAction::CloseCompletion | EscapeAction::Nothing => false,
+        }
+    }
+
     /// Turn Vim mode on or off for every tab.
     pub fn set_vim_mode(self: &Rc<Self>, on: bool) {
         let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
         for tab in &tabs {
             if on {
+                // Multiple cursors are off in Vim mode.
+                tab.view.collapse_cursors();
                 self.enable_vim(tab);
             } else {
                 self.disable_vim(tab);
@@ -4493,7 +4539,7 @@ impl EditorWindow {
 
     /// A second (or first) view of an existing document.
     fn make_view(self: &Rc<Self>, doc: Rc<Document>) -> Rc<Tab> {
-        let view = sourceview5::View::with_buffer(&doc.buffer);
+        let view = GimbalView::with_buffer(&doc.buffer);
         view.add_css_class("gl-editor");
         view.set_hexpand(true);
         view.set_vexpand(true);
@@ -4502,6 +4548,64 @@ impl EditorWindow {
         // GtkSourceView never draws the gutter's mark column.
         view.set_show_line_marks(true);
         view.set_enable_snippets(true);
+
+        // Log every button press with its modifiers; Mango's Shift+Alt+click
+        // check reads these lines. The second gesture adds or removes a cursor
+        // and claims the sequence so GtkTextView does not also move the
+        // primary. A plain button-1 press collapses to the primary.
+        {
+            let weak_view = view.downgrade();
+            let log = gtk::GestureClick::new();
+            log.set_button(0);
+            log.set_propagation_phase(gtk::PropagationPhase::Capture);
+            log.connect_pressed(move |gesture, _n_press, x, y| {
+                let Some(view) = weak_view.upgrade() else {
+                    return;
+                };
+                let state = gesture.current_event_state();
+                let (x, y) =
+                    view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+                let offset = view.nearest_click_offset(x, y);
+                let buffer = view.buffer();
+                let iter = buffer.iter_at_offset(offset as i32);
+                let line = iter.line() + 1;
+                let column = iter.line_offset() + 1;
+                crate::log!(
+                    "cursors",
+                    "press button {} state {} at {line}:{column}",
+                    gesture.current_button(),
+                    modifier_names(state)
+                );
+            });
+            view.add_controller(log);
+        }
+        {
+            let weak_view = view.downgrade();
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(move |gesture, _n_press, x, y| {
+                let Some(view) = weak_view.upgrade() else {
+                    return;
+                };
+                let state = gesture.current_event_state();
+                let shift_alt = state.contains(gdk::ModifierType::SHIFT_MASK)
+                    && state.contains(gdk::ModifierType::ALT_MASK);
+                if !shift_alt {
+                    view.collapse_cursors();
+                    return;
+                }
+                let (x, y) =
+                    view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+                // A Shift+Alt+click always claims the sequence, even past a
+                // line's end, so GtkTextView never extends the primary
+                // selection instead.
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let offset = view.nearest_click_offset(x, y);
+                view.toggle_cursor_at(offset);
+            });
+            view.add_controller(click);
+        }
 
         let palette = self.state.look.diagnostic_palette();
         let icon_size =
@@ -4593,7 +4697,6 @@ impl EditorWindow {
             completion_provider: RefCell::new(None),
             words_provider: RefCell::new(None),
             completion_timer: RefCell::new(None),
-            completion_visible: Cell::new(false),
             hover_timer: RefCell::new(None),
             hover_word: RefCell::new(None),
             completion_blocked: Cell::new(false),
@@ -4917,6 +5020,74 @@ impl EditorWindow {
             tab.name.borrow(),
             self.tabs.borrow().len()
         );
+    }
+
+    /// The debug-only Broadway hook: `GIMBAL_TEXT_TEST_CURSORS=run` adds four
+    /// cursors, types, deletes, undoes through the view's `text.undo` action
+    /// and then runs Escape's cursor step, logging the buffer and the extra
+    /// count after each step. Pointer and keyboard injection is forbidden, so
+    /// this drives the same view API the key handlers call.
+    #[cfg(debug_assertions)]
+    fn maybe_test_cursors(self: &Rc<Self>) {
+        if std::env::var("GIMBAL_TEXT_TEST_CURSORS").as_deref() != Ok("run") {
+            return;
+        }
+        if TEST_CURSORS_RAN.with(|ran| ran.replace(true)) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let Some(tab) = ui.current_tab() else {
+                return;
+            };
+            let text = |tab: &Tab| {
+                tab.buffer
+                    .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+                    .to_string()
+            };
+            let log = |step: &str, tab: &Tab| {
+                crate::log!(
+                    "cursors",
+                    "test run: {step}, extras={}, completion={}, text {:?}",
+                    tab.view.extra_count(),
+                    completion_popup_visible(&tab.view.completion()),
+                    text(tab)
+                );
+            };
+            crate::log!("cursors", "test run: before {:?}", text(&tab));
+            tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+            for _ in 0..4 {
+                ui.add_cursor_line(true);
+            }
+            log("four cursors added", &tab);
+            let _ = tab.view.grab_focus();
+            tab.view.type_at_all_cursors("x");
+            log("after typing x", &tab);
+            tab.view.delete_at_all_cursors();
+            log("after Delete", &tab);
+            let undone = tab.view.activate_action("text.undo", None).is_ok();
+            crate::log!(
+                "cursors",
+                "test run: text.undo action accepted={undone}, extras={}, completion={}, text {:?}",
+                tab.view.extra_count(),
+                completion_popup_visible(&tab.view.completion()),
+                text(&tab)
+            );
+            // Undo collapses to the primary, so add one back to give Escape
+            // something to collapse.
+            ui.add_cursor_line(true);
+            log("a cursor after undo", &tab);
+            let collapsed = ui.escape_collapses(&tab);
+            crate::log!(
+                "cursors",
+                "test run: Escape collapsed={collapsed}, extras={}, text {:?}",
+                tab.view.extra_count(),
+                text(&tab)
+            );
+        });
     }
 
     /// The debug-only Broadway hook: `GIMBAL_TEXT_TEST_SPLIT=<n>` selects the
@@ -5318,6 +5489,8 @@ impl EditorWindow {
             tab.encoding_name(),
             tab.newline_ending().label()
         );
+        #[cfg(debug_assertions)]
+        self.maybe_test_cursors();
     }
 
     fn apply_editorconfig_override(&self, tab: &Tab) {
@@ -6450,17 +6623,23 @@ impl EditorWindow {
         self.apply_word_completion(tab);
 
         {
-            let weak_tab = Rc::downgrade(tab);
-            tab.view.completion().connect_show(move |_| {
-                if let Some(tab) = weak_tab.upgrade() {
-                    tab.completion_visible.set(true);
-                }
+            // A `show` can arrive without a popup: the signal is emitted
+            // before the popover is made visible, and a query with no
+            // proposals never produces a matching `hide`. Log both signals
+            // with the actual popup state so a live run can see that.
+            tab.view.completion().connect_show(|completion| {
+                crate::log_verbose!(
+                    "completion",
+                    "show signal; popup visible {}",
+                    completion_popup_visible(completion)
+                );
             });
-            let weak_tab = Rc::downgrade(tab);
-            tab.view.completion().connect_hide(move |_| {
-                if let Some(tab) = weak_tab.upgrade() {
-                    tab.completion_visible.set(false);
-                }
+            tab.view.completion().connect_hide(|completion| {
+                crate::log_verbose!(
+                    "completion",
+                    "hide signal; popup visible {}",
+                    completion_popup_visible(completion)
+                );
             });
         }
 
@@ -6482,12 +6661,22 @@ impl EditorWindow {
                     ui.hide_signature();
                     return glib::Propagation::Stop;
                 }
+                if let Some(tab) = weak_tab.upgrade() {
+                    // The completion popup closes first; the next Escape
+                    // collapses the cursors. `escape_collapses` reads the
+                    // popup's real visibility.
+                    if ui.escape_collapses(&tab) {
+                        return glib::Propagation::Stop;
+                    }
+                }
                 return glib::Propagation::Proceed;
             }
             let Some(tab) = weak_tab.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if ui.signature_popover.is_visible() && !tab.completion_visible.get() {
+            if ui.signature_popover.is_visible()
+                && !completion_popup_visible(&tab.view.completion())
+            {
                 match key {
                     gdk::Key::Up => {
                         ui.cycle_signature(-1);
@@ -6509,9 +6698,9 @@ impl EditorWindow {
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
-        keys.connect_key_released(move |_, key, _, _| {
+        keys.connect_key_released(move |_, key, _, state| {
             if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
-                ui.typed_key(&tab, key);
+                ui.typed_key(&tab, key, state);
             }
         });
         tab.view.add_controller(keys);
@@ -6605,7 +6794,16 @@ impl EditorWindow {
         }
     }
 
-    fn typed_key(self: &Rc<Self>, tab: &Rc<Tab>, key: gdk::Key) {
+    fn typed_key(self: &Rc<Self>, tab: &Rc<Tab>, key: gdk::Key, state: gdk::ModifierType) {
+        // Ctrl+Z, Ctrl+S and the other shortcuts are not typing; scheduling
+        // completion.show() for them is what produced a show with no popup.
+        if state.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        ) {
+            return;
+        }
         if !self.completion_as_you_type() {
             return;
         }
@@ -7045,8 +7243,12 @@ impl EditorWindow {
         };
         let buffer = doc.buffer();
         let start_iter = buffer.iter_at_offset(start);
-        let rect = word_rect(&tab.view, &start_iter, &buffer.iter_at_offset(end));
-        self.hover.show(&tab.view, rect, &markup);
+        let rect = word_rect(
+            tab.view.upcast_ref(),
+            &start_iter,
+            &buffer.iter_at_offset(end),
+        );
+        self.hover.show(tab.view.upcast_ref(), rect, &markup);
         doc.lsp.borrow_mut().hovering.set(true);
         crate::log!(
             "hover",
@@ -7240,9 +7442,9 @@ impl EditorWindow {
         let footer = format!("{} of {}", index + 1, help.signatures.len());
         let buffer = tab.buffer();
         let iter = buffer.iter_at_offset(buffer.cursor_position());
-        let rect = line_rect(&tab.view, &iter);
+        let rect = line_rect(tab.view.upcast_ref(), &iter);
         self.signature_popover
-            .show(&tab.view, rect, &markup, &footer);
+            .show(tab.view.upcast_ref(), rect, &markup, &footer);
     }
 
     fn cycle_signature(self: &Rc<Self>, delta: i32) {
@@ -8485,6 +8687,48 @@ fn call_open(text: &str, offset: usize) -> bool {
     false
 }
 
+/// Whether GtkSourceView's completion popup is actually on screen.
+///
+/// GtkSourceCompletion has no public visible query. Its popup is a
+/// GtkSourceAssistant attached to the view with the `completion` style class
+/// (the library's CSS selector is `GtkSourceAssistant.completion`). Reading
+/// that widget's visibility avoids trusting a `show`/`hide` flag:
+/// `gtk_source_completion_show` emits `show` before the popup is made visible,
+/// and a show with no proposals emits no `hide`. Our own hover and signature
+/// popovers are also children of the view, but their classes are `gl-hover`
+/// and `gl-signature`, so they do not count.
+fn completion_popup_visible(completion: &sourceview5::Completion) -> bool {
+    let view = completion.view();
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        if widget.has_css_class("completion") {
+            return widget.is_visible();
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
+/// The modifier part of a pointer log line, e.g. `<Shift><Alt>`.
+fn modifier_names(state: gdk::ModifierType) -> String {
+    let mut names = String::new();
+    for (mask, name) in [
+        (gdk::ModifierType::CONTROL_MASK, "<Control>"),
+        (gdk::ModifierType::ALT_MASK, "<Alt>"),
+        (gdk::ModifierType::SHIFT_MASK, "<Shift>"),
+        (gdk::ModifierType::SUPER_MASK, "<Super>"),
+    ] {
+        if state.contains(mask) {
+            names.push_str(name);
+        }
+    }
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8715,9 +8959,12 @@ mod tests {
         let path = project.join("marks.txt");
         std::fs::write(&path, "first line\nsecond line\n").expect("a file");
         ui.open_path(&path);
-        settle(|| ui.current_path().as_deref() == Some(path.as_path()));
+        let tab = ui.current_tab().expect("the opened tab");
+        // Wait for the text, not just the path: drawing a diagnostic at line 2
+        // of a buffer that is still empty has no line to put a mark on, and
+        // the old helper's 10 s deadline could return before the load.
+        settle(|| tab.loaded.get() && tab.buffer.line_count() >= 2);
         ui.present();
-        let tab = ui.current_tab().expect("the loaded tab");
         settle(|| tab.view.is_mapped());
 
         let diagnostic = |severity: Severity, line: u32| UiDiagnostic {
@@ -8767,6 +9014,383 @@ mod tests {
             "line 2 has no error mark"
         );
 
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// Open a scratch file and return its focused tab, with the text loaded.
+    fn open_cursor_scratch(
+        ui: &Rc<EditorWindow>,
+        project: &Path,
+        name: &str,
+        text: &str,
+    ) -> Rc<Tab> {
+        let path = project.join(name);
+        std::fs::write(&path, text).expect("a scratch file");
+        ui.open_path(&path);
+        let tab = ui.current_tab().expect("the opened tab");
+        settle(|| tab.loaded.get() && tab.buffer.char_count() > 0);
+        ui.present();
+        settle(|| tab.view.is_mapped());
+        tab.view.grab_focus();
+        tab
+    }
+
+    fn buffer_text(tab: &Tab) -> String {
+        tab.buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string()
+    }
+
+    #[gtk::test]
+    fn three_cursors_type_once_and_one_undo_removes_all_three() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "three.txt", "aaa\nbbb\nccc\n");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+        ui.add_cursor_line(true);
+        ui.add_cursor_line(true);
+        assert_eq!(tab.view.extra_count(), 2, "two extra cursors");
+
+        tab.view.type_at_all_cursors("x");
+        assert_eq!(buffer_text(&tab).trim_end(), "xaaa\nxbbb\nxccc");
+
+        tab.buffer.undo();
+        assert_eq!(buffer_text(&tab).trim_end(), "aaa\nbbb\nccc");
+        assert_eq!(tab.view.extra_count(), 0, "undo collapses to the primary");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn the_views_undo_action_undoes_all_three_and_collapses() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "undo.txt", "aaa\nbbb\nccc\n");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+        ui.add_cursor_line(true);
+        ui.add_cursor_line(true);
+        assert_eq!(tab.view.extra_count(), 2);
+
+        tab.view.type_at_all_cursors("x");
+        assert_eq!(buffer_text(&tab).trim_end(), "xaaa\nxbbb\nxccc");
+
+        // Same action GtkTextView binds Ctrl+Z to (gtktextview.c:1663,2015).
+        assert!(
+            tab.view.activate_action("text.undo", None).is_ok(),
+            "the text.undo action ran"
+        );
+        assert_eq!(buffer_text(&tab).trim_end(), "aaa\nbbb\nccc");
+        assert_eq!(tab.view.extra_count(), 0, "undo collapses the extras");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn delete_goes_forward_at_every_caret() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "delete.txt", "1xy\n2xy\n3xy\n");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(2));
+        tab.view.toggle_cursor_at(6);
+        tab.view.toggle_cursor_at(10);
+        assert_eq!(tab.view.extra_count(), 2);
+
+        tab.view.delete_at_all_cursors();
+        assert_eq!(buffer_text(&tab).trim_end(), "1x\n2x\n3x");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn delete_at_the_end_of_the_buffer_still_deletes_at_the_extras() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "delete-end.txt", "abc\ndef\n");
+        let end = tab.buffer.char_count();
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(end));
+        tab.view.toggle_cursor_at(1);
+        assert_eq!(tab.view.extra_count(), 1);
+
+        tab.view.delete_at_all_cursors();
+        assert_eq!(buffer_text(&tab).trim_end(), "ac\ndef");
+        assert_eq!(
+            tab.buffer.cursor_position(),
+            end - 1,
+            "the mark followed the deletion before it"
+        );
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn ctrl_backspace_deletes_a_word_at_both_carets() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "words.txt", "one two three\nfour five six\n");
+        let first_word_end = "one two three".chars().count();
+        let end = tab.buffer.char_count();
+        tab.buffer
+            .place_cursor(&tab.buffer.iter_at_offset(first_word_end as i32));
+        tab.view.toggle_cursor_at(end as usize);
+        assert_eq!(tab.view.extra_count(), 1);
+
+        tab.view.word_backspace_at_all_cursors();
+        assert_eq!(buffer_text(&tab).trim_end(), "one two \nfour five");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn a_cursor_that_meets_the_primary_after_delete_is_merged() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "meet.txt", "abcdefgh");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(5));
+        tab.view.toggle_cursor_at(6);
+        assert_eq!(tab.view.extra_count(), 1);
+
+        tab.view.delete_at_all_cursors();
+        assert_eq!(buffer_text(&tab), "abcdeh");
+        assert_eq!(tab.view.extra_count(), 0, "the two cursors met and merged");
+
+        tab.view.type_at_all_cursors("z");
+        assert_eq!(buffer_text(&tab), "abcdezh", "one z, not two");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn two_extras_that_meet_under_backspace_are_merged() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "meet-two.txt", "abcd");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+        tab.view.toggle_cursor_at(2);
+        tab.view.toggle_cursor_at(3);
+        assert_eq!(tab.view.extra_count(), 2);
+
+        // The primary is at 0, so the delete is handled at the extras.
+        tab.view.backspace_at_all_cursors();
+        assert_eq!(buffer_text(&tab), "ad");
+        assert_eq!(tab.view.extra_count(), 1, "the two extras merged into one");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn typing_over_the_primary_selection_leaves_caret_extras_alone() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "selection.txt", "abcdefgh");
+        let start = tab.buffer.iter_at_offset(2);
+        let end = tab.buffer.iter_at_offset(4);
+        tab.buffer.select_range(&start, &end);
+        tab.view.toggle_cursor_at(6);
+        tab.view.toggle_cursor_at(8);
+        assert_eq!(tab.view.extra_count(), 2);
+
+        tab.view.type_at_all_cursors("x");
+        assert_eq!(
+            buffer_text(&tab),
+            "abxefxghx",
+            "the selection was replaced and each caret got one x, with nothing deleted"
+        );
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// The release measurement from M4b, kept in the tree so it can be
+    /// re-run: `cargo test --release -p gt-ui measure_multiple_cursors --
+    /// --ignored --nocapture`. 10,000 lines; the primary on line 1 and one
+    /// caret per further line.
+    #[gtk::test]
+    #[ignore = "release measurement; run with --release --ignored --nocapture"]
+    fn measure_multiple_cursors() {
+        let (ui, project) = test_window_with_project();
+        let mut text = String::new();
+        let mut line_starts = Vec::new();
+        for index in 0..10_000 {
+            line_starts.push(text.chars().count());
+            text.push_str(&format!("fn f{index:05}() {{ let x = {index}; }}\n"));
+        }
+        let tab = open_cursor_scratch(&ui, &project, "measure.rs", &text);
+
+        for count in [100usize, 1_000] {
+            tab.view.collapse_cursors();
+            tab.buffer.set_text(&text);
+            tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+            tab.view
+                .set_test_cursors(&line_starts[1..count.min(line_starts.len())]);
+            assert_eq!(
+                tab.view.extra_count() + 1,
+                count,
+                "the measurement set up {count} cursors"
+            );
+
+            let start = std::time::Instant::now();
+            tab.view.type_at_all_cursors("x");
+            let typing = start.elapsed();
+
+            let start = std::time::Instant::now();
+            tab.view.backspace_at_all_cursors();
+            let backspace = start.elapsed();
+
+            let draw = tab.view.draw_carets_for_test(100) / 100;
+            println!(
+                "MEASURE cursors={count} type={typing:?} backspace={backspace:?} carets={draw:?}/frame"
+            );
+        }
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn enter_with_auto_indents_text_reaches_both_cursors() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "indent.txt", "    one\n    two\n");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(7));
+        ui.add_cursor_line(true);
+        assert_eq!(tab.view.extra_count(), 1);
+
+        // GtkSourceView's indenter turns Return into this insertion. The
+        // indenter itself is driven by the key controller, which GTK4 gives no
+        // headless way to press, so the test feeds the text it produces; the
+        // replay path is what M4b adds. The live run checks the key itself.
+        tab.view.type_at_all_cursors("\n    ");
+        let text = buffer_text(&tab);
+        assert!(
+            text.starts_with("    one\n    \n    two"),
+            "the first line and the second are still there (got {text:?})"
+        );
+        assert_eq!(
+            text.matches("\n    ").count(),
+            3,
+            "both cursors got the newline and the block's indent (got {text:?})"
+        );
+        assert!(text.ends_with("\n    "), "the second cursor got it too");
+        assert_eq!(tab.view.extra_count(), 1);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn backspace_at_offset_zero_still_edits_the_others() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "edge.txt", "abc\nabc\n");
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(0));
+        tab.view.toggle_cursor_at(5);
+        assert_eq!(tab.view.extra_count(), 1);
+        // The primary is at 0 and has nothing before it; the key controller
+        // routes this to the extras.
+        tab.view.backspace_at_all_cursors();
+        assert_eq!(buffer_text(&tab).trim_end(), "abc\nbc");
+        assert_eq!(tab.buffer.cursor_position(), 0, "the primary did not move");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn shift_alt_click_adds_and_then_removes_a_cursor() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "click.txt", "abc\ndef\n");
+        assert!(tab.view.toggle_cursor_at(5));
+        assert_eq!(tab.view.extra_count(), 1);
+        assert!(!tab.view.toggle_cursor_at(5));
+        assert_eq!(tab.view.extra_count(), 0);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn completion_visibility_reads_the_child_with_the_completion_class() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "show.txt", "abc\ndef\n");
+
+        // Our own popovers are children of the view too; they must not count.
+        let hover = gtk::Popover::new();
+        hover.add_css_class("gl-hover");
+        hover.set_parent(&tab.view);
+        hover.set_visible(true);
+        assert!(!completion_popup_visible(&tab.view.completion()));
+
+        let popup = gtk::Popover::new();
+        popup.add_css_class("completion");
+        popup.set_parent(&tab.view);
+        assert!(
+            !completion_popup_visible(&tab.view.completion()),
+            "a hidden child does not count"
+        );
+        popup.set_visible(true);
+        assert!(
+            completion_popup_visible(&tab.view.completion()),
+            "the completion child is visible"
+        );
+        popup.set_visible(false);
+        assert!(!completion_popup_visible(&tab.view.completion()));
+
+        popup.unparent();
+        hover.unparent();
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn escape_with_nothing_open_collapses_every_time() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "escape.txt", "abc\ndef\n");
+        tab.view.toggle_cursor_at(5);
+        assert_eq!(tab.view.extra_count(), 1);
+        assert!(ui.escape_collapses(&tab), "nothing is open, so collapse");
+        assert_eq!(tab.view.extra_count(), 0);
+
+        // Typing and an undo action must not leave a stuck completion flag.
+        tab.view.toggle_cursor_at(5);
+        tab.view.type_at_all_cursors("x");
+        let _ = tab.view.activate_action("text.undo", None);
+        tab.view.toggle_cursor_at(5);
+        assert!(
+            ui.escape_collapses(&tab),
+            "typing and undo leave nothing open"
+        );
+        assert_eq!(tab.view.extra_count(), 0);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn a_second_view_of_a_document_keeps_its_own_cursors() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "views.txt", "abc\ndef\n");
+        tab.view.toggle_cursor_at(5);
+        let second = ui.make_view(tab.doc.clone());
+        assert_eq!(second.view.extra_count(), 0, "the second view starts bare");
+        second.view.toggle_cursor_at(1);
+        assert_eq!(second.view.extra_count(), 1);
+        assert_eq!(tab.view.extra_count(), 1, "the first view is unchanged");
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn vim_mode_refuses_new_cursors_and_collapses_the_old_ones() {
+        let (ui, project) = test_window_with_project();
+        let tab = open_cursor_scratch(&ui, &project, "vim.txt", "abc\ndef\n");
+        tab.view.toggle_cursor_at(5);
+        assert_eq!(tab.view.extra_count(), 1);
+
+        ui.set_vim_mode(true);
+        assert_eq!(tab.view.extra_count(), 0, "turning Vim on collapses");
+        ui.add_cursor_line(true);
+        assert_eq!(tab.view.extra_count(), 0, "Vim refuses new cursors");
+
+        ui.set_vim_mode(false);
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);
     }
@@ -8851,13 +9475,28 @@ mod tests {
     pub(super) fn settle(done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Check the deadline inside the drain loop too: a busy context can
+        // keep `pending()` true and starve the outside check, and returning
+        // on the deadline let a test continue on a half-loaded buffer (the
+        // gutter mark flake). A timeout is a test failure, not a pass.
         loop {
             while context.pending() {
                 let _ = context.iteration(false);
+                if done() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "settle timed out while the main context stayed busy"
+                );
             }
-            if done() || std::time::Instant::now() >= deadline {
+            if done() {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settle timed out waiting for its condition"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }

@@ -121,6 +121,8 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ),
     ("view.text-zoom-reset", &["<Control>0"]),
     ("editor.complete", &["<Control>space"]),
+    ("editor.add-cursor-above", &["<Shift><Alt>Up"]),
+    ("editor.add-cursor-below", &["<Shift><Alt>Down"]),
     ("lsp.goto-definition", &["F12"]),
     ("lsp.find-references", &["<Shift>F12"]),
     ("lsp.rename", &["F2"]),

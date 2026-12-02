@@ -14,6 +14,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod cli;
 pub mod command;
 pub mod config;
+pub mod cursors;
 pub mod desktop_keys;
 pub mod document;
 pub mod editorconfig;

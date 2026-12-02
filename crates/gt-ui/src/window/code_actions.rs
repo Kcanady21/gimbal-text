@@ -838,7 +838,7 @@ impl EditorWindow {
             .selection_bounds()
             .map(|(start, end)| (start.offset(), end.offset()));
         tab.view.scroll_to_iter(&mut start, 0.2, true, 0.0, 0.3);
-        scroll_to_cursor_when_mapped(&tab.view, &tab.buffer);
+        scroll_to_cursor_when_mapped(tab.view.upcast_ref(), &tab.buffer);
         let line = start.line() + 1;
         if record && let Some(place) = current_place(tab) {
             self.code.history.borrow_mut().record(origin, place);

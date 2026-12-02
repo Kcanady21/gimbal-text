@@ -2113,6 +2113,17 @@ impl State {
             }
             "view.word-wrap" => self.cycle_word_wrap(),
             "view.vim-mode" => self.toggle_vim_mode(),
+            "editor.add-cursor-above" | "editor.add-cursor-below" | "editor.collapse-cursors" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("cursors", "{caller}: no active window");
+                    return;
+                };
+                match invocation.name() {
+                    "editor.add-cursor-above" => window.add_cursor_line(false),
+                    "editor.add-cursor-below" => window.add_cursor_line(true),
+                    _ => window.collapse_cursors(),
+                }
+            }
             "editor.word-completion" => {
                 self.toggle_bool("word_completion", |config| &mut config.word_completion)
             }

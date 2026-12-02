@@ -754,6 +754,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         }],
     },
     CommandSpec {
+        name: "editor.add-cursor-above",
+        summary: "Add a cursor on the line above, at the same display column.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.add-cursor-below",
+        summary: "Add a cursor on the line below, at the same display column.",
+        args: &[],
+    },
+    CommandSpec {
+        name: "editor.collapse-cursors",
+        summary: "Drop every extra cursor and keep the primary.",
+        args: &[],
+    },
+    CommandSpec {
         name: "lsp.goto-definition",
         summary: "Go to the definition of the name at the cursor.",
         args: &[],

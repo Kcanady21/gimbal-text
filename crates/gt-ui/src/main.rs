@@ -3,6 +3,7 @@
 
 mod app;
 mod completion;
+mod cursors;
 mod diagnostics;
 mod doc_markup;
 mod find;
