@@ -240,6 +240,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("editor.add-next-match", "Add a cursor at the next match"),
     ("editor.add-all-matches", "Add a cursor at every match"),
     ("editor.remove-last-cursor", "Remove the last added cursor"),
+    ("editor.toggle-block-mode", "Block selection mode"),
     ("editor.signature-help", "Show the call's signature"),
     ("editor.word-completion", "Offer words from open documents"),
     ("lsp.goto-definition", "Go to Definition"),

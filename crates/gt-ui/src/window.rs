@@ -51,6 +51,8 @@ use gt_core::search::{self, ReplaceEdit, SearchOptions};
 use gt_core::workspace::{self, FocusDir, TabId};
 use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
+#[cfg(test)]
+mod block_tests;
 mod code_actions;
 #[cfg(test)]
 mod cursor_tests;
@@ -4073,6 +4075,13 @@ impl EditorWindow {
         }
     }
 
+    /// Ctrl+Shift+B (M4d). Vim mode refuses, as for cursors.
+    pub fn toggle_block_mode(&self) {
+        if let Some(tab) = self.cursor_tab("block mode") {
+            tab.view.toggle_block_mode();
+        }
+    }
+
     /// Ctrl+U (M4c). Removing is allowed in Vim mode too: there is nothing
     /// to remove there, and it never adds.
     pub fn remove_last_cursor(&self) {
@@ -4111,8 +4120,11 @@ impl EditorWindow {
         let tabs: Vec<Rc<Tab>> = self.tabs.borrow().clone();
         for tab in &tabs {
             if on {
-                // Multiple cursors are off in Vim mode.
+                // Multiple cursors and block mode are off in Vim mode.
                 tab.view.collapse_cursors();
+                if tab.view.block_mode() {
+                    tab.view.toggle_block_mode();
+                }
                 self.enable_vim(tab);
             } else {
                 self.disable_vim(tab);
@@ -4629,25 +4641,19 @@ impl EditorWindow {
             let click = gtk::GestureClick::new();
             click.set_button(1);
             click.set_propagation_phase(gtk::PropagationPhase::Capture);
-            click.connect_pressed(move |gesture, _n_press, x, y| {
+            click.connect_pressed(move |gesture, _n_press, _x, _y| {
                 let Some(view) = weak_view.upgrade() else {
                     return;
                 };
                 let state = gesture.current_event_state();
                 let shift_alt = state.contains(gdk::ModifierType::SHIFT_MASK)
                     && state.contains(gdk::ModifierType::ALT_MASK);
+                // M4d: Shift+Alt presses belong to GimbalView's drag gesture,
+                // which adds or removes a cursor on release (a click) or makes
+                // a block (a drag). Every other plain press collapses.
                 if !shift_alt {
                     view.collapse_cursors();
-                    return;
                 }
-                let (x, y) =
-                    view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-                // A Shift+Alt+click always claims the sequence, even past a
-                // line's end, so GtkTextView never extends the primary
-                // selection instead.
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-                let offset = view.nearest_click_offset(x, y);
-                view.toggle_cursor_at(offset);
             });
             view.add_controller(click);
         }
@@ -4781,6 +4787,17 @@ impl EditorWindow {
             if let Some(ui) = weak.upgrade() {
                 ui.update_status();
             }
+        });
+        // M4d: the view's block drag asks the same Vim question as the
+        // commands (no extra cursors in Vim mode).
+        let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        tab.view.set_cursors_allowed(move || {
+            let vim_on = weak.upgrade().is_some_and(|ui| ui.state.config().vim_mode)
+                || weak_tab
+                    .upgrade()
+                    .is_some_and(|tab| tab.vim.borrow().is_some());
+            !vim_on
         });
 
         let weak = Rc::downgrade(self);
@@ -6605,6 +6622,7 @@ impl EditorWindow {
             line + 1,
             column + 1,
             tab.view.cursor_count(),
+            tab.view.block_summary(),
         ));
 
         let (errors, warnings) = self.problem_counts();
@@ -8766,13 +8784,22 @@ fn completion_popup_visible(completion: &sourceview5::Completion) -> bool {
     false
 }
 
-/// The status bar's position, with the cursor count once there are extras:
-/// `Ln 3, Col 5 · 4 cursors` (M4c).
-fn cursor_status(line: i32, column: i32, cursors: usize) -> String {
-    if cursors > 1 {
-        format!("Ln {line}, Col {column} · {cursors} cursors")
-    } else {
-        format!("Ln {line}, Col {column}")
+/// The status bar's position, with the cursor count once there are extras
+/// (`Ln 3, Col 5 · 4 cursors`, M4c) and block mode (M4d): `· block` while
+/// it is on, `· block 4×6` (rows × columns) while a block exists.
+fn cursor_status(
+    line: i32,
+    column: i32,
+    cursors: usize,
+    block: Option<Option<(usize, usize)>>,
+) -> String {
+    let place = format!("Ln {line}, Col {column}");
+    match block {
+        Some(Some((rows, columns))) => format!("{place} · block {rows}×{columns}"),
+        Some(None) if cursors > 1 => format!("{place} · block · {cursors} cursors"),
+        Some(None) => format!("{place} · block"),
+        None if cursors > 1 => format!("{place} · {cursors} cursors"),
+        None => place,
     }
 }
 
@@ -9355,6 +9382,30 @@ mod tests {
             "MEASURE add-all-matches cursors={} time={all:?}",
             extras + 1
         );
+        tab.view.collapse_cursors();
+
+        // M4d: a block grown down 1,000 lines of the 10,000-line file, one
+        // Shift+Down at a time; the slowest step is the one to beat.
+        tab.buffer.set_text(&text);
+        tab.buffer.place_cursor(&tab.buffer.iter_at_offset(3));
+        tab.view.toggle_block_mode();
+        tab.view
+            .emit_move_cursor(gtk::MovementStep::LogicalPositions, 4, true);
+        let mut slowest = std::time::Duration::ZERO;
+        let start = std::time::Instant::now();
+        for _ in 0..999 {
+            let step = std::time::Instant::now();
+            tab.view
+                .emit_move_cursor(gtk::MovementStep::DisplayLines, 1, true);
+            slowest = slowest.max(step.elapsed());
+        }
+        let total = start.elapsed();
+        println!(
+            "MEASURE block rows={} steps=999 total={total:?} mean={:?} slowest={slowest:?}",
+            tab.view.cursor_count(),
+            total / 999
+        );
+        tab.view.toggle_block_mode();
         tab.view.collapse_cursors();
 
         ui.gtk_window().destroy();

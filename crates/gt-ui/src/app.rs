@@ -2118,7 +2118,8 @@ impl State {
             | "editor.collapse-cursors"
             | "editor.add-next-match"
             | "editor.add-all-matches"
-            | "editor.remove-last-cursor" => {
+            | "editor.remove-last-cursor"
+            | "editor.toggle-block-mode" => {
                 let Some(window) = self.active_window() else {
                     crate::log!("cursors", "{caller}: no active window");
                     return;
@@ -2129,6 +2130,7 @@ impl State {
                     "editor.add-next-match" => window.add_next_match(),
                     "editor.add-all-matches" => window.add_all_matches(),
                     "editor.remove-last-cursor" => window.remove_last_cursor(),
+                    "editor.toggle-block-mode" => window.toggle_block_mode(),
                     _ => window.collapse_cursors(),
                 }
             }

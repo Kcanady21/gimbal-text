@@ -745,6 +745,11 @@ fn offset_at_column(
     let mut index = line_start;
     while index < line_end {
         if current >= column {
+            // Never stop between a character and the combining marks that
+            // follow it (M4d: a block edge at "é" written as e + U+0301).
+            while index < line_end && is_combining(chars[index]) {
+                index += 1;
+            }
             return index;
         }
         let character = chars[index];
@@ -948,6 +953,234 @@ pub fn paste_pieces(clipboard: &str, cursors: usize) -> Vec<String> {
         lines.into_iter().map(str::to_string).collect()
     } else {
         vec![clipboard.to_string(); cursors]
+    }
+}
+
+// ----- M4d: block selection --------------------------------------------------
+
+/// A block corner: a line (0-based) and a display column (tabs counted to the
+/// tab width, combining marks taking no column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockPoint {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl BlockPoint {
+    pub fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
+/// Where each line starts, computed once, so a block of a thousand rows
+/// costs one pass over the text instead of one per row.
+fn line_starts(chars: &[char]) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (index, character) in chars.iter().enumerate() {
+        if *character == '\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+fn line_end_at(chars: &[char], starts: &[usize], line: usize) -> usize {
+    starts
+        .get(line + 1)
+        .map(|next| next - 1)
+        .unwrap_or(chars.len())
+}
+
+/// The block corner at `offset`: its line and display column.
+pub fn block_point_at(text: &str, offset: usize, tab_width: usize) -> BlockPoint {
+    let chars: Vec<char> = text.chars().collect();
+    let offset = offset.min(chars.len());
+    let (start, _) = line_bounds(&chars, offset);
+    BlockPoint::new(
+        line_number(&chars, start),
+        display_column(&chars, start, offset, tab_width),
+    )
+}
+
+/// The display column of `line`'s end, or `None` past the last line.
+pub fn line_end_column(text: &str, line: usize, tab_width: usize) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = line_starts(&chars);
+    let start = *starts.get(line)?;
+    let end = line_end_at(&chars, &starts, line);
+    Some(display_column(&chars, start, end, tab_width))
+}
+
+/// The offset of a block corner: its column on its line, stopping at the
+/// line's end (and at the last line, past the end of the text).
+pub fn block_point_offset(text: &str, point: BlockPoint, tab_width: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = line_starts(&chars);
+    let line = point.line.min(starts.len() - 1);
+    let end = line_end_at(&chars, &starts, line);
+    offset_at_column(&chars, starts[line], end, point.column, tab_width)
+}
+
+/// The widest line end, in display columns, over lines `top..=bottom`: how
+/// far right Shift+Right can take a block before nothing more is selected.
+pub fn widest_line_end(text: &str, top: usize, bottom: usize, tab_width: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = line_starts(&chars);
+    let last = starts.len() - 1;
+    (top.min(last)..=bottom.min(last))
+        .map(|line| {
+            let end = line_end_at(&chars, &starts, line);
+            display_column(&chars, starts[line], end, tab_width)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The number of lines in `text` (a final newline starts an empty line).
+pub fn line_count(text: &str) -> usize {
+    text.chars().filter(|character| *character == '\n').count() + 1
+}
+
+/// The block between `anchor` and `head`: one selection per line, top to
+/// bottom, from the left column to the right, each stopping at its line's
+/// end (Kyle: no padding). A line shorter than the left column gets a caret
+/// at its end. Each selection points the way anchor → head goes, so the
+/// head side is where typing would extend. The second value is the index of
+/// the head's row, which the caller makes the primary.
+pub fn block_selections(
+    text: &str,
+    anchor: BlockPoint,
+    head: BlockPoint,
+    tab_width: usize,
+) -> (Vec<Selection>, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = line_starts(&chars);
+    let last = starts.len() - 1;
+    let anchor_line = anchor.line.min(last);
+    let head_line = head.line.min(last);
+    let (top, bottom) = (anchor_line.min(head_line), anchor_line.max(head_line));
+    let (left, right) = (
+        anchor.column.min(head.column),
+        anchor.column.max(head.column),
+    );
+    let head_on_left = head.column < anchor.column;
+    let selections = (top..=bottom)
+        .map(|line| {
+            let start = starts[line];
+            let end = line_end_at(&chars, &starts, line);
+            let from = offset_at_column(&chars, start, end, left, tab_width);
+            let to = offset_at_column(&chars, start, end, right, tab_width);
+            if head_on_left {
+                Selection::new(to, from)
+            } else {
+                Selection::new(from, to)
+            }
+        })
+        .collect();
+    (selections, head_line - top)
+}
+
+/// What Copy puts on the clipboard for a block: every row's text in
+/// document order, joined by `\n`, **including** empty rows, so the
+/// clipboard has one line per block row (M4d). `None` when every row is
+/// empty (a column of carets), so the caller copies nothing, as GTK does.
+pub fn copy_rows(text: &str, selections: &[Selection]) -> Option<String> {
+    if selections.iter().all(|selection| selection.is_empty()) {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows: Vec<Selection> = selections.iter().map(|s| s.normalized()).collect();
+    rows.sort_by_key(|selection| selection.start());
+    Some(
+        rows.iter()
+            .map(|selection| {
+                chars[selection.start().min(chars.len())..selection.end().min(chars.len())]
+                    .iter()
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Pasting a copied block at one caret (M4d): line *i* of `block` goes in at
+/// `at`'s display column on line `at.line + i`. A line shorter than that
+/// column gets the text at its end (no padding); rows past the last line are
+/// added as new lines at the end. The plan is applied back to front as one
+/// undo step.
+pub fn block_paste_plan(text: &str, at: BlockPoint, block: &str, tab_width: usize) -> EditPlan {
+    let chars: Vec<char> = text.chars().collect();
+    let starts = line_starts(&chars);
+    let rows: Vec<&str> = block
+        .split('\n')
+        .map(|row| row.strip_suffix('\r').unwrap_or(row))
+        .collect();
+    let mut edits = Vec::new();
+    let mut appended = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let line = at.line + index;
+        if let Some(&start) = starts.get(line) {
+            let end = line_end_at(&chars, &starts, line);
+            let offset = offset_at_column(&chars, start, end, at.column, tab_width);
+            if !row.is_empty() {
+                edits.push(Edit::new(offset, offset, *row));
+            }
+        } else {
+            appended.push('\n');
+            appended.push_str(row);
+        }
+    }
+    if !appended.is_empty() {
+        edits.push(Edit::new(chars.len(), chars.len(), appended));
+    }
+    edits.sort_by_key(|edit| edit.start);
+    EditPlan { edits }
+}
+
+/// The two pointer gestures that can make a block (M4d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockGesture {
+    /// Shift+Alt with the primary button: a click adds or removes a cursor.
+    ShiftAlt,
+    /// The middle button with no modifier: a click pastes the primary
+    /// selection.
+    Middle,
+}
+
+/// Which block gesture a press starts, if any. Buttons are GDK's numbers
+/// (1 primary, 2 middle).
+pub fn block_gesture(button: u32, modifiers: Modifiers) -> Option<BlockGesture> {
+    match button {
+        1 if modifiers.shift && modifiers.alt && !modifiers.control && !modifiers.super_key => {
+            Some(BlockGesture::ShiftAlt)
+        }
+        2 if modifiers.plain() => Some(BlockGesture::Middle),
+        _ => None,
+    }
+}
+
+/// GTK's drag threshold test (`gtk_drag_check_threshold_double`): a move of
+/// more than `threshold` pixels on either axis.
+pub fn passed_drag_threshold(dx: f64, dy: f64, threshold: i32) -> bool {
+    dx.abs() > f64::from(threshold) || dy.abs() > f64::from(threshold)
+}
+
+/// What a release does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRelease {
+    /// A Shift+Alt click: add or remove a cursor at the press point.
+    ToggleCursor,
+    /// A middle click: paste the primary selection at the press point.
+    PastePrimary,
+    /// A drag: the block is already made; nothing more to do.
+    EndBlock,
+}
+
+pub fn block_release(gesture: BlockGesture, dragged: bool) -> BlockRelease {
+    match (gesture, dragged) {
+        (_, true) => BlockRelease::EndBlock,
+        (BlockGesture::ShiftAlt, false) => BlockRelease::ToggleCursor,
+        (BlockGesture::Middle, false) => BlockRelease::PastePrimary,
     }
 }
 
@@ -1493,5 +1726,221 @@ mod tests {
         assert_eq!(paste_pieces("a\nb", 3), vec!["a\nb", "a\nb", "a\nb"]);
         assert_eq!(paste_pieces("x", 2), vec!["x", "x"]);
         assert_eq!(paste_pieces("x\ny", 1), vec!["x\ny"]);
+    }
+
+    // ----- M4d ---------------------------------------------------------------
+
+    fn caret_text(text: &str, selections: &[Selection]) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        selections
+            .iter()
+            .map(|selection| chars[selection.start()..selection.end()].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_block_dragged_in_every_direction_selects_the_same_rectangle() {
+        let text = "abcdef\nghijkl\nmnopqr";
+        let corners = [
+            (BlockPoint::new(0, 1), BlockPoint::new(2, 4)),
+            (BlockPoint::new(2, 4), BlockPoint::new(0, 1)),
+            (BlockPoint::new(0, 4), BlockPoint::new(2, 1)),
+            (BlockPoint::new(2, 1), BlockPoint::new(0, 4)),
+        ];
+        for (anchor, head) in corners {
+            let (rows, primary) = block_selections(text, anchor, head, 4);
+            assert_eq!(
+                caret_text(text, &rows),
+                vec!["bcd", "hij", "nop"],
+                "{anchor:?} {head:?}"
+            );
+            assert_eq!(primary, if head.line == 0 { 0 } else { 2 });
+            // The head side is where the selection points.
+            let left = head.column < anchor.column;
+            assert!(rows.iter().all(|row| (row.head < row.anchor) == left));
+        }
+    }
+
+    #[test]
+    fn short_lines_inside_a_block_get_a_caret_or_a_clipped_row() {
+        let text = "abcdef\nab\n\nabcdef";
+        let (rows, _) = block_selections(text, BlockPoint::new(0, 1), BlockPoint::new(3, 4), 4);
+        assert_eq!(caret_text(text, &rows), vec!["bcd", "b", "", "bcd"]);
+        assert_eq!(rows[1].end(), 9, "stops at the short line's end");
+        assert!(rows[2].is_empty(), "an empty line gets a caret");
+        assert_eq!(rows[2].head, 10);
+    }
+
+    #[test]
+    fn block_edges_count_tabs_and_sit_at_a_tabs_left_edge() {
+        // Line 1: a, tab to column 4, b. Line 2: plain text.
+        let text = "a\tb\nabcdef";
+        let (rows, _) = block_selections(text, BlockPoint::new(0, 2), BlockPoint::new(1, 5), 4);
+        // Column 2 is inside the tab: the row starts at the tab's left edge
+        // (offset 1) and runs to column 5 (after `b`).
+        assert_eq!(caret_text(text, &rows), vec!["\tb", "cde"]);
+    }
+
+    #[test]
+    fn block_edges_never_split_a_combining_mark() {
+        let text = "e\u{301}xy\nabc";
+        let (rows, _) = block_selections(text, BlockPoint::new(0, 1), BlockPoint::new(1, 2), 4);
+        assert_eq!(caret_text(text, &rows), vec!["x", "b"]);
+        assert_eq!(rows[0].start(), 2, "after the e and its accent");
+        let (rows, _) = block_selections(text, BlockPoint::new(0, 0), BlockPoint::new(0, 1), 4);
+        assert_eq!(caret_text(text, &rows), vec!["e\u{301}"]);
+    }
+
+    #[test]
+    fn a_one_line_block_and_a_zero_width_block() {
+        let text = "abc\nabc\nabc";
+        let (rows, primary) =
+            block_selections(text, BlockPoint::new(1, 0), BlockPoint::new(1, 2), 4);
+        assert_eq!(caret_text(text, &rows), vec!["ab"]);
+        assert_eq!(primary, 0);
+        let (rows, primary) =
+            block_selections(text, BlockPoint::new(0, 2), BlockPoint::new(2, 2), 4);
+        assert!(rows.iter().all(|row| row.is_empty()), "a column of carets");
+        assert_eq!(
+            rows.iter().map(|row| row.head).collect::<Vec<_>>(),
+            vec![2, 6, 10]
+        );
+        assert_eq!(primary, 2);
+        // Past the last line, the block stops at it.
+        let (rows, _) = block_selections(text, BlockPoint::new(1, 0), BlockPoint::new(9, 1), 4);
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn block_points_and_line_end_columns() {
+        let text = "a\tb\nxy";
+        assert_eq!(block_point_at(text, 2, 4), BlockPoint::new(0, 4));
+        assert_eq!(block_point_at(text, 6, 4), BlockPoint::new(1, 2));
+        assert_eq!(line_end_column(text, 0, 4), Some(5));
+        assert_eq!(line_end_column(text, 1, 4), Some(2));
+        assert_eq!(line_end_column(text, 2, 4), None);
+        assert_eq!(line_count(text), 2);
+        assert_eq!(line_count("a\n"), 2);
+    }
+
+    #[test]
+    fn block_point_offsets_and_the_widest_line_end() {
+        let text = "abcdef\nab\n\ta";
+        assert_eq!(block_point_offset(text, BlockPoint::new(0, 3), 4), 3);
+        assert_eq!(
+            block_point_offset(text, BlockPoint::new(1, 9), 4),
+            9,
+            "clamped to the end"
+        );
+        assert_eq!(
+            block_point_offset(text, BlockPoint::new(9, 0), 4),
+            10,
+            "the last line"
+        );
+        assert_eq!(widest_line_end(text, 0, 2, 4), 6);
+        assert_eq!(
+            widest_line_end(text, 1, 2, 4),
+            5,
+            "the tab counts to column 4"
+        );
+    }
+
+    #[test]
+    fn block_copy_keeps_empty_rows() {
+        let text = "abcdef\nab\nabcdef";
+        let (rows, _) = block_selections(text, BlockPoint::new(0, 3), BlockPoint::new(2, 5), 4);
+        assert_eq!(copy_rows(text, &rows).as_deref(), Some("de\n\nde"));
+        let (carets, _) = block_selections(text, BlockPoint::new(0, 1), BlockPoint::new(2, 1), 4);
+        assert_eq!(
+            copy_rows(text, &carets),
+            None,
+            "a column of carets copies nothing"
+        );
+    }
+
+    #[test]
+    fn a_block_pastes_down_from_one_caret_without_padding() {
+        let text = "abcdef\nab\nabcdef";
+        let plan = block_paste_plan(text, BlockPoint::new(0, 3), "XX\nYY\nZZ", 4);
+        assert_eq!(plan.apply(text), "abcXXdef\nabYY\nabcZZdef");
+        // Rows past the last line become new lines at the end.
+        let plan = block_paste_plan(text, BlockPoint::new(2, 1), "1\n2\n3", 4);
+        assert_eq!(plan.apply(text), "abcdef\nab\na1bcdef\n2\n3");
+        // An empty row inserts nothing.
+        let plan = block_paste_plan(text, BlockPoint::new(0, 0), "a\n\nc", 4);
+        assert_eq!(plan.apply(text), "aabcdef\nab\ncabcdef");
+    }
+
+    #[test]
+    fn a_press_starts_a_block_gesture_only_with_shift_alt_or_the_middle_button() {
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(block_gesture(1, shift_alt), Some(BlockGesture::ShiftAlt));
+        assert_eq!(
+            block_gesture(2, Modifiers::default()),
+            Some(BlockGesture::Middle)
+        );
+        assert_eq!(
+            block_gesture(1, Modifiers::default()),
+            None,
+            "a plain click"
+        );
+        assert_eq!(block_gesture(3, shift_alt), None, "the right button");
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            block_gesture(2, ctrl),
+            None,
+            "Ctrl+middle is Mango's maximize"
+        );
+        assert_eq!(
+            block_gesture(
+                1,
+                Modifiers {
+                    control: true,
+                    ..shift_alt
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_release_is_a_click_until_the_drag_passes_the_threshold() {
+        assert!(
+            !passed_drag_threshold(8.0, -8.0, 8),
+            "exactly the threshold is still a click"
+        );
+        assert!(passed_drag_threshold(8.5, 0.0, 8));
+        assert!(passed_drag_threshold(0.0, -9.0, 8));
+        assert_eq!(
+            block_release(BlockGesture::ShiftAlt, false),
+            BlockRelease::ToggleCursor
+        );
+        assert_eq!(
+            block_release(BlockGesture::Middle, false),
+            BlockRelease::PastePrimary
+        );
+        assert_eq!(
+            block_release(BlockGesture::Middle, true),
+            BlockRelease::EndBlock
+        );
+        assert_eq!(
+            block_release(BlockGesture::ShiftAlt, true),
+            BlockRelease::EndBlock
+        );
+    }
+
+    #[test]
+    fn shift_alt_down_lands_after_a_combining_mark() {
+        let text = "abc\ne\u{301}xy";
+        let set = CursorSet::new(Selection::caret(1));
+        let below = set.line_caret(text, 4, true).expect("line 2");
+        assert_eq!(below.head, 6, "after e + U+0301, not between them");
     }
 }

@@ -126,6 +126,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("editor.add-next-match", &["<Control>d"]),
     ("editor.add-all-matches", &["<Control><Shift>l"]),
     ("editor.remove-last-cursor", &["<Control>u"]),
+    ("editor.toggle-block-mode", &["<Control><Shift>b"]),
     ("lsp.goto-definition", &["F12"]),
     ("lsp.find-references", &["<Shift>F12"]),
     ("lsp.rename", &["F2"]),

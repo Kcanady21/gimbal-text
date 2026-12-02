@@ -784,6 +784,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "editor.toggle-block-mode",
+        summary: "Turn block (column) selection on or off: Shift+arrows then grow a block.",
+        args: &[],
+    },
+    CommandSpec {
         name: "lsp.goto-definition",
         summary: "Go to the definition of the name at the cursor.",
         args: &[],

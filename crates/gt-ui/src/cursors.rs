@@ -22,12 +22,19 @@ thread_local! {
     /// a second view of the same document from answering the first view's
     /// keystroke (and every replayed edit from replaying again).
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
+
+    /// The text of the last block copy (M4d), app-wide so a block copied in
+    /// one tab pastes as a block in another. A paste treats the clipboard as
+    /// a block only while it still holds exactly this text.
+    static BLOCK_CLIPBOARD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 use gt_core::cursors::{
-    CursorSet, DeleteDirection, DeleteRequest, DeleteUnit, Key, KeyAction, KeyEdit, KeyPlan,
-    Modifiers, Selection, copy_text, find_matches, nearest_offset, next_match, paste_pieces,
-    selections_conflict, word_at,
+    BlockGesture, BlockPoint, BlockRelease, CursorSet, DeleteDirection, DeleteRequest, DeleteUnit,
+    Key, KeyAction, KeyEdit, KeyPlan, Modifiers, Selection, block_gesture, block_paste_plan,
+    block_point_at, block_point_offset, block_release, block_selections, copy_rows, copy_text,
+    find_matches, line_count, line_end_column, nearest_offset, next_match, passed_drag_threshold,
+    paste_pieces, selections_conflict, widest_line_end, word_at,
 };
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, pango, prelude::*};
@@ -67,6 +74,18 @@ impl Extra {
     }
 }
 
+/// A Shift+Alt or middle-button press in progress (M4d): a click until the
+/// pointer passes GTK's drag threshold, a block after.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockDrag {
+    gesture: BlockGesture,
+    /// The press point in widget coordinates.
+    x: f64,
+    y: f64,
+    /// The block's anchor, once the drag has started.
+    anchor: Option<BlockPoint>,
+}
+
 /// One buffered primary edit, waiting for the idle that replays it.
 pub enum PendingEdit {
     Insert(String),
@@ -90,6 +109,17 @@ mod imp {
         pub word_session: Cell<Option<(usize, usize)>>,
         /// Called whenever the extras change (the status bar's count).
         pub on_change: RefCell<Option<Box<dyn Fn()>>>,
+        /// Block mode (Ctrl+Shift+B): Shift+arrows grow a block (M4d).
+        pub block_mode: Cell<bool>,
+        /// The current block's corners, while the cursors are one. The head
+        /// keeps its column even on a short line, so it restores the width
+        /// when it moves back onto a long one.
+        pub block: Cell<Option<(BlockPoint, BlockPoint)>>,
+        /// A Shift+Alt or middle press in progress.
+        pub drag: Cell<Option<BlockDrag>>,
+        /// Whether extra cursors are allowed now (Vim mode says no). The
+        /// window sets it; without it they are allowed.
+        pub cursors_allowed: RefCell<Option<Box<dyn Fn() -> bool>>>,
         /// Tests copy and paste through the real signals into this slot, so a
         /// test run never touches the desktop's clipboard (the UI tests run
         /// on whatever display the shell has).
@@ -181,9 +211,13 @@ impl GimbalView {
         // same step GTK is about to apply to the primary; the `after` handler
         // merges once the primary has moved too.
         let weak = self.downgrade();
-        self.connect_move_cursor(move |_, step, count, extend| {
-            if let Some(view) = weak.upgrade() {
-                view.move_extras(step, count, extend);
+        self.connect_move_cursor(move |this, step, count, extend| {
+            if let Some(view) = weak.upgrade()
+                && view.move_extras(step, count, extend)
+            {
+                // The block took the step itself and already placed the
+                // primary; GTK must not extend it as well.
+                this.stop_signal_emission_by_name("move-cursor");
             }
         });
         let weak = self.downgrade();
@@ -223,6 +257,51 @@ impl GimbalView {
                 this.stop_signal_emission_by_name("paste-clipboard");
             }
         });
+
+        // Shift+Alt and the middle button (M4d): claim the press before
+        // GtkTextView sees it (it would extend the selection, or paste the
+        // primary selection on press, `gtktextview.c:5864-5874`), then decide
+        // click or drag at GTK's drag threshold.
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(0);
+        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = self.downgrade();
+        drag.connect_drag_begin(move |gesture, x, y| {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let modifiers = modifiers_from_gdk(gesture.current_event_state());
+            let Some(kind) = block_gesture(gesture.current_button(), modifiers) else {
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            };
+            if !view.cursors_allowed() {
+                // Vim mode: GtkTextView keeps its own Shift+click and
+                // middle-click paste.
+                gesture.set_state(gtk::EventSequenceState::Denied);
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            view.imp().drag.set(Some(BlockDrag {
+                gesture: kind,
+                x,
+                y,
+                anchor: None,
+            }));
+        });
+        let weak = self.downgrade();
+        drag.connect_drag_update(move |_, dx, dy| {
+            if let Some(view) = weak.upgrade() {
+                view.drag_moved(dx, dy);
+            }
+        });
+        let weak = self.downgrade();
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(view) = weak.upgrade() {
+                view.drag_released();
+            }
+        });
+        self.add_controller(drag);
 
         // The key controller only carries out the pure plan. Backspace at
         // offset 0 and Delete at the end have no primary buffer edit to
@@ -401,6 +480,7 @@ impl GimbalView {
     /// Escape, and the M4 default after undo and redo.
     pub fn collapse_cursors(&self) {
         self.imp().line_goal.set(None);
+        self.imp().block.set(None);
         let extras: Vec<Extra> = self.imp().extras.borrow_mut().drain(..).collect();
         if extras.is_empty() {
             return;
@@ -581,8 +661,10 @@ impl GimbalView {
         *self.imp().idle.borrow_mut() = None;
         let edits = std::mem::take(&mut *self.imp().pending.borrow_mut());
         if !edits.is_empty() {
-            // An edit changes columns, so the goals no longer mean anything.
+            // An edit changes columns, so the goals no longer mean anything,
+            // and a block is a set of ordinary cursors from now on.
             self.clear_goals();
+            self.imp().block.set(None);
             REPLAYING.with(|flag| flag.set(true));
             for edit in edits {
                 for (start, end) in self.extras_back_to_front() {
@@ -783,9 +865,24 @@ impl GimbalView {
     /// (`gtk-4.22.4/gtk/gtktextview.c:6602-6830`). Pages, horizontal pages
     /// and the buffer ends collapse to the primary first (VS Code); GTK then
     /// moves the primary alone.
-    fn move_extras(&self, step: gtk::MovementStep, count: i32, extend: bool) {
+    fn move_extras(&self, step: gtk::MovementStep, count: i32, extend: bool) -> bool {
+        // M4d: in block mode, Shift+movement grows the block (or starts one
+        // at a lone primary). With free cursors and no block, each cursor
+        // extends on its own, as in M4c.
+        if extend
+            && count != 0
+            && self.imp().block_mode.get()
+            && (self.imp().block.get().is_some() || self.imp().extras.borrow().is_empty())
+        {
+            self.grow_block(step, count);
+            return true;
+        }
+        if !extend {
+            // Plain movement: a block becomes ordinary cursors, which move.
+            self.imp().block.set(None);
+        }
         if self.imp().extras.borrow().is_empty() || count == 0 {
-            return;
+            return false;
         }
         self.imp().line_goal.set(None);
         if matches!(
@@ -796,7 +893,7 @@ impl GimbalView {
         ) {
             crate::log_verbose!("cursors", "{step:?} collapses to the primary");
             self.collapse_cursors();
-            return;
+            return false;
         }
         let buffer = self.buffer();
         let extras = self.imp().extras.borrow();
@@ -834,6 +931,7 @@ impl GimbalView {
         }
         drop(extras);
         self.queue_draw();
+        false
     }
 
     /// One `move-cursor` step for a non-vertical movement, copied from
@@ -1001,6 +1099,286 @@ impl GimbalView {
         }
     }
 
+    // ----- M4d: block selection --------------------------------------------
+
+    fn cursors_allowed(&self) -> bool {
+        self.imp()
+            .cursors_allowed
+            .borrow()
+            .as_ref()
+            .is_none_or(|allowed| allowed())
+    }
+
+    /// The window's Vim check.
+    pub fn set_cursors_allowed(&self, allowed: impl Fn() -> bool + 'static) {
+        *self.imp().cursors_allowed.borrow_mut() = Some(Box::new(allowed));
+    }
+
+    /// Ctrl+Shift+B. Turning it off keeps the cursors as they are.
+    pub fn toggle_block_mode(&self) -> bool {
+        let on = !self.imp().block_mode.get();
+        self.imp().block_mode.set(on);
+        if !on {
+            self.imp().block.set(None);
+        }
+        self.changed();
+        crate::log!("cursors", "block mode {}", if on { "on" } else { "off" });
+        on
+    }
+
+    pub fn block_mode(&self) -> bool {
+        self.imp().block_mode.get()
+    }
+
+    /// For the status bar: `None` with block mode off and no block;
+    /// `Some(None)` in block mode with no block yet; `Some(Some((rows,
+    /// columns)))` while a block exists.
+    pub fn block_summary(&self) -> Option<Option<(usize, usize)>> {
+        let block = self.imp().block.get().map(|(anchor, head)| {
+            (
+                anchor.line.abs_diff(head.line) + 1,
+                anchor.column.abs_diff(head.column),
+            )
+        });
+        if block.is_some() || self.imp().block_mode.get() {
+            Some(block)
+        } else {
+            None
+        }
+    }
+
+    /// Make the cursors the block between `anchor` and `head`: the head's row
+    /// is the primary, the other rows are the extras.
+    pub fn set_block(&self, anchor: BlockPoint, head: BlockPoint) {
+        self.flush();
+        let text = self.full_text();
+        let tab_width = self.tab_width().max(1) as usize;
+        let (rows, primary) = block_selections(&text, anchor, head, tab_width);
+        let buffer = self.buffer();
+        let head_row = rows[primary];
+        buffer.select_range(
+            &buffer.iter_at_offset(head_row.head as i32),
+            &buffer.iter_at_offset(head_row.anchor as i32),
+        );
+        let others: Vec<Selection> = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != primary)
+            .map(|(_, row)| *row)
+            .collect();
+        self.set_extras(&others);
+        self.imp().block.set(Some((anchor, head)));
+        self.imp().line_goal.set(None);
+        self.queue_draw();
+        self.changed();
+    }
+
+    /// Replace the extras with `selections`, moving the marks that exist and
+    /// creating or deleting only the difference, so a block growing a row
+    /// at a time does not recreate a thousand marks per step.
+    fn set_extras(&self, selections: &[Selection]) {
+        let buffer = self.buffer();
+        {
+            let mut extras = self.imp().extras.borrow_mut();
+            while extras.len() > selections.len() {
+                if let Some(extra) = extras.pop() {
+                    buffer.delete_mark(&extra.anchor);
+                    buffer.delete_mark(&extra.head);
+                }
+            }
+            for (index, selection) in selections.iter().enumerate() {
+                let anchor = buffer.iter_at_offset(selection.anchor as i32);
+                let head = buffer.iter_at_offset(selection.head as i32);
+                if let Some(extra) = extras.get(index) {
+                    buffer.move_mark(&extra.anchor, &anchor);
+                    buffer.move_mark(&extra.head, &head);
+                    extra.goal_x.set(None);
+                } else {
+                    extras.push(Extra {
+                        anchor: buffer.create_mark(None, &anchor, false),
+                        head: buffer.create_mark(None, &head, false),
+                        goal_x: Cell::new(None),
+                    });
+                }
+            }
+        }
+        self.merge_extras();
+    }
+
+    /// Shift+movement in block mode: move the block's head by the step GTK
+    /// would have applied, then rebuild the rows. Left/Right move a column;
+    /// Up/Down (and Ctrl+Up/Down) a line; Home/End to column 0 or the head
+    /// line's end; PageUp/Down a screen of lines; Ctrl+Home/End the first or
+    /// last line. The column stops at the widest line end in the block.
+    fn grow_block(&self, step: gtk::MovementStep, count: i32) {
+        let started = std::time::Instant::now();
+        let buffer = self.buffer();
+        let text = self.full_text();
+        let tab_width = self.tab_width().max(1) as usize;
+        let (anchor, mut head) = self.imp().block.get().unwrap_or_else(|| {
+            let point = block_point_at(&text, buffer.cursor_position().max(0) as usize, tab_width);
+            (point, point)
+        });
+        let last_line = line_count(&text) - 1;
+        let shift_line =
+            |line: usize, by: i64| (line as i64 + by).clamp(0, last_line as i64) as usize;
+        match step {
+            gtk::MovementStep::LogicalPositions | gtk::MovementStep::VisualPositions => {
+                head.column = (head.column as i64 + i64::from(count)).max(0) as usize;
+            }
+            gtk::MovementStep::Words => {
+                let mut iter =
+                    buffer.iter_at_offset(block_point_offset(&text, head, tab_width) as i32);
+                if count > 0 {
+                    iter.forward_visible_word_ends(count);
+                } else {
+                    iter.backward_visible_word_starts(-count);
+                }
+                head.column = if iter.line() as usize == head.line {
+                    block_point_at(&text, iter.offset().max(0) as usize, tab_width).column
+                } else if count > 0 {
+                    line_end_column(&text, head.line, tab_width).unwrap_or(0)
+                } else {
+                    0
+                };
+            }
+            gtk::MovementStep::DisplayLines | gtk::MovementStep::Paragraphs => {
+                head.line = shift_line(head.line, i64::from(count));
+            }
+            gtk::MovementStep::DisplayLineEnds | gtk::MovementStep::ParagraphEnds => {
+                head.column = if count < 0 {
+                    0
+                } else {
+                    line_end_column(&text, head.line, tab_width).unwrap_or(0)
+                };
+            }
+            gtk::MovementStep::Pages => {
+                let rect = self.visible_rect();
+                let (top, _) = self.line_at_y(rect.y());
+                let (bottom, _) = self.line_at_y(rect.y() + rect.height());
+                let page = (bottom.line() - top.line()).max(1);
+                head.line = shift_line(head.line, i64::from(count) * i64::from(page));
+            }
+            gtk::MovementStep::BufferEnds => {
+                head.line = if count < 0 { 0 } else { last_line };
+            }
+            _ => return,
+        }
+        let widest = widest_line_end(
+            &text,
+            anchor.line.min(head.line),
+            anchor.line.max(head.line),
+            tab_width,
+        );
+        head.column = head.column.min(widest.max(anchor.column));
+        self.set_block(anchor, head);
+        self.scroll_mark_onscreen(&buffer.get_insert());
+        crate::log_verbose!(
+            "cursors",
+            "block {}:{} to {}:{} in {:?}",
+            anchor.line + 1,
+            anchor.column + 1,
+            head.line + 1,
+            head.column + 1,
+            started.elapsed()
+        );
+    }
+
+    /// The block corner under a widget point: its line (the last line below
+    /// the text) and the display column the x falls in, counted in cells of
+    /// the view's font, so it can lie past a short line's end and the block
+    /// keeps its width.
+    fn block_point_at_widget(&self, x: f64, y: f64) -> BlockPoint {
+        let (x, y) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let (line_start, _) = self.line_at_y(y.max(0));
+        let line = line_start.line().max(0) as usize;
+        let start_x = self.iter_location(&line_start).x();
+        let (cell, _) = self.create_pango_layout(Some("x")).pixel_size();
+        let column = if x <= start_x {
+            0
+        } else {
+            (f64::from(x - start_x) / f64::from(cell.max(1))).round() as usize
+        };
+        BlockPoint::new(line, column)
+    }
+
+    fn drag_threshold(&self) -> i32 {
+        gtk::Settings::default().map_or(8, |settings| settings.gtk_dnd_drag_threshold())
+    }
+
+    fn drag_moved(&self, dx: f64, dy: f64) {
+        let Some(mut drag) = self.imp().drag.get() else {
+            return;
+        };
+        if drag.anchor.is_none() {
+            if !passed_drag_threshold(dx, dy, self.drag_threshold()) {
+                return;
+            }
+            self.collapse_cursors();
+            drag.anchor = Some(self.block_point_at_widget(drag.x, drag.y));
+            crate::log!("cursors", "a {:?} drag started a block", drag.gesture);
+        }
+        let Some(anchor) = drag.anchor else {
+            return;
+        };
+        self.imp().drag.set(Some(drag));
+        let head = self.block_point_at_widget(drag.x + dx, drag.y + dy);
+        self.set_block(anchor, head);
+        self.scroll_mark_onscreen(&self.buffer().get_insert());
+    }
+
+    fn drag_released(&self) {
+        let Some(drag) = self.imp().drag.take() else {
+            return;
+        };
+        let (x, y) =
+            self.window_to_buffer_coords(gtk::TextWindowType::Widget, drag.x as i32, drag.y as i32);
+        match block_release(drag.gesture, drag.anchor.is_some()) {
+            BlockRelease::ToggleCursor => {
+                let offset = self.nearest_click_offset(x, y);
+                self.toggle_cursor_at(offset);
+            }
+            BlockRelease::PastePrimary => self.paste_primary_at(self.nearest_click_offset(x, y)),
+            BlockRelease::EndBlock => {
+                if let Some((anchor, head)) = self.imp().block.get() {
+                    crate::log!(
+                        "cursors",
+                        "dragged a block {}:{} to {}:{} ({} cursors)",
+                        anchor.line + 1,
+                        anchor.column + 1,
+                        head.line + 1,
+                        head.column + 1,
+                        self.cursor_count()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A middle click without a drag: what GtkTextView does on the press
+    /// (`gtktextview.c:5864-5874`), done on the release instead, so the
+    /// press can still become a block drag. It follows
+    /// `gtk-enable-primary-paste`.
+    fn paste_primary_at(&self, offset: usize) {
+        let enabled =
+            gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_primary_paste());
+        if !enabled {
+            crate::log!(
+                "cursors",
+                "middle click: primary paste is off (gtk-enable-primary-paste)"
+            );
+            return;
+        }
+        self.collapse_cursors();
+        let buffer = self.buffer();
+        let at = buffer.iter_at_offset(offset as i32);
+        buffer.paste_clipboard(&self.primary_clipboard(), Some(&at), self.is_editable());
+        crate::log!(
+            "cursors",
+            "middle click pasted the primary selection at offset {offset}"
+        );
+    }
+
     // ----- M4c: matches ----------------------------------------------------
 
     fn full_text(&self) -> String {
@@ -1113,10 +1491,19 @@ impl GimbalView {
             return false;
         }
         let set = self.cursor_set();
-        let Some(copied) = copy_text(&self.full_text(), set.selections()) else {
+        let is_block = self.imp().block.get().is_some();
+        // A block keeps its short (empty) rows, so the clipboard has one line
+        // per row; free cursors copy only what they selected (M4c).
+        let copied = if is_block {
+            copy_rows(&self.full_text(), set.selections())
+        } else {
+            copy_text(&self.full_text(), set.selections())
+        };
+        let Some(copied) = copied else {
             return false;
         };
         self.set_clipboard_text(&copied);
+        BLOCK_CLIPBOARD.with(|slot| *slot.borrow_mut() = is_block.then(|| copied.clone()));
         let pieces = set.selections().iter().filter(|s| !s.is_empty()).count();
         if cut && self.is_editable() {
             self.flush();
@@ -1131,6 +1518,7 @@ impl GimbalView {
             REPLAYING.with(|flag| flag.set(false));
             buffer.end_user_action();
             self.clear_goals();
+            self.imp().block.set(None);
             self.merge_extras();
         }
         self.queue_draw();
@@ -1148,14 +1536,16 @@ impl GimbalView {
     /// read is asynchronous; the edit itself happens in one go inside the
     /// callback, so it is still one user action and one undo step.
     fn paste_at_all_cursors(&self) -> bool {
-        if self.imp().extras.borrow().is_empty() || !self.is_editable() {
+        let extras = !self.imp().extras.borrow().is_empty();
+        let block_pending = BLOCK_CLIPBOARD.with(|slot| slot.borrow().is_some());
+        if !self.is_editable() || (!extras && !block_pending) {
             return false;
         }
         #[cfg(test)]
         {
             let held = self.imp().test_clipboard.borrow().clone();
             if let Some(text) = held {
-                self.paste_text(&text);
+                self.paste_received(&text);
                 return true;
             }
         }
@@ -1166,12 +1556,72 @@ impl GimbalView {
                     return;
                 };
                 match result {
-                    Ok(Some(text)) => view.paste_text(&text),
+                    Ok(Some(text)) => view.paste_received(&text),
                     Ok(None) => crate::log!("cursors", "paste: the clipboard has no text"),
                     Err(error) => crate::log!("cursors", "paste: {error}"),
                 }
             });
         true
+    }
+
+    /// The clipboard text has arrived. With extras it goes to every cursor
+    /// (M4c). At one cursor it is a block paste when it is exactly the last
+    /// block copy, and otherwise the plain paste GtkTextView would have done.
+    fn paste_received(&self, text: &str) {
+        if !self.imp().extras.borrow().is_empty() {
+            self.paste_text(text);
+            return;
+        }
+        let is_block = BLOCK_CLIPBOARD.with(|slot| slot.borrow().as_deref() == Some(text));
+        if is_block {
+            self.paste_block(text);
+            return;
+        }
+        // The clipboard has moved on; later pastes go straight to GTK.
+        BLOCK_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
+        let buffer = self.buffer();
+        let editable = self.is_editable();
+        buffer.begin_user_action();
+        buffer.delete_selection(true, editable);
+        buffer.insert_interactive_at_cursor(text, editable);
+        buffer.end_user_action();
+        self.scroll_mark_onscreen(&buffer.get_insert());
+    }
+
+    /// Paste a copied block at the one cursor: row *i* at the cursor's
+    /// column on the cursor's line + *i*, no padding, new lines past the end,
+    /// one undo step (M4d).
+    fn paste_block(&self, text: &str) {
+        self.flush();
+        let buffer = self.buffer();
+        let editable = self.is_editable();
+        let tab_width = self.tab_width().max(1) as usize;
+        buffer.begin_user_action();
+        buffer.delete_selection(true, editable);
+        let full = self.full_text();
+        let at = block_point_at(&full, buffer.cursor_position().max(0) as usize, tab_width);
+        let plan = block_paste_plan(&full, at, text, tab_width);
+        REPLAYING.with(|flag| flag.set(true));
+        for edit in plan.edits.iter().rev() {
+            let mut begin = buffer.iter_at_offset(edit.start as i32);
+            if edit.end > edit.start {
+                let mut finish = buffer.iter_at_offset(edit.end as i32);
+                buffer.delete(&mut begin, &mut finish);
+            }
+            let mut at = buffer.iter_at_offset(edit.start as i32);
+            buffer.insert(&mut at, &edit.text);
+        }
+        REPLAYING.with(|flag| flag.set(false));
+        buffer.end_user_action();
+        self.scroll_mark_onscreen(&buffer.get_insert());
+        self.changed();
+        crate::log!(
+            "cursors",
+            "pasted a block of {} row(s) at {}:{}",
+            text.split('\n').count(),
+            at.line + 1,
+            at.column + 1
+        );
     }
 
     fn set_clipboard_text(&self, text: &str) {
@@ -1219,6 +1669,7 @@ impl GimbalView {
         REPLAYING.with(|flag| flag.set(false));
         buffer.end_user_action();
         self.clear_goals();
+        self.imp().block.set(None);
         self.merge_extras();
         self.scroll_mark_onscreen(&buffer.get_insert());
         self.queue_draw();
@@ -1390,6 +1841,13 @@ impl GimbalView {
         let width = strong.width() as f64 / pango::SCALE as f64;
         width.max(1.0) as f32
     }
+}
+
+/// Tests: forget the last block copy, so it cannot leak from one test into
+/// the next on the shared GTK test thread.
+#[cfg(test)]
+pub(crate) fn clear_block_clipboard() {
+    BLOCK_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// GtkTextView's primary selection, in character offsets.
