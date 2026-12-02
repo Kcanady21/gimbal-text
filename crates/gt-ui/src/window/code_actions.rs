@@ -655,6 +655,19 @@ impl EditorWindow {
         };
         let Some((document, features)) = self.open_document(&tab).filter(|_| format_allowed(&tab))
         else {
+            let doc = tab.lsp.borrow();
+            crate::log!(
+                "format",
+                "not sent for {}: client {:?}, open {}, loaded {}, loading {}, allowed {}",
+                tab.name.borrow(),
+                doc.client
+                    .map(|client| self.state.lsp.borrow().state(client)),
+                doc.open,
+                tab.loaded.get(),
+                tab.loading.get(),
+                format_allowed(&tab)
+            );
+            drop(doc);
             self.toast("This language server can't format");
             return;
         };
@@ -666,6 +679,11 @@ impl EditorWindow {
         });
         let range = range.filter(|_| features.range_formatting);
         if range.is_none() && !features.formatting {
+            crate::log!(
+                "format",
+                "not sent for {}: the server offers no formatting ({features:?})",
+                tab.name.borrow()
+            );
             self.toast("This language server can't format");
             return;
         }

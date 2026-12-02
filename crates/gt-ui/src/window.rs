@@ -194,6 +194,10 @@ pub struct Document {
     snapshot: RefCell<Option<glib::SourceId>>,
     loading: Cell<bool>,
     suppress_monitor: Cell<bool>,
+    /// The file's on-disk stamp (modification time, size) when this tab last
+    /// loaded or saved it. A monitor event for a file whose stamp hasn't
+    /// changed is stale and is ignored (see [`monitor_action`]).
+    disk_stamp: Cell<Option<DiskStamp>>,
     notice: Cell<Notice>,
     /// The file's contents have arrived; an unreadable or still-loading path
     /// must never be saved as an empty buffer.
@@ -322,6 +326,7 @@ impl Document {
             snapshot: RefCell::new(None),
             loading: Cell::new(false),
             suppress_monitor: Cell::new(false),
+            disk_stamp: Cell::new(None),
             notice: Cell::new(Notice::None),
             loaded: Cell::new(false),
             generated: Cell::new(false),
@@ -5514,6 +5519,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&Some(path.to_path_buf()));
+        tab.disk_stamp.set(DiskStamp::of(path));
         tab.loaded.set(true);
         tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
@@ -5617,6 +5623,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&path);
+        tab.disk_stamp.set(path.as_deref().and_then(DiskStamp::of));
         tab.loaded.set(true);
         tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
@@ -5810,6 +5817,7 @@ impl EditorWindow {
 
     fn finish_admin_save(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, done: SaveDone) {
         tab.buffer.set_modified(false);
+        tab.disk_stamp.set(DiskStamp::of(path));
         tab.admin.set(true);
         *tab.file.borrow_mut() = Some(gio::File::for_path(path));
         *tab.path.borrow_mut() = Some(path.to_path_buf());
@@ -5898,6 +5906,7 @@ impl EditorWindow {
     fn finish_save(self: &Rc<Self>, tab: &Rc<Tab>, target: &gio::File, done: SaveDone) {
         tab.buffer.set_modified(false);
         let path = target.path();
+        tab.disk_stamp.set(path.as_deref().and_then(DiskStamp::of));
         *tab.file.borrow_mut() = Some(target.clone());
         *tab.path.borrow_mut() = path.clone();
         let generated = path.as_deref().is_some_and(paths::is_generated);
@@ -5996,11 +6005,21 @@ impl EditorWindow {
                         ui.sync_banner();
                         return;
                     }
-                    if tab.buffer.is_modified() {
-                        tab.notice.set(Notice::Reload);
-                        ui.sync_banner();
-                    } else {
-                        ui.reload_tab(&tab);
+                    match monitor_action(
+                        tab.disk_stamp.get(),
+                        DiskStamp::of(&path),
+                        tab.buffer.is_modified(),
+                    ) {
+                        MonitorAction::Ignore => crate::log_verbose!(
+                            "file",
+                            "{} is unchanged on disk; ignored a stale {event:?}",
+                            path.display()
+                        ),
+                        MonitorAction::Notice => {
+                            tab.notice.set(Notice::Reload);
+                            ui.sync_banner();
+                        }
+                        MonitorAction::Reload => ui.reload_tab(&tab),
                     }
                 }
                 _ => {}
@@ -8914,6 +8933,61 @@ fn completion_popup_visible(completion: &sourceview5::Completion) -> bool {
     false
 }
 
+/// A file's modification time (nanoseconds since the epoch) and size: what
+/// tells a real change on disk from a monitor event about a write the tab
+/// already has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskStamp {
+    modified_ns: u128,
+    size: u64,
+}
+
+impl DiskStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified_ns = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self {
+            modified_ns,
+            size: metadata.len(),
+        })
+    }
+}
+
+/// What a file monitor's "changed" event does to a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MonitorAction {
+    /// The file on disk is the one the tab loaded or saved: the event is
+    /// stale. GLib shares one inotify watch per folder, so a monitor made
+    /// right after a write still receives that write's events, and the
+    /// "changes done" hint for the tab's own save can come after the save's
+    /// 600 ms mute. Before this, both reloaded the tab for nothing; a reload
+    /// running while the user typed could mangle the end of the text.
+    Ignore,
+    /// Changed on disk while the tab has unsaved edits: ask (the banner).
+    Notice,
+    /// Changed on disk and the tab is clean: reload.
+    Reload,
+}
+
+pub(crate) fn monitor_action(
+    known: Option<DiskStamp>,
+    now: Option<DiskStamp>,
+    modified: bool,
+) -> MonitorAction {
+    if known.is_some() && known == now {
+        MonitorAction::Ignore
+    } else if modified {
+        MonitorAction::Notice
+    } else {
+        MonitorAction::Reload
+    }
+}
+
 /// The status bar's position, with the cursor count once there are extras
 /// (`Ln 3, Col 5 · 4 cursors`, M4c) and block mode (M4d): `· block` while
 /// it is on, `· block 4×6` (rows × columns) while a block exists.
@@ -9766,6 +9840,66 @@ mod tests {
             child = current.next_sibling();
         }
         labels
+    }
+
+    #[test]
+    fn a_monitor_event_for_an_unchanged_file_is_ignored() {
+        let stamp = |modified_ns, size| DiskStamp { modified_ns, size };
+        let known = Some(stamp(1_000, 10));
+        assert_eq!(monitor_action(known, known, false), MonitorAction::Ignore);
+        assert_eq!(monitor_action(known, known, true), MonitorAction::Ignore);
+        assert_eq!(
+            monitor_action(known, Some(stamp(2_000, 10)), false),
+            MonitorAction::Reload,
+            "a newer write"
+        );
+        assert_eq!(
+            monitor_action(known, Some(stamp(1_000, 11)), false),
+            MonitorAction::Reload,
+            "a different size"
+        );
+        assert_eq!(
+            monitor_action(known, Some(stamp(2_000, 10)), true),
+            MonitorAction::Notice
+        );
+        assert_eq!(
+            monitor_action(None, Some(stamp(1_000, 10)), false),
+            MonitorAction::Reload,
+            "no stamp known (never loaded): reload as before"
+        );
+        assert_eq!(monitor_action(known, None, false), MonitorAction::Reload);
+    }
+
+    #[gtk::test]
+    fn a_file_written_on_disk_after_opening_reloads_and_a_stale_event_does_not() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("watched.txt");
+        std::fs::write(&path, "one\n").expect("a file");
+        ui.open_path(&path);
+        let tab = ui.current_tab().expect("the tab");
+        settle(|| tab.loaded.get() && tab.buffer.char_count() > 0);
+        let stamp = tab.disk_stamp.get();
+        assert!(stamp.is_some(), "the load recorded the file's stamp");
+        assert_eq!(stamp, DiskStamp::of(&path), "and it is the file's");
+        // A real change: new bytes, a new stamp, and the clean tab reloads.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "two\nlines\n").expect("a change");
+        // The loader streams the text in before the load finishes; wait for
+        // the end of the load, which records the stamp.
+        settle(|| {
+            !tab.loading.get()
+                && tab
+                    .buffer
+                    .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+                    .starts_with("two")
+        });
+        assert_ne!(
+            tab.disk_stamp.get(),
+            stamp,
+            "the reload recorded the new stamp"
+        );
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
     }
 
     pub(super) fn settle(done: impl Fn() -> bool) {

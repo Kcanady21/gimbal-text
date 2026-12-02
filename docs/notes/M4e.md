@@ -202,3 +202,58 @@ See sections 0, 3 and 6. **[observed]**
 - **A snippet trigger + Tab** with extras (collapses).
 - **Rename (F2) with extra cursors** in a real server (rust-analyzer).
 - **Alt+Return in the find bar,** through Mango.
+
+## After M4e: the flaky formatting test was a real reload bug
+**[observed]** `fake_formatting_uses_the_selection_and_the_save_deadline` (M3c)
+failed in about one full-suite run in five, in two ways.
+
+**First mode: no format request was sent.** The new "format not sent" log line
+said `loading true`: the tab was loading again when Format ran.
+
+**Second mode: the slow-format save mangled the end of the text.** It wrote
+`lat` in one run and `late\n\n` in another. An edit tracer showed no code
+path making that edit: it was an async reload streaming into the buffer
+while the test typed.
+
+**The cause, the same in both:**
+- **The setup:** the test writes `main.rs`, `slow.rs` and `.editorconfig` into
+  a project the sidebar already watches, then opens the files.
+- **Stale events:** GLib shares one inotify watch per folder, so each new file
+  monitor still received Created, Changed and ChangesDoneHint for those
+  earlier writes.
+- **A reload for nothing:** the handler saw a clean tab and reloaded it.
+- **The same after a save:** the "changes done" hint for the tab's own save
+  can arrive after the save's 600 ms mute.
+
+The diagnostics test's flake (`the_fake_server_draws_and_replaces_diagnostics`,
+"ignored a concurrent load") is the same reload.
+
+**The fix (`window.rs`):**
+- each tab records its file's `DiskStamp` (modification time in ns, size)
+  when it loads or saves;
+- the monitor goes through the pure `monitor_action`: an event for a file
+  whose stamp hasn't changed is ignored (logged verbose); otherwise it asks
+  (a modified tab) or reloads, as before.
+
+This is a real app fix, not just a test fix: a file opened right after another
+program wrote it reloaded for nothing, and a reload running while the user
+types could mangle the end of the text.
+
+**Measured:**
+
+| Where | Before | After |
+|---|---|---|
+| Full suite on a private display | failed 1 in 5 runs | 0 in 10 runs (3–6 stale events ignored per run) |
+| The test alone, on Kyle's desktop | failed 4 in 40 runs | — |
+| The test alone, on a private display | — | 0 in 60 runs |
+
+The desktop failures also had his typing landing in the test windows.
+
+**Since `28537a0`,** `check.sh` runs the tests on a private display
+(`scripts/headless.sh`).
+
+**Tests:** `monitor_action`'s cases, and a UI test that the load records the
+stamp and a real change on disk still reloads.
+
+`format_document` now logs why a request isn't sent (no server, not open,
+loading, not allowed, or no formatting capability).
