@@ -78,6 +78,14 @@ impl Fallback {
         }
     }
 
+    /// Whether this outline is shown even when the document's server has
+    /// `documentSymbol`. nixd's outline is the full syntax tree, down to
+    /// strings, list items and the words of `lib.mkIf`, without merging dotted
+    /// and nested forms, so Nix files keep the editor's own (Kyle, Dec 1).
+    pub fn preferred_over_server(self) -> bool {
+        matches!(self, Self::Nix { .. })
+    }
+
     pub fn source(self) -> &'static str {
         match self {
             Self::Markdown => "the Markdown outline",
@@ -317,6 +325,16 @@ impl<'a> Lines<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nix_keeps_the_editor_outline_and_markdown_takes_the_servers() {
+        let module = Fallback::for_language("nix", Some(Path::new("/etc/nixos/configuration.nix")));
+        let flake = Fallback::for_language("nix", Some(Path::new("/etc/nixos/flake.nix")));
+        let notes = Fallback::for_language("markdown", Some(Path::new("notes.md")));
+        assert!(module.is_some_and(Fallback::preferred_over_server));
+        assert!(flake.is_some_and(Fallback::preferred_over_server));
+        assert!(!notes.is_some_and(Fallback::preferred_over_server));
+    }
 
     #[test]
     fn server_shapes_and_filter_preserve_the_jump() {

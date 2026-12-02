@@ -78,3 +78,15 @@
 - **[observed]** `scripts/check.sh` passed twice in a row: formatting, Clippy with warnings denied, the workspace tests, the release build and `cargo deny check`. [First pass](/tmp/gimbal-text-r2/check1.log) · [Second pass](/tmp/gimbal-text-r2/check2.log)
 - **[observed]** No Git command ran in this round.
 
+
+## After r2 — Nix files keep the editor's outline (Claude, Dec 1)
+
+- **[observed]** In the Gimbal OS VM, real nixd 2.9.4 got Gimbal Text's settings for `/etc/nixos` and `gimbal-vm` through `workspace/configuration`. Completion after `services.openssh.` gave 30 options. Hover on `enable` showed the option's type and description. `home.` completed Home Manager options, and nixfmt formatted through `textDocument/formatting`. gimbal-nix `6265c3b` installs nixd and nixfmt.
+- **[observed]** nixd's `documentSymbol` for `configuration.nix` is the full syntax tree:
+  - an "(anonymous lambda)" root;
+  - every string, list item, boolean and number as a row;
+  - the words of `lib.mkIf (config.gimbal.swap.mode == "hibernate") 16` as separate children;
+  - an SSH public key;
+  - no merging of dotted and nested forms.
+- **[read]** Kyle chose to keep the editor's outline for Nix. `Fallback::preferred_over_server` (true for Nix) stops the Outline page asking a server for `documentSymbol` on `.nix` files. nixd still serves completion, hover, diagnostics and formatting. Markdown still prefers the server's outline (marksman's matches the fallback).
+- **[observed]** `a_nix_file_keeps_the_editor_outline_with_a_symbol_server_running` runs the fake server, which has `documentSymbol`, as the Nix server. It checks that the page stays "From the Nix outline" through an edit, and that no `documentSymbol` request is sent. It fails with the rule removed, and passes with it.

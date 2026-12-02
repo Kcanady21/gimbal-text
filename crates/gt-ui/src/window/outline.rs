@@ -40,9 +40,12 @@ impl EditorWindow {
             tab.language.borrow().as_ref().and_then(|language| {
                 Fallback::for_language(language.id().as_str(), path.as_deref())
             });
+        // Nix files keep the editor's outline even with nixd running.
+        let ask_server = !fallback.is_some_and(Fallback::preferred_over_server);
         let server = {
             let doc = tab.lsp.borrow();
             doc.client
+                .filter(|_| ask_server)
                 .filter(|&client| {
                     let manager = self.state.lsp.borrow();
                     doc.open

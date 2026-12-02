@@ -253,6 +253,36 @@ fn flat_symbols_replace_cancelled_results_after_a_burst_of_edits() {
 }
 
 #[gtk::test]
+fn a_nix_file_keeps_the_editor_outline_with_a_symbol_server_running() {
+    let Some(fake) = fake_server_path() else {
+        return;
+    };
+    let (ui, project) = fixture();
+    let path = project.join("configuration.nix");
+    let wire = project.join("nix-symbols.log");
+    let command = vec![
+        fake.to_string_lossy().into_owned(),
+        "--log".into(),
+        wire.to_string_lossy().into_owned(),
+    ];
+    ui.state.set_lsp_command_for_test("nix", command);
+    std::fs::write(&path, NIX).unwrap();
+    let tab = open(&ui, &path);
+    settle(|| tab.lsp_open());
+    assert!(tab.lsp_open());
+    dispatch(&ui, "view.outline");
+    assert_eq!(wait_source(&ui, "From the Nix outline")[0].name, "let");
+    // An edit would ask a symbol server again; the Nix outline must not.
+    tab.buffer.insert(&mut tab.buffer.end_iter(), "\n");
+    let wire_text = || std::fs::read_to_string(&wire).unwrap_or_default();
+    settle(|| wire_text().contains("\"method\":\"textDocument/didChange\""));
+    assert!(wire_text().contains("\"method\":\"textDocument/didChange\""));
+    assert!(!wire_text().contains("\"method\":\"textDocument/documentSymbol\""));
+    assert_eq!(ui.sidebar_outline().snapshot().0, "From the Nix outline");
+    done(&ui, &project);
+}
+
+#[gtk::test]
 fn a_ready_server_without_a_symbol_provider_keeps_the_fallback() {
     let Some(fake) = fake_server_path() else {
         return;
