@@ -51,9 +51,9 @@ Comment:
  graphene-sys 0.22.9 - MIT
  gsk4 0.11.5 - MIT
  gsk4-sys 0.11.5 - MIT
- gt-core 0.1.0 - GPL-3.0-or-later
- gt-save-root 0.1.0 - GPL-3.0-or-later
- gt-ui 0.1.0 - GPL-3.0-or-later
+ gt-core 0.1.1 - GPL-3.0-or-later
+ gt-save-root 0.1.1 - GPL-3.0-or-later
+ gt-ui 0.1.1 - GPL-3.0-or-later
  gtk4 0.11.5 - MIT
  gtk4-macros 0.11.5 - MIT
  gtk4-sys 0.11.5 - MIT
