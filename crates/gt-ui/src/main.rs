@@ -43,6 +43,13 @@ thread_local! {
 }
 
 fn main() -> glib::ExitCode {
+    // Before anything else: under sudo, GTK would only say "Failed to open
+    // display", and the log would land in root's home.
+    if cli::running_as_root() {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        eprint!("{}", cli::root_refusal(&args));
+        return glib::ExitCode::FAILURE;
+    }
     log::start();
     log::install_panic_hook();
     log::install_glib_writer();

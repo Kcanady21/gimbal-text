@@ -29,6 +29,53 @@ Options:
   -V, --version      Show the version and exit
 ";
 
+/// Whether this process runs as root, as it does under `sudo`. The app never
+/// does: under `sudo` it can't reach the desktop's display (sudo drops
+/// `WAYLAND_DISPLAY`, so GTK only says "Failed to open display"), and an editor
+/// running as root can change any file. Saving a system file goes through
+/// `pkexec` and `gimbal-text-save-root` instead (gt-ui `root.rs`).
+pub fn running_as_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// What `gimbal-text` prints, instead of starting, when it runs as root.
+/// `args` are the arguments after the program name; the suggested command
+/// repeats them.
+pub fn root_refusal(args: &[OsString]) -> String {
+    let mut command = String::from("gimbal-text");
+    for arg in args {
+        command.push(' ');
+        command.push_str(&shell_quote(&arg.to_string_lossy()));
+    }
+    format!(
+        "\
+Gimbal Text doesn't run with sudo or as root.
+
+Under sudo it can't open a window on your screen, and an editor running as
+root could change any file on the system by mistake. Run it as yourself:
+
+    {command}
+
+It can still edit system files: when you save one that needs administrator
+rights, it asks for your password and saves just that file.
+"
+    )
+}
+
+/// `arg` as one shell word: unchanged when it only has characters the shell
+/// leaves alone, otherwise in single quotes.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:+=@%,-".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
 /// One file to open. `line` and `column` are 1-based, as the user typed them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRequest {
@@ -257,6 +304,40 @@ fn suffix_number(text: &str) -> Result<Option<u32>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_root_message_repeats_the_command_without_sudo() {
+        let args = [
+            OsString::from("/etc/nixos/configuration.nix"),
+            OsString::from("+12"),
+        ];
+        let message = root_refusal(&args);
+        assert!(message.starts_with("Gimbal Text doesn't run with sudo or as root."));
+        assert!(message.contains("\n    gimbal-text /etc/nixos/configuration.nix +12\n"));
+        assert!(message.contains("asks for your password"));
+        assert!(!message.contains("sudo gimbal-text"));
+    }
+
+    #[test]
+    fn the_suggested_command_quotes_what_the_shell_would_split() {
+        let args = [
+            OsString::from("/home/k/03.) Code/a b.txt"),
+            OsString::from("it's"),
+            OsString::from(""),
+        ];
+        let message = root_refusal(&args);
+        assert!(
+            message.contains("gimbal-text '/home/k/03.) Code/a b.txt' 'it'\\''s' ''\n"),
+            "{message}"
+        );
+        assert_eq!(root_refusal(&[]).lines().nth(5), Some("    gimbal-text"));
+    }
+
+    #[test]
+    fn tests_do_not_run_as_root() {
+        // The check itself: a normal test run is not root.
+        assert!(!running_as_root());
+    }
+
     use super::*;
 
     fn args(items: &[&str]) -> Vec<OsString> {
