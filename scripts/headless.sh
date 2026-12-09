@@ -13,8 +13,8 @@
 #      session. Override the binary with GIMBAL_TEXT_TEST_MANGO. Never
 #      /usr/bin/mango;
 #   2. a private gtk4-broadwayd on 127.0.0.1, if that Mango isn't there;
-#   3. the desktop itself, with a warning, if neither is available, or
-#      always with GIMBAL_TEXT_TEST_DISPLAY=session.
+#   3. nothing: it stops with an error if neither is available. The desktop
+#      itself only with GIMBAL_TEXT_TEST_DISPLAY=session.
 #
 # Whatever it starts, it stops on exit, by PID.
 set -euo pipefail
@@ -50,6 +50,10 @@ cleanup() {
             kill -TERM "$server_pid" 2>/dev/null || true
         fi
         wait "$server_pid" 2>/dev/null || true
+        if [[ $kind == broadway && -n $socket ]]; then
+            rm -f -- "${runtime}/broadway${socket#:}.socket" \
+                "${runtime}/broadway$((${socket#:} + 1)).socket"
+        fi
     fi
     rm -rf -- "$scratch"
 }
@@ -84,24 +88,53 @@ start_mango() {
     return 1
 }
 
+# Whether display :N is taken: a server listens on either of its socket
+# names. A socket file nobody listens on is left over (gtk4-broadwayd doesn't
+# remove its own when stopped) and is removed.
+broadway_in_use() {
+    local n sock listening
+    listening="$(ss -xl 2>/dev/null || true)"
+    for n in "$1" $(($1 + 1)); do
+        sock="${runtime}/broadway${n}.socket"
+        [[ -e $sock ]] || continue
+        if grep -qF " $sock " <<<"$listening"; then
+            return 0
+        fi
+        rm -f -- "$sock"
+    done
+    return 1
+}
+
 start_broadway() {
     command -v gtk4-broadwayd >/dev/null || return 1
-    local display
+    local display n sock
     for display in $(seq 40 60); do
-        [[ -e "${runtime}/broadway${display}.socket" ]] && continue
+        # GTK names display :N's socket broadway<N+1>.socket (GTK 4.24 on
+        # Gimbal OS, Dec 9, 2026); skip a display if either name is taken.
+        broadway_in_use "$display" && continue
         gtk4-broadwayd --address 127.0.0.1 --port $((9000 + display)) ":${display}" \
             >"${scratch}/broadway.log" 2>&1 </dev/null &
         server_pid=$!
         kind=broadway
         for _ in $(seq 1 30); do
             kill -0 "$server_pid" 2>/dev/null || break
-            if [[ -e "${runtime}/broadway${display}.socket" ]]; then
-                socket=":${display}"
-                return 0
-            fi
+            for n in "$display" $((display + 1)); do
+                sock="${runtime}/broadway${n}.socket"
+                if [[ -S $sock ]] && grep -q "$sock" "${scratch}/broadway.log" 2>/dev/null; then
+                    socket=":${display}"
+                    return 0
+                fi
+            done
             sleep 0.1
         done
+        # It never came up: stop it before trying the next display, so no
+        # server is left behind (Dec 9: 21 were, one per display tried).
+        if kill -0 "$server_pid" 2>/dev/null; then
+            kill -TERM "$server_pid" 2>/dev/null || true
+        fi
+        wait "$server_pid" 2>/dev/null || true
         server_pid=""
+        kind=""
     done
     return 1
 }
@@ -127,8 +160,11 @@ if start_broadway; then
         GDK_BACKEND=broadway BROADWAY_DISPLAY="$socket" "$@" || status=$?
     exit "$status"
 fi
-echo "headless.sh: no private display (no ~/mango/build-local/mango or gtk4-broadwayd);" \
-    "test windows will open on the desktop" >&2
-status=0
-"$@" || status=$?
-exit "$status"
+# Never fall back to the desktop on our own: on Kyle's Gimbal OS desktop
+# (Dec 9, 2026) gtk4-broadwayd wasn't on PATH, this script fell through to the
+# desktop, and dozens of test windows opened while he worked. The desktop is
+# used only when asked for by name (GIMBAL_TEXT_TEST_DISPLAY=session).
+echo "headless.sh: no private display: no ~/mango/build-local/mango and no gtk4-broadwayd" \
+    "on PATH (on Gimbal OS: nix-shell -p gtk4.out). Not running, so no test window" \
+    "opens on the desktop. To run on the desktop anyway: GIMBAL_TEXT_TEST_DISPLAY=session." >&2
+exit 3
