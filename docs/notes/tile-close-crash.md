@@ -73,3 +73,15 @@ serde_json `>= 1.0.157` for 0649 and 0650, `>= 1.0.156` for 0659.
 
 - In a split, close tiles with ✕, Ctrl+W and the tile menu's Close; with a
   modified file, the Save changes? dialog still comes up first.
+
+## Released as 0.1.2 (Dec 10, Kyle: "Release Gimbal Text")
+
+- `Release 0.1.2` = 1491d1d (version bump; `scripts/check.sh` passes on it),
+  tag `v0.1.2`, pushed with main (65131ff's headless.sh fix went out too).
+- gimbal-nix 412865d moves the input to v0.1.2 and adds the What's new
+  entry; pushed `main` = `stable` = 412865d together with 465151d (ArtCraft
+  agents setting, Kyle: "Yes, push both"). Kyle's system built from it
+  without switching, with gimbal-text-0.1.2 in it.
+- Package cache refreshed from 412865d: gimbal-cache c438797, 9 paths,
+  `nix store verify` with gimbal-cache-2 exits 0.
+- Kyle: `gimbal update`, then try the hand checks above.
