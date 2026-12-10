@@ -2338,6 +2338,15 @@ impl EditorWindow {
         self.workspace.borrow_mut().as_mut().map(write)
     }
 
+    /// The position of a view in `tabs`. The list's borrow ends before this
+    /// returns, so the caller may change `tabs` afterwards. Looking the index
+    /// up inside an `if let` condition instead keeps `tabs` borrowed for the
+    /// whole block, and closing a tile from there panicked ("RefCell already
+    /// borrowed") and took the app down.
+    fn tab_index(&self, raw: u64) -> Option<usize> {
+        self.tabs.borrow().iter().position(|tab| tab.id == raw)
+    }
+
     fn tab_by_id(&self, id: TabId) -> Option<Rc<Tab>> {
         self.tabs
             .borrow()
@@ -2859,7 +2868,7 @@ impl EditorWindow {
 
     /// Focus one tile by id, used by a tile's pill and its menu.
     pub fn focus_view(self: &Rc<Self>, id: TabId) {
-        if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id.raw()) {
+        if let Some(index) = self.tab_index(id.raw()) {
             self.set_active(index);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
@@ -2888,7 +2897,7 @@ impl EditorWindow {
         if already {
             return;
         }
-        if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id) {
+        if let Some(index) = self.tab_index(id) {
             self.set_active(index);
             self.header.refresh(self);
         }
@@ -2914,7 +2923,7 @@ impl EditorWindow {
         };
         if self.preview_by_id(id).is_some() {
             self.close_preview(id);
-        } else if let Some(index) = self.tabs.borrow().iter().position(|tab| tab.id == id.raw()) {
+        } else if let Some(index) = self.tab_index(id.raw()) {
             self.close_tab(index);
         }
     }
@@ -10040,6 +10049,39 @@ mod tests {
             header.iter().any(|label| label == "one.txt"),
             "the header pill shows the file name, got {header:?}"
         );
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// A tile's ✕ goes through `close_view` → `tab.close` →
+    /// `close_focused_tile`. That path kept `tabs` borrowed while it closed
+    /// the tab and the app aborted with "RefCell already borrowed" (Dec 10).
+    #[gtk::test]
+    fn a_tiles_close_button_closes_its_view() {
+        let (ui, project) = test_window_with_project();
+        ui.new_tab();
+        ui.new_tab();
+        ui.model_mut(|window| {
+            for pill in 0..3 {
+                window.pill_ctrl_click(pill).expect("a pill");
+            }
+        });
+        ui.group_split();
+        assert!(ui.split_view.borrow().is_some(), "the split is shown");
+        // `tab.close` acts on the app's active window, as in the real app.
+        ui.state.register_window(&ui);
+        ui.present();
+        assert_eq!(ui.tabs.borrow().len(), 3);
+
+        let middle = TabId::from_raw(ui.tabs.borrow()[1].id);
+        ui.close_view(middle);
+        assert_eq!(ui.tabs.borrow().len(), 2, "one view closed");
+        assert!(
+            ui.tab_index(middle.raw()).is_none(),
+            "the closed view is the one whose ✕ was pressed"
+        );
+        assert!(ui.split_view.borrow().is_some(), "two tiles stay split");
 
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);

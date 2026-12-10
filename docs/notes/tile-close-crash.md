@@ -1,0 +1,60 @@
+# Closing a tile with its ✕ crashed the app (Dec 10)
+
+Kyle: closing any open document with its ✕ crashed Gimbal Text and left the
+document open. Fixed by Claude.
+
+## What happened
+
+- **[observed]** Five crashes (SIGABRT) in `coredumpctl` on Dec 10 between
+  09:51 and 10:01, all in 0.1.1. Kyle's window was one split group of six
+  tiles in three columns.
+- **[observed]** The app's own log (`~/.local/state/gimbal-text/logs/gimbal.log.1`)
+  has the panic: `RefCell already borrowed at crates/gt-ui/src/window.rs:4258:14`,
+  in `close_tab_now`, called from `close_tab` ← `close_focused_tile` ←
+  `State::dispatch("tab.close")` ← `close_view` ← the tile's ✕ handler
+  (`SplitView::make_tile`). A panic can't unwind out of a GTK signal
+  handler, so Rust aborted the process.
+- **Cause:** `close_focused_tile` looked up the tab's index inside an
+  `if let` condition, `if let Some(index) = self.tabs.borrow()…position(…)`.
+  The `Ref` from `borrow()` lives for the whole `if let` block, so
+  `close_tab_now`'s `self.tabs.borrow_mut()` found the list still borrowed.
+  Ctrl+W and the tile menu's Close use the same path (`tab.close`), so they
+  crashed too whenever more than one view was open and the view had no
+  unsaved changes (the last view closes the window before reaching the
+  borrow; an unsaved one asks first).
+- The existing split tests call `close_tab` directly, which skips
+  `close_focused_tile`, so nothing caught it. It came in with M2f
+  (59cf991).
+
+## What changed
+
+- `EditorWindow::tab_index(raw)` returns a view's position with the borrow
+  already released.
+- `close_focused_tile`, `focus_view` and `editor_focused` use it. Only the
+  first crashed today; the other two had the same pattern around calls
+  (`set_active`, header refresh, focus changes) that could reach a write to
+  `tabs` later.
+- New UI test `a_tiles_close_button_closes_its_view`: three views split, the
+  middle one closed through `close_view` (the ✕'s path); two views and the
+  split remain.
+
+## Checks
+
+- **[observed]** The new test passes with the fix. With the old
+  `close_focused_tile` line put back it fails with
+  `RefCell already borrowed` in `close_tab_now`, the same panic as Kyle's
+  crash.
+- **[observed]** `scripts/check.sh`: fmt, clippy `-D warnings`, every test
+  (258 UI tests, 6 ignored as before; 390 core; the rest) and the release
+  build pass on a private headless Mango. `cargo deny check` then fails on
+  **advisories only**, which this change didn't touch (Cargo.lock
+  unchanged): RUSTSEC-2026-0649, -0650 and -0659 against serde_json 1.0.151,
+  plus yanked serde / serde_core / serde_derive 1.0.229 and
+  pin-project-lite. They're new since the last clean check (Dec 9). A
+  release needs a clean check, so serde_json (and the yanked crates) need a
+  bump first.
+
+## Still to try by hand (after a release)
+
+- In a split, close tiles with ✕, Ctrl+W and the tile menu's Close; with a
+  modified file, the Save changes? dialog still comes up first.
