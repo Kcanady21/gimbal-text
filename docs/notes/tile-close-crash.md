@@ -54,6 +54,21 @@ document open. Fixed by Claude.
   release needs a clean check, so serde_json (and the yanked crates) need a
   bump first.
 
+## Dependency bump (Kyle: "Yes, bump it")
+
+Separate commit. The advisories' patched versions (local advisory-db):
+serde_json `>= 1.0.157` for 0649 and 0650, `>= 1.0.156` for 0659.
+
+- `Cargo.toml`: serde_json `=1.0.151` → `=1.0.157` (and its comment).
+- `Cargo.lock` with `cargo update -p … --precise`: serde_json 1.0.157,
+  serde / serde_core / serde_derive 1.0.229 (yanked) → 1.0.230,
+  pin-project-lite 0.2.18 (yanked) → 0.2.19. Nothing else moved. All need
+  Rust 1.71 at most (crates.io index), under this workspace's 1.93.
+- `packaging/debian/copyright`: the same versions in its crate list.
+- **[observed]** `scripts/check.sh` exits 0: fmt, clippy, every test (258
+  UI, 6 ignored; 390 core; the rest), release build, and
+  `advisories ok, bans ok, licenses ok, sources ok`.
+
 ## Still to try by hand (after a release)
 
 - In a split, close tiles with ✕, Ctrl+W and the tile menu's Close; with a
