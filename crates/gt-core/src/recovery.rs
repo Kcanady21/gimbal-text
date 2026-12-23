@@ -31,6 +31,17 @@ pub struct Meta {
     pub cursor_column: i64,
     /// Unix seconds when the snapshot was written.
     pub saved_at: u64,
+    /// The version of the file these edits were made to, so that a save
+    /// after the recovery can tell that another program changed it since.
+    pub disk: Option<OnDisk>,
+}
+
+/// One version of a file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnDisk {
+    /// Its modification time, in nanoseconds since 1970.
+    pub modified_ns: i64,
+    pub size: i64,
 }
 
 /// One recovered buffer: its id, text and sidecar.
@@ -166,6 +177,10 @@ fn sidecar(meta: &Meta) -> String {
     document["cursor_line"] = toml_edit::value(meta.cursor_line);
     document["cursor_column"] = toml_edit::value(meta.cursor_column);
     document["saved_at"] = toml_edit::value(i64::try_from(meta.saved_at).unwrap_or(i64::MAX));
+    if let Some(disk) = meta.disk {
+        document["disk_modified_ns"] = toml_edit::value(disk.modified_ns);
+        document["disk_size"] = toml_edit::value(disk.size);
+    }
     document.to_string()
 }
 
@@ -178,13 +193,8 @@ fn parse_sidecar(text: &str) -> Option<Meta> {
             .and_then(Item::as_str)
             .map(str::to_string)
     };
-    let number = |key: &str| {
-        document
-            .as_table()
-            .get(key)
-            .and_then(Item::as_integer)
-            .unwrap_or(0)
-    };
+    let integer = |key: &str| document.as_table().get(key).and_then(Item::as_integer);
+    let number = |key: &str| integer(key).unwrap_or(0);
     let boolean = |key: &str| document.as_table().get(key).and_then(Item::as_bool);
     Some(Meta {
         path: string("path").map(PathBuf::from),
@@ -194,6 +204,9 @@ fn parse_sidecar(text: &str) -> Option<Meta> {
         cursor_line: number("cursor_line").max(0),
         cursor_column: number("cursor_column").max(0),
         saved_at: u64::try_from(number("saved_at")).unwrap_or(0),
+        disk: integer("disk_modified_ns")
+            .zip(integer("disk_size"))
+            .map(|(modified_ns, size)| OnDisk { modified_ns, size }),
     })
 }
 
@@ -230,6 +243,10 @@ mod tests {
             cursor_line: line,
             cursor_column: column,
             saved_at: 1_700_000_000,
+            disk: Some(OnDisk {
+                modified_ns: 1_797_989_507_438_229_712,
+                size: 4096,
+            }),
         }
     }
 

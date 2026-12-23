@@ -198,6 +198,9 @@ pub struct Document {
     /// loaded or saved it. A monitor event for a file whose stamp hasn't
     /// changed is stale and is ignored (see [`monitor_action`]).
     disk_stamp: Cell<Option<DiskStamp>>,
+    /// The bytes behind `disk_stamp`, as a hash (`None` for a big or
+    /// unreadable file): a new stamp on the same bytes is no change.
+    disk_print: Cell<Option<u64>>,
     notice: Cell<Notice>,
     /// The file's contents have arrived; an unreadable or still-loading path
     /// must never be saved as an empty buffer.
@@ -279,7 +282,51 @@ struct RestoreView {
     scroll_y: f64,
 }
 
+/// What a save set out to write. A save takes time (an administrator save
+/// waits for a password), and the person can go on typing meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaveMark {
+    revision: u64,
+    newline: sourceview5::NewlineType,
+}
+
 impl Document {
+    fn save_mark(&self) -> SaveMark {
+        SaveMark {
+            revision: self.revision.get(),
+            newline: self.newline.get(),
+        }
+    }
+
+    /// The file on disk now is the one this document knows: it was just
+    /// loaded or saved, or the person chose to keep their own text.
+    fn note_disk(&self, path: Option<&Path>) {
+        self.disk_stamp.set(path.and_then(DiskStamp::of));
+        self.disk_print.set(path.and_then(disk_print));
+    }
+
+    /// Another program wrote `target`, this document's file, since
+    /// [`Self::note_disk`]. A deleted file isn't one: a save makes it again.
+    fn changed_on_disk(&self, target: &Path) -> bool {
+        if self.path.borrow().as_deref() != Some(target) {
+            return false;
+        }
+        let Some(now) = DiskStamp::of(target) else {
+            return false;
+        };
+        // Nothing known: there was no file when the tab got this name, so
+        // another program made this one.
+        if self.disk_stamp.get() == Some(now) {
+            return false;
+        }
+        let print = self.disk_print.get();
+        if print.is_some() && print == disk_print(target) {
+            self.disk_stamp.set(Some(now));
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn buffer(&self) -> sourceview5::Buffer {
         self.buffer.clone()
     }
@@ -327,6 +374,7 @@ impl Document {
             loading: Cell::new(false),
             suppress_monitor: Cell::new(false),
             disk_stamp: Cell::new(None),
+            disk_print: Cell::new(None),
             notice: Cell::new(Notice::None),
             loaded: Cell::new(false),
             generated: Cell::new(false),
@@ -3935,6 +3983,9 @@ impl EditorWindow {
     pub fn keep_mine(self: &Rc<Self>) {
         if let Some(tab) = self.current_tab() {
             tab.notice.set(Notice::None);
+            // The next save may replace what's on disk now.
+            let path = tab.path.borrow().clone();
+            tab.note_disk(path.as_deref());
             crate::log!("file", "kept the buffer for {:?}", tab.path.borrow());
             self.sync_banner();
         }
@@ -5452,8 +5503,11 @@ impl EditorWindow {
         if let Some(stripped) = text.strip_prefix('\u{feff}') {
             text = stripped.to_string();
         }
+        // Read from the text: in UTF-16 a line ending's bytes aren't next to
+        // each other.
+        let ending = LineEnding::detect(text.as_bytes());
         text = gt_core::format::normalize_newlines(&text);
-        let newline = match LineEnding::detect(&bytes) {
+        let newline = match ending {
             LineEnding::Lf => sourceview5::NewlineType::Lf,
             LineEnding::CrLf => sourceview5::NewlineType::CrLf,
             LineEnding::Cr => sourceview5::NewlineType::Cr,
@@ -5528,7 +5582,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&Some(path.to_path_buf()));
-        tab.disk_stamp.set(DiskStamp::of(path));
+        tab.note_disk(Some(path));
         tab.loaded.set(true);
         tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
@@ -5632,7 +5686,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&path);
-        tab.disk_stamp.set(path.as_deref().and_then(DiskStamp::of));
+        tab.note_disk(path.as_deref());
         tab.loaded.set(true);
         tab.loaded_revision.set(tab.revision.get());
         tab.notice.set(if generated {
@@ -5767,6 +5821,9 @@ impl EditorWindow {
             self.toast("This document has no file to save as administrator.");
             return;
         };
+        if self.stop_for_disk_change(tab, Some(&path)) {
+            return;
+        }
         let editorconfig = self.prepare_buffer_for_save(tab);
         let text = tab
             .buffer
@@ -5800,6 +5857,7 @@ impl EditorWindow {
             *tab.encoding.borrow_mut() = Some(encoding);
         }
         tab.suppress_monitor.set(true);
+        let mark = tab.save_mark();
         crate::log!("admin", "saving {} as {charset}", path.display());
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
@@ -5815,7 +5873,7 @@ impl EditorWindow {
                 }
             });
             match result {
-                Ok(()) => ui.finish_admin_save(&tab, &path, done),
+                Ok(()) => ui.finish_admin_save(&tab, &path, mark, done),
                 Err(message) => {
                     crate::log!("admin", "cannot save {}: {message}", path.display());
                     ui.toast(&format!("Cannot save as administrator: {message}"));
@@ -5824,9 +5882,19 @@ impl EditorWindow {
         });
     }
 
-    fn finish_admin_save(self: &Rc<Self>, tab: &Rc<Tab>, path: &Path, done: SaveDone) {
-        tab.buffer.set_modified(false);
-        tab.disk_stamp.set(DiskStamp::of(path));
+    /// `mark`: the text that was written (see [`SaveMark`]). Edits made since
+    /// stay unsaved, with their recovery copy, and `done`, which may close the
+    /// tab, isn't run.
+    fn finish_admin_save(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        path: &Path,
+        mark: SaveMark,
+        done: SaveDone,
+    ) {
+        let whole = tab.save_mark() == mark;
+        tab.buffer.set_modified(!whole);
+        tab.note_disk(Some(path));
         tab.admin.set(true);
         *tab.file.borrow_mut() = Some(gio::File::for_path(path));
         *tab.path.borrow_mut() = Some(path.to_path_buf());
@@ -5845,7 +5913,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&Some(path.to_path_buf()));
-        recovery_store().remove(&tab.recovery_id);
+        self.settle_recovery(tab, whole);
         tab.notice.set(Notice::None);
         self.refresh_pill_titles();
         self.update_title();
@@ -5854,8 +5922,57 @@ impl EditorWindow {
         self.attach_lsp(&tab.doc);
         self.save_lsp_document(&tab.doc);
         crate::log!("admin", "saved {} as administrator", path.display());
-        self.toast(&format!("Saved “{}” as administrator.", tab.name.borrow()));
-        done(self, tab);
+        if whole {
+            self.toast(&format!("Saved “{}” as administrator.", tab.name.borrow()));
+            done(self, tab);
+        } else {
+            self.toast_saved_in_part(tab);
+        }
+    }
+
+    /// After a save: nothing to recover, unless there are newer edits.
+    fn settle_recovery(self: &Rc<Self>, tab: &Rc<Tab>, whole: bool) {
+        if whole {
+            recovery_store().remove(&tab.recovery_id);
+        } else {
+            self.schedule_recovery(tab);
+        }
+    }
+
+    fn toast_saved_in_part(&self, tab: &Tab) {
+        crate::log!("file", "{} was edited during the save", tab.name.borrow());
+        self.toast(&format!(
+            "Saved “{}”, but not what you changed during the save. Save again to keep that too.",
+            tab.name.borrow()
+        ));
+    }
+
+    /// Whether a save to `target` has to wait for the person, because
+    /// another program changed the file since the tab last had it. Shows the
+    /// tab with the Reload / Keep Mine banner; after Keep Mine a save goes
+    /// ahead. The file monitor alone isn't enough: it's muted during a save,
+    /// and some folders (network, FUSE) never report a change.
+    fn stop_for_disk_change(self: &Rc<Self>, tab: &Rc<Tab>, target: Option<&Path>) -> bool {
+        if !target.is_some_and(|target| tab.changed_on_disk(target)) {
+            return false;
+        }
+        crate::log!(
+            "file",
+            "{} changed on disk; not saved until the person chooses",
+            tab.name.borrow()
+        );
+        tab.notice.set(Notice::Reload);
+        if let Some(index) = self.index_of(tab)
+            && index != self.active.get()
+        {
+            self.activate_tab(index);
+        }
+        self.sync_banner();
+        self.toast(&format!(
+            "Not saved: another program changed “{}”. Choose Reload or Keep Mine.",
+            tab.name.borrow()
+        ));
+        true
     }
 
     fn save_to(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
@@ -5866,6 +5983,9 @@ impl EditorWindow {
     }
 
     fn save_to_now(self: &Rc<Self>, tab: &Rc<Tab>, target: gio::File, done: SaveDone) {
+        if self.stop_for_disk_change(tab, target.path().as_deref()) {
+            return;
+        }
         let editorconfig = self.prepare_buffer_for_save(tab);
 
         let source = sourceview5::File::new();
@@ -5885,6 +6005,7 @@ impl EditorWindow {
         }
         saver.set_newline_type(tab.newline.get());
         tab.suppress_monitor.set(true);
+        let mark = tab.save_mark();
 
         let (future, _progress) = saver.save_future(glib::Priority::DEFAULT);
         let weak = Rc::downgrade(self);
@@ -5903,7 +6024,7 @@ impl EditorWindow {
                 }
             });
             match result {
-                Ok(()) => ui.finish_save(&tab, &target, done),
+                Ok(()) => ui.finish_save(&tab, &target, mark, done),
                 Err(error) => {
                     crate::log!("file", "cannot save {}: {error}", target.uri());
                     ui.toast(&format!("Cannot save the file: {error}"));
@@ -5912,10 +6033,18 @@ impl EditorWindow {
         });
     }
 
-    fn finish_save(self: &Rc<Self>, tab: &Rc<Tab>, target: &gio::File, done: SaveDone) {
-        tab.buffer.set_modified(false);
+    /// `mark` as in [`Self::finish_admin_save`].
+    fn finish_save(
+        self: &Rc<Self>,
+        tab: &Rc<Tab>,
+        target: &gio::File,
+        mark: SaveMark,
+        done: SaveDone,
+    ) {
+        let whole = tab.save_mark() == mark;
+        tab.buffer.set_modified(!whole);
         let path = target.path();
-        tab.disk_stamp.set(path.as_deref().and_then(DiskStamp::of));
+        tab.note_disk(path.as_deref());
         *tab.file.borrow_mut() = Some(target.clone());
         *tab.path.borrow_mut() = path.clone();
         let generated = path.as_deref().is_some_and(paths::is_generated);
@@ -5948,7 +6077,7 @@ impl EditorWindow {
         self.apply_spelling(tab);
         self.watch_monitor(tab);
         self.add_recent(&path);
-        recovery_store().remove(&tab.recovery_id);
+        self.settle_recovery(tab, whole);
         self.refresh_pill_titles();
         self.update_title();
         self.update_status();
@@ -5961,9 +6090,13 @@ impl EditorWindow {
             target.uri(),
             self.tabs.borrow().len()
         );
-        self.toast(&format!("Saved “{}”.", tab.name.borrow()));
         self.state.schedule_session_save();
-        done(self, tab);
+        if whole {
+            self.toast(&format!("Saved “{}”.", tab.name.borrow()));
+            done(self, tab);
+        } else {
+            self.toast_saved_in_part(tab);
+        }
     }
 
     fn add_recent(&self, path: &Option<PathBuf>) {
@@ -6085,6 +6218,7 @@ impl EditorWindow {
                 cursor_line: i64::from(line),
                 cursor_column: i64::from(column),
                 saved_at: recovery::now_seconds(),
+                disk: tab.disk_stamp.get().and_then(DiskStamp::on_disk),
             };
             if let Err(error) = store.save(&id, &text, &meta) {
                 crate::log!("recovery", "cannot write {id}: {error}");
@@ -6129,6 +6263,15 @@ impl EditorWindow {
             tab.view.set_editable(!generated);
             if generated {
                 self.disable_vim(&tab);
+            }
+            // The version the recovered text was made from. A copy written by
+            // 0.1.2 or older doesn't say: then only later changes show.
+            tab.note_disk(Some(&path));
+            if let Some(disk) = recovered.meta.disk
+                && tab.disk_stamp.get().and_then(DiskStamp::on_disk) != Some(disk)
+            {
+                tab.disk_stamp.set(DiskStamp::from_on_disk(disk));
+                tab.disk_print.set(None);
             }
             self.watch_monitor(&tab);
         }
@@ -8965,6 +9108,33 @@ impl DiskStamp {
             size: metadata.len(),
         })
     }
+
+    /// As a recovery copy keeps it.
+    fn on_disk(self) -> Option<recovery::OnDisk> {
+        Some(recovery::OnDisk {
+            modified_ns: i64::try_from(self.modified_ns).ok()?,
+            size: i64::try_from(self.size).ok()?,
+        })
+    }
+
+    fn from_on_disk(disk: recovery::OnDisk) -> Option<Self> {
+        Some(Self {
+            modified_ns: u128::try_from(disk.modified_ns).ok()?,
+            size: u64::try_from(disk.size).ok()?,
+        })
+    }
+}
+
+/// A hash of a file's bytes, for files small enough to read again.
+fn disk_print(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    const MOST: u64 = 8 << 20;
+    if std::fs::metadata(path).ok()?.len() > MOST {
+        return None;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// What a file monitor's "changed" event does to a tab.
@@ -9907,6 +10077,168 @@ mod tests {
             stamp,
             "the reload recorded the new stamp"
         );
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    fn whole_text(tab: &Tab) -> String {
+        tab.buffer
+            .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
+            .to_string()
+    }
+
+    #[gtk::test]
+    fn a_save_asks_when_another_program_changed_the_file() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("shared.txt");
+        std::fs::write(&path, "one\n").expect("a file");
+        ui.open_path(&path);
+        let tab = ui.current_tab().expect("the tab");
+        settle(|| tab.loaded.get() && tab.buffer.char_count() > 0);
+        // A folder that never reports changes.
+        *tab.monitor.borrow_mut() = None;
+        tab.buffer.insert_at_cursor("mine ");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "theirs\n").expect("their change");
+        let closed = Rc::new(Cell::new(false));
+        let flag = closed.clone();
+        ui.save_tab_then(&tab, false, Box::new(move |_, _| flag.set(true)));
+        assert_eq!(tab.notice.get(), Notice::Reload);
+        assert!(!tab.suppress_monitor.get(), "no save was started");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        assert!(tab.is_modified() && !closed.get());
+        // Keep Mine, and the next save replaces it.
+        ui.keep_mine();
+        let flag = closed.clone();
+        ui.save_tab_then(&tab, false, Box::new(move |_, _| flag.set(true)));
+        settle(|| closed.get());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("mine"));
+        assert!(!tab.is_modified());
+        // The same bytes with a new time (`touch`) are no change.
+        *tab.monitor.borrow_mut() = None;
+        std::thread::sleep(Duration::from_millis(20));
+        let same = std::fs::read(&path).unwrap();
+        std::fs::write(&path, same).unwrap();
+        assert_ne!(tab.disk_stamp.get(), DiskStamp::of(&path));
+        assert!(!tab.changed_on_disk(&path));
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn a_recovered_tab_asks_before_replacing_a_newer_file() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("crashed.txt");
+        std::fs::write(&path, "one\n").expect("a file");
+        let known = DiskStamp::of(&path).and_then(DiskStamp::on_disk);
+        assert!(known.is_some());
+        let recovered = |id: &str, path: &Path, disk| Recovered {
+            id: id.to_string(),
+            text: "one and mine\n".to_string(),
+            meta: Meta {
+                path: Some(path.to_path_buf()),
+                implicit_trailing_newline: Some(false),
+                disk,
+                ..Meta::default()
+            },
+        };
+        // Changed between the crash and the next start.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "theirs\n").expect("their change");
+        ui.open_recovered(recovered("test-changed", &path, known));
+        let tab = ui.current_tab().expect("the tab");
+        assert_eq!(tab.notice.get(), Notice::Recovered);
+        ui.save_tab_then(&tab, false, Box::new(|_, _| ()));
+        assert_eq!(tab.notice.get(), Notice::Reload);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        // The version the edits were made to is still there: it just saves.
+        let same = project.join("same.txt");
+        std::fs::write(&same, "one\n").expect("a file");
+        let known = DiskStamp::of(&same).and_then(DiskStamp::on_disk);
+        ui.open_recovered(recovered("test-same", &same, known));
+        let tab = ui.current_tab().expect("the tab");
+        ui.save_tab_then(&tab, false, Box::new(|_, _| ()));
+        settle(|| !tab.is_modified());
+        assert_eq!(std::fs::read_to_string(&same).unwrap(), "one and mine\n");
+        // An older recovery copy, and a change after the recovery.
+        let old = project.join("old.txt");
+        std::fs::write(&old, "one\n").expect("a file");
+        ui.open_recovered(recovered("test-old", &old, None));
+        let tab = ui.current_tab().expect("the tab");
+        *tab.monitor.borrow_mut() = None;
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&old, "theirs\n").expect("their change");
+        ui.save_tab_then(&tab, false, Box::new(|_, _| ()));
+        assert_eq!(tab.notice.get(), Notice::Reload);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "theirs\n");
+        // No file there at first, then another program makes one.
+        let new = project.join("new.txt");
+        ui.open_recovered(recovered("test-new", &new, None));
+        let tab = ui.current_tab().expect("the tab");
+        *tab.monitor.borrow_mut() = None;
+        std::fs::write(&new, "theirs\n").expect("their file");
+        ui.save_tab_then(&tab, false, Box::new(|_, _| ()));
+        assert_eq!(tab.notice.get(), Notice::Reload);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "theirs\n");
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn what_is_typed_while_a_save_waits_stays_unsaved() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("slow.txt");
+        std::fs::write(&path, "one\n").expect("a file");
+        ui.open_path(&path);
+        let tab = ui.current_tab().expect("the tab");
+        settle(|| tab.loaded.get() && tab.buffer.char_count() > 0);
+        let ran = Rc::new(Cell::new(0));
+        let done = |ran: &Rc<Cell<i32>>| -> SaveDone {
+            let ran = ran.clone();
+            Box::new(move |_, _| ran.set(ran.get() + 1))
+        };
+        // The password question is up; the person types on.
+        tab.buffer.insert_at_cursor("saved ");
+        let mark = tab.save_mark();
+        tab.buffer.insert_at_cursor("later ");
+        ui.finish_admin_save(&tab, &path, mark, done(&ran));
+        assert!(tab.is_modified(), "the later words aren't saved");
+        assert_eq!(ran.get(), 0, "a tab that was to close stays open");
+        // The same for a line ending chosen meanwhile, on the usual path.
+        let mark = tab.save_mark();
+        tab.newline.set(sourceview5::NewlineType::CrLf);
+        let file = gio::File::for_path(&path);
+        ui.finish_save(&tab, &file, mark, done(&ran));
+        assert!(tab.is_modified() && ran.get() == 0);
+        // Nothing typed since: saved, and what was to follow does.
+        let mark = tab.save_mark();
+        ui.finish_admin_save(&tab, &path, mark, done(&ran));
+        assert!(!tab.is_modified() && ran.get() == 1);
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[gtk::test]
+    fn reopening_utf_16_keeps_windows_line_endings() {
+        let (ui, project) = test_window_with_project();
+        let path = project.join("windows.txt");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        std::fs::write(&path, utf16("one\r\ntwo\r\n")).expect("a file");
+        ui.open_path(&path);
+        let tab = ui.current_tab().expect("the tab");
+        settle(|| !tab.loading.get() && tab.path.borrow().is_some());
+        tab.buffer.set_modified(false);
+        ui.load_with_encoding(&tab, &path, "UTF-16LE", (0, 0));
+        assert_eq!(whole_text(&tab), "one\ntwo\n");
+        assert_eq!(tab.newline.get(), sourceview5::NewlineType::CrLf);
+        tab.buffer.place_cursor(&tab.buffer.start_iter());
+        tab.buffer.insert_at_cursor("x");
+        let saved = Rc::new(Cell::new(false));
+        let flag = saved.clone();
+        ui.save_tab_then(&tab, false, Box::new(move |_, _| flag.set(true)));
+        settle(|| saved.get());
+        assert_eq!(std::fs::read(&path).unwrap(), utf16("xone\r\ntwo\r\n"));
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);
     }
