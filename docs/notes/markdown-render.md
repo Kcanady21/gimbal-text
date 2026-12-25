@@ -77,3 +77,11 @@ document. This adds the other half: the page takes the editor's place.
 
 - Ctrl+Shift+V itself, from the editor and from inside the page.
 - The page over the real wallpaper and blur, at the usual opacity.
+
+## Released
+
+**Released Dec 24, 2026 as 0.1.4** (Kyle: "Release 0.1.4"): tag at `46610fb`, gimbal-nix
+main = stable = `5b34268`, cache `1e7d121` (15 paths, verified). On the release version: 681 tests
+passed, none failed, 6 ignored; fmt, clippy, the release build and `cargo deny` passed.
+Kyle's whole system built and all 26 gimbal-nix checks passed before `stable` moved. The
+Nix-built package was run on a private display, and the toggle works in it.
