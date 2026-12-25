@@ -7,6 +7,7 @@
 //! supplies its CSS, so no other module builds any.
 
 use gt_core::markdown::PageTheme;
+use gtk::prelude::*;
 
 use super::Look;
 use super::scheme::{self, Reading, Rgb, Theme};
@@ -29,6 +30,44 @@ pub fn page_theme(look: &Look) -> PageTheme {
         look.scale(),
         dark,
     ))
+}
+
+/// The page theme for Markdown rendered in its own viewport, where the page
+/// stands in for the editor and so has the editor's surface: the window shows
+/// through it, unless reading colours give it a fixed page.
+pub fn rendered_theme(look: &Look) -> PageTheme {
+    let mut theme = page_theme(look);
+    if see_through(look) {
+        theme.css.push_str(SEE_THROUGH);
+    }
+    theme
+}
+
+const SEE_THROUGH: &str = "html, body { background: transparent; }\n";
+
+/// Without OpenGL, WebKit paints in software and a click on a see-through
+/// page wipes it until the next repaint (seen with WebKitGTK 2.54.3 on
+/// Broadway, Dec 24, 2026). An opaque page doesn't have the problem.
+fn see_through(look: &Look) -> bool {
+    look.reading() == Reading::Theme
+        && gtk::gdk::Display::default().is_some_and(|display| display.prepare_gl().is_ok())
+}
+
+/// What WebKit paints under that page, also before it has loaded.
+pub fn rendered_background(look: &Look) -> gtk::gdk::RGBA {
+    let hex = match look.reading() {
+        Reading::Gray => READING_GRAY_BG.to_string(),
+        Reading::Paper => READING_PAPER_BG.to_string(),
+        Reading::Theme if see_through(look) => return gtk::gdk::RGBA::TRANSPARENT,
+        Reading::Theme => {
+            let dark = adw::StyleManager::default().is_dark();
+            scheme::read_theme(&theme::noctalia_path(), dark)
+                .unwrap_or_else(|| scheme::fallback(dark))
+                .bg
+                .to_hex()
+        }
+    };
+    gtk::gdk::RGBA::parse(hex).unwrap_or(gtk::gdk::RGBA::TRANSPARENT)
 }
 
 /// Pure CSS generation, split from `Look` so the colours and sizes are
@@ -105,7 +144,7 @@ summary {{ cursor: default; font-weight: 700; }}
 .task-box {{ display: inline-block; width: 0.9em; height: 0.9em; margin: 0 0.45em 0 -1.35em; border: {thin}px solid {accent}; border-radius: 3px; vertical-align: -0.08em; text-align: center; line-height: 0.85em; color: {bg}; }}
 .task-box.checked {{ background: {accent}; border-color: {accent}; }}
 .task-box.checked::after {{ content: \"✓\"; font-size: 0.8em; }}
-.task-list-item {{ list-style: none; }}
+li:has(> .task-box, > p > .task-box) {{ list-style: none; }}
 .footnote-reference a {{ font-size: 0.8em; }}
 .footnotes, .footnote-definition {{ color: {muted}; font-size: 0.92em; }}
 .footnotes {{ border-top: {hair}px solid {border}; margin-top: 2em; padding-top: 0.8em; }}
@@ -174,6 +213,23 @@ mod tests {
         );
         assert!(css.contains("pre {"), "{css}");
         assert!(!css.contains("@window_bg_color"), "{css}");
+    }
+
+    #[test]
+    fn a_task_has_its_box_and_no_bullet() {
+        let css = css(&theme(), Reading::Theme, None, None, 16, 1.0, true);
+        assert!(
+            css.contains("li:has(> .task-box, > p > .task-box) { list-style: none; }"),
+            "{css}"
+        );
+    }
+
+    #[test]
+    fn a_page_in_place_only_overrides_the_background() {
+        // It comes last, so it wins over the opaque page rule before it.
+        assert_eq!(SEE_THROUGH, "html, body { background: transparent; }\n");
+        let css = css(&theme(), Reading::Theme, None, None, 16, 1.0, true);
+        assert!(css.contains("html, body { margin: 0; padding: 0; background: #"));
     }
 
     #[test]

@@ -420,6 +420,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: &[],
     },
     CommandSpec {
+        name: "markdown.render",
+        summary: "Show the focused Markdown file rendered in its own viewport, or its source again.",
+        args: &[],
+    },
+    CommandSpec {
         name: "tab.open-in-own-tab",
         summary: "Show the focused tile's file as a single pill after the split.",
         args: &[],
@@ -1098,6 +1103,39 @@ pub fn spec(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|command| command.name == name)
 }
 
+/// Commands that show or change something in the focused document's text. A
+/// viewport showing its Markdown rendered goes back to the source before one
+/// of these runs, so nothing is ever edited or selected out of sight.
+const TEXT_COMMANDS: &[&str] = &[
+    "edit.find",
+    "edit.replace",
+    "edit.find-next",
+    "edit.find-previous",
+    "edit.find-select-all",
+    "edit.replace-one",
+    "edit.replace-all",
+    "view.goto-line",
+    "editor.complete",
+    "editor.signature-help",
+    "editor.format",
+    "editor.add-cursor-above",
+    "editor.add-cursor-below",
+    "editor.add-next-match",
+    "editor.add-all-matches",
+    "editor.remove-last-cursor",
+    "editor.toggle-block-mode",
+    "lsp.goto-definition",
+    "lsp.find-references",
+    "lsp.rename",
+    "lsp.hover",
+    "lsp.next-diagnostic",
+    "lsp.previous-diagnostic",
+];
+
+pub fn acts_on_text(name: &str) -> bool {
+    TEXT_COMMANDS.contains(&name)
+}
+
 /// Every command a shortcut may run: no required argument, and not one of
 /// the keybinding editor's own writes (Gimbal Files' `bindable_commands`
 /// rule, P2as). A shortcut supplies no arguments, so a command that needs one
@@ -1320,6 +1358,27 @@ fn kind_label(kind: ArgKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_commands_exist_and_reading_commands_are_not_among_them() {
+        for name in TEXT_COMMANDS {
+            assert!(spec(name).is_some(), "{name} is not a command");
+        }
+        // These leave a rendered Markdown viewport as it is.
+        for name in [
+            "markdown.render",
+            "markdown.preview",
+            "file.save",
+            "tab.next",
+            "split.focus-next",
+            "view.text-zoom-in",
+            "view.outline",
+            "outline.jump",
+        ] {
+            assert!(spec(name).is_some(), "{name} is not a command");
+            assert!(!acts_on_text(name), "{name}");
+        }
+    }
 
     #[test]
     fn every_command_has_a_unique_name_and_a_summary() {

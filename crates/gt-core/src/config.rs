@@ -96,6 +96,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &[&str])] = &[
     ("tab.new", &["<Control>t", "<Control>n"]),
     ("tab.close", &["<Control>w"]),
     ("markdown.preview", &["<Control><Shift>m"]),
+    ("markdown.render", &["<Control><Shift>v"]),
     ("tab.next", &["<Control>Page_Down"]),
     ("tab.previous", &["<Control>Page_Up"]),
     ("edit.find", &["<Control>f"]),

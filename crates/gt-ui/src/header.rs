@@ -95,6 +95,9 @@ pub struct Header {
     handle: gtk::WindowHandle,
     menu_button: gtk::Button,
     new_tab: gtk::Button,
+    /// The Markdown toggle of an unsplit viewport, which has no bar of its
+    /// own to carry one.
+    render: gtk::Button,
     strip: gtk::Fixed,
     scroller: gtk::ScrolledWindow,
     win_left: gtk::Box,
@@ -146,6 +149,13 @@ impl Header {
         spacer.set_hexpand(true);
         row.append(&spacer);
 
+        let render = gtk::Button::new();
+        render.add_css_class("gl-icon-button");
+        render.add_css_class("render");
+        render.set_valign(gtk::Align::Center);
+        show_render_state(&render, None);
+        row.append(&render);
+
         // A zero-minimum External scroller lets the header shrink while the
         // strip re-flows; the window buttons stay outside it, so a narrow
         // window can never scroll them out of sight (Kyle, Nov 29).
@@ -169,6 +179,7 @@ impl Header {
             handle,
             menu_button,
             new_tab,
+            render,
             strip,
             scroller,
             win_left,
@@ -224,6 +235,14 @@ impl Header {
             }
         });
 
+        let header = self.clone();
+        self.render.connect_clicked(move |_| {
+            if let Some(ui) = header.window_ui() {
+                ui.state()
+                    .dispatch(Caller::Ui, Invocation::new("markdown.render"));
+            }
+        });
+
         // The visible width drives `header_fits`. Never rebuild mid-drag.
         let weak = Rc::downgrade(self);
         self.scroller.hadjustment().connect_notify_local(
@@ -254,6 +273,7 @@ impl Header {
     pub fn refresh(self: &Rc<Self>, ui: &Rc<EditorWindow>) {
         self.scale.set(ui.state().scale());
         self.ui_text.set(ui.state().ui_text_size());
+        self.set_render_state(ui.header_render_state());
         let views = ui.group_views();
         let collapsed = self.update_layout(ui, views.len(), ui.tab_count());
 
@@ -289,6 +309,11 @@ impl Header {
         );
     }
 
+    /// Show, hide or flip the Markdown toggle.
+    pub fn set_render_state(&self, state: Option<bool>) {
+        show_render_state(&self.render, state);
+    }
+
     fn pitch(&self) -> f64 {
         (css::tab_pill_width(self.scale.get(), self.ui_text.get())
             + scaled(GAP_L, self.scale.get())) as f64
@@ -307,8 +332,13 @@ impl Header {
         let whole = available
             + 2 * scaled(HEADER_INSET, scale)
             + self.win_button_total.get() as i32 * css::window_button_width(scale);
+        let toggle = if self.render.is_visible() {
+            css::new_tab_width(scale)
+        } else {
+            0
+        };
         let fit = css::header_fits(
-            whole - css::new_tab_width(scale),
+            whole - css::new_tab_width(scale) - toggle,
             pills,
             self.win_button_total.get(),
             scale,
@@ -688,6 +718,14 @@ impl Header {
                 "Markdown Preview"
             };
             menu.append(&self.menu_item(&ui, label, "markdown.preview", &popover));
+        }
+        if let Some(rendered) = ui.focused_render_state() {
+            menu.append(&self.menu_item(
+                &ui,
+                crate::window::render_label(rendered),
+                "markdown.render",
+                &popover,
+            ));
         }
 
         menu.append(&rule());
@@ -1411,6 +1449,24 @@ fn maximize_face(maximized: bool) -> (MockupIcon, &'static str, &'static str) {
     } else {
         (MockupIcon::Maximize, "maximize", "Maximize")
     }
+}
+
+/// Draw the Markdown toggle for `state`: an eye to show the page, a pencil to
+/// go back to the source, nothing for a file that isn't Markdown.
+pub(crate) fn show_render_state(button: &gtk::Button, state: Option<bool>) {
+    button.set_visible(state.is_some());
+    let Some(rendered) = state else {
+        return;
+    };
+    let icon = if rendered {
+        "document-edit-symbolic"
+    } else {
+        "view-reveal-symbolic"
+    };
+    button.set_child(Some(&gtk::Image::from_icon_name(icon)));
+    let label = crate::window::render_label(rendered);
+    button.set_tooltip_text(Some(label));
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
 fn icon_button(icon_name: &str, extra: &str) -> gtk::Button {

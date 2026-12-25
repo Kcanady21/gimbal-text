@@ -120,6 +120,7 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-icon-button:disabled:hover, .gl-icon-button:disabled:active {{ background-color: transparent; }}
 .gl-icon-button.nav {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-right: {gl}px; }}
 .gl-icon-button.winbtn {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gl}px; }}
+.gl-icon-button.render {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gs}px; }}
 .gl-icon-button.winbtn.left {{ margin-left: 0; margin-right: {gl}px; }}
 .gl-icon-button.float {{ -gtk-icon-palette: {float_palette}; }}
 .gl-icon-button.float image {{ -gtk-icon-size: {ismall}px; }}
@@ -146,6 +147,9 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-tile.focused .gl-tile-bar {{ background-color: alpha(@accent_bg_color, 0.35); color: {FG}; }}
 .gl-tile-close {{ all: unset; min-width: {pane_close_inner}px; min-height: {pane_close_inner}px; padding: 0; -gtk-icon-size: {pane_close_inner}px; border: {thin}px solid {FG}; border-radius: {rp}px; color: {FG}; margin-left: {gm}px; }}
 .gl-tile-close:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-tile-action {{ all: unset; min-width: {pane_close_inner}px; min-height: {pane_close_inner}px; padding: {thin}px; -gtk-icon-size: {pane_close_inner}px; border-radius: {rp}px; color: {FG}; }}
+.gl-tile-action:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-tile-action:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-tile-close:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-tile-bar-rule {{ min-height: {thin}px; background-color: {OUTLINE}; }}
 /* At a 0 px gap the panes' borders touch. The trailing edge gives up its

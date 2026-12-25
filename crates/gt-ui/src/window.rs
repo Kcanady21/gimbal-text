@@ -59,6 +59,8 @@ mod cursor_tests;
 #[cfg(test)]
 mod m4e_tests;
 mod outline;
+#[cfg(test)]
+mod render_tests;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -226,6 +228,14 @@ pub struct Tab {
     doc: Rc<Document>,
     view: GimbalView,
     scroller: gtk::ScrolledWindow,
+    /// The viewport: the editor's scroller, and the rendered page over it
+    /// while one is shown. The editor stays inside, so it keeps its place.
+    pane: gtk::Stack,
+    /// This Markdown file's page, while the viewport shows it rendered.
+    rendered: RefCell<Option<Rc<PreviewTile>>>,
+    /// Render this view, with this 1-based source line at the top, once its
+    /// file has loaded and the viewport is on screen.
+    pending_render: Cell<Option<u32>>,
     vim: RefCell<Option<Vim>>,
     /// A selection to make once the file has loaded (a find-in-files row).
     pending_match: RefCell<Option<(u32, u32, u32)>>,
@@ -393,6 +403,15 @@ fn close_prompts(modified: bool, views: usize) -> bool {
     modified && views <= 1
 }
 
+/// What the Markdown toggle does next, for its button and menu entries.
+pub(crate) fn render_label(rendered: bool) -> &'static str {
+    if rendered {
+        "Show Markdown Source"
+    } else {
+        "Show Rendered Markdown"
+    }
+}
+
 /// The tile bar's tooltip: the file's full path, marked read-only when the
 /// Nix store owns it. An untitled buffer has only its name.
 fn tile_tooltip(tab: &Tab) -> String {
@@ -428,14 +447,61 @@ impl Tab {
         self.scroller.clone()
     }
 
-    /// The editor view, for the preview's top-visible-line query.
-    pub(crate) fn view(&self) -> sourceview5::View {
-        self.view.clone().upcast()
-    }
-
     /// The language GtkSourceView guessed, for the preview command.
     pub(crate) fn is_markdown(&self) -> bool {
         self.language_id().as_deref() == Some("markdown")
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The 1-based line at the top of the editor.
+    pub(crate) fn top_line(&self) -> u32 {
+        let value = self.scroller.vadjustment().value();
+        if value <= 0.0 {
+            // Also before the first layout, when every line is still 0 px
+            // high and `line_at_y` answers with the last one.
+            return 1;
+        }
+        let (iter, _) = self.view.line_at_y(value as i32);
+        (iter.line() + 1).max(1) as u32
+    }
+
+    /// Whether this viewport shows its Markdown rendered, or will as soon as
+    /// the file has loaded.
+    fn is_rendered(&self) -> bool {
+        self.rendered.borrow().is_some() || self.pending_render.get().is_some()
+    }
+
+    /// `Some(rendered)` for a Markdown file, `None` when there is nothing to
+    /// toggle.
+    fn render_state(&self) -> Option<bool> {
+        self.is_markdown().then(|| self.is_rendered())
+    }
+
+    /// Focus what the viewport shows: the editor, or the rendered page.
+    fn focus(&self) {
+        let page = self.rendered.borrow().clone();
+        match page {
+            Some(page) => page.grab_focus(),
+            None => {
+                self.view.grab_focus();
+            }
+        }
+    }
+
+    /// Bring a 1-based line to the top of the editor, now or once the view
+    /// has been laid out. The cursor stays where it was.
+    fn scroll_line_to_top(&self, line: u32) {
+        let line = (line.saturating_sub(1) as i32).min(self.buffer.line_count().saturating_sub(1));
+        if let Some(iter) = self.buffer.iter_at_line(line) {
+            // GTK keeps its own copy of the mark while the scroll waits for a
+            // layout (`gtktextview.c`, gtk_text_view_queue_scroll).
+            let mark = self.buffer.create_mark(None, &iter, true);
+            self.view.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+            self.buffer.delete_mark(&mark);
+        }
     }
 
     fn apply_options(&self, config: &Config) {
@@ -1738,7 +1804,7 @@ impl EditorWindow {
 
     pub fn focus_editor(&self) {
         if let Some(tab) = self.current_tab() {
-            tab.view.grab_focus();
+            tab.focus();
         }
     }
 
@@ -2298,6 +2364,7 @@ impl EditorWindow {
             *tab.file.borrow_mut() = Some(gio::File::for_path(&mapped));
             *tab.name.borrow_mut() = document::title_for_path(&mapped);
             self.watch_monitor(tab);
+            self.sync_rendered(tab);
             if index == active {
                 active_moved = true;
             }
@@ -2450,7 +2517,8 @@ impl EditorWindow {
                 tooltip: tile_tooltip(&tab),
                 modified: tab.is_modified(),
                 admin: tab.admin.get(),
-                scroller: tab.scroller.clone(),
+                rendered: tab.render_state(),
+                body: tab.pane.clone().upcast(),
             });
         }
         self.preview_by_id(id).map(|preview| split::TileInfo {
@@ -2459,7 +2527,8 @@ impl EditorWindow {
             tooltip: preview.tooltip().to_string(),
             modified: false,
             admin: false,
-            scroller: preview.scroller(),
+            rendered: None,
+            body: preview.scroller().upcast(),
         })
     }
 
@@ -2656,7 +2725,7 @@ impl EditorWindow {
         self.set_active(self.active.get());
         self.refresh_body(true);
         self.header.refresh(self);
-        view.view.grab_focus();
+        view.focus();
         crate::log!("split", "showed {} in a new tile", view.name.borrow());
         #[cfg(debug_assertions)]
         if let Ok(text) = std::env::var("GIMBAL_TEXT_TEST_TYPE") {
@@ -2695,7 +2764,7 @@ impl EditorWindow {
         self.set_active(self.active.get());
         self.refresh_body(true);
         self.header.refresh(self);
-        view.view.grab_focus();
+        view.focus();
     }
 
     /// Add a column at the right end of the focused split.
@@ -2728,7 +2797,7 @@ impl EditorWindow {
         self.refresh_body(true);
         self.header.refresh(self);
         if let Some(view) = new_view {
-            view.view.grab_focus();
+            view.focus();
         }
         let layout = self.model(|window| {
             window.focused_group().map(|group| {
@@ -2819,7 +2888,7 @@ impl EditorWindow {
             self.refresh_body(true);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
-                tab.view.grab_focus();
+                tab.focus();
             }
         }
         applied
@@ -2862,7 +2931,7 @@ impl EditorWindow {
                 {
                     preview.grab_focus();
                 } else if let Some(tab) = self.current_tab() {
-                    tab.view.grab_focus();
+                    tab.focus();
                 }
                 crate::log!("split", "focus moved {direction:?}");
             }
@@ -2883,7 +2952,7 @@ impl EditorWindow {
                 {
                     preview.grab_focus();
                 } else if let Some(tab) = self.current_tab() {
-                    tab.view.grab_focus();
+                    tab.focus();
                 }
                 crate::log!(
                     "split",
@@ -2920,7 +2989,7 @@ impl EditorWindow {
             self.set_active(index);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
-                tab.view.grab_focus();
+                tab.focus();
             }
             return;
         }
@@ -3109,6 +3178,202 @@ impl EditorWindow {
         self.state.schedule_session_save();
     }
 
+    /// `markdown.render`: show the focused Markdown file rendered in its own
+    /// viewport, or go back to its source. Each viewport has its own state,
+    /// so one tile can show the source of a file and another its page.
+    pub fn toggle_markdown_rendered(self: &Rc<Self>) {
+        let Some(tab) = self
+            .model(|window| window.focused_tab)
+            .and_then(|id| self.tab_by_id(id))
+        else {
+            // A preview tile is always rendered.
+            return;
+        };
+        if tab.is_rendered() {
+            self.show_source(&tab);
+        } else if tab.is_markdown() {
+            if self.find.is_open() {
+                self.find.close();
+            }
+            self.show_rendered(&tab, None);
+        } else {
+            self.toast("Only Markdown files can be shown rendered.");
+            return;
+        }
+        tab.focus();
+        self.state.schedule_session_save();
+    }
+
+    /// Put `tab`'s page in its viewport, opened at `line` or at the editor's
+    /// own place.
+    fn show_rendered(self: &Rc<Self>, tab: &Rc<Tab>, line: Option<u32>) {
+        let had_focus = tab.view.has_focus();
+        let weak = Rc::downgrade(self);
+        let weak_moved = Rc::downgrade(self);
+        let page = PreviewTile::in_place(
+            tab,
+            self.state.look.clone(),
+            line,
+            move |path| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.open_rendered(&path);
+                }
+            },
+            move || {
+                if let Some(ui) = weak_moved.upgrade() {
+                    ui.state.schedule_session_save();
+                }
+            },
+        );
+        let weak = Rc::downgrade(self);
+        let id = tab.id;
+        page.connect_focused(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.editor_focused(id);
+            }
+        });
+        self.drop_page(tab);
+        let body = page.scroller();
+        tab.pane.add_child(&body);
+        tab.pane.set_visible_child(&body);
+        *tab.rendered.borrow_mut() = Some(page);
+        tab.pending_render.set(None);
+        if had_focus {
+            tab.focus();
+        }
+        self.refresh_render_buttons();
+        crate::log!("preview", "{} shows its page", tab.name.borrow());
+    }
+
+    /// Give a viewport back to its editor. Anything that is about to show or
+    /// change a place in the text calls this first. The editor goes to where
+    /// the reader had scrolled the page.
+    fn show_source(&self, tab: &Tab) {
+        tab.pending_render.set(None);
+        let page = tab.rendered.borrow().clone();
+        let Some(page) = page else {
+            self.refresh_render_buttons();
+            return;
+        };
+        let had_focus = page.has_focus();
+        let line = page.line_to_return_to();
+        tab.pane.set_visible_child(&tab.scroller);
+        self.drop_page(tab);
+        if let Some(line) = line {
+            tab.scroll_line_to_top(line);
+        }
+        if had_focus {
+            tab.focus();
+        }
+        self.refresh_render_buttons();
+        crate::log!("preview", "{} shows its source", tab.name.borrow());
+    }
+
+    /// Show the current document's source before a command that works on it.
+    pub fn show_current_source(&self) {
+        if let Some(tab) = self.current_tab()
+            && tab.is_rendered()
+        {
+            self.show_source(&tab);
+            tab.focus();
+        }
+    }
+
+    fn drop_page(&self, tab: &Tab) {
+        // Let go of the cell first: removing a focused page moves the focus,
+        // and the focus handlers read it.
+        let page = tab.rendered.borrow_mut().take();
+        if let Some(page) = page {
+            tab.pane.remove(&page.scroller());
+        }
+    }
+
+    /// Open the target of a link in a rendered page. The reader is reading,
+    /// so a file that wasn't open yet opens rendered too.
+    fn open_rendered(self: &Rc<Self>, path: &Path) {
+        if let Some((tab, true)) = self.open_tab_at(path, None, None) {
+            tab.pending_render.set(Some(1));
+        }
+    }
+
+    /// Match one viewport to its document after a load, a save or a rename:
+    /// render it if that was waiting, follow a new path, and go back to the
+    /// source when the file isn't Markdown any more.
+    fn sync_rendered(self: &Rc<Self>, tab: &Rc<Tab>) {
+        if tab.loading.get() || !tab.loaded.get() {
+            return;
+        }
+        if !tab.is_markdown() {
+            if tab.is_rendered() {
+                self.show_source(tab);
+            }
+            return;
+        }
+        if let Some(line) = tab.pending_render.get() {
+            // A page costs a WebKit process, so a hidden tab waits.
+            if tab.pane.is_mapped() {
+                self.show_rendered(tab, Some(line));
+            }
+            return;
+        }
+        let page = tab.rendered.borrow().clone();
+        if let Some(page) = page
+            && tab.path.borrow().as_deref() != Some(page.source_path())
+        {
+            self.show_rendered(tab, Some(page.top_line()));
+        }
+    }
+
+    fn sync_document_rendered(self: &Rc<Self>, doc: &Rc<Document>) {
+        let views: Vec<Rc<Tab>> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|tab| Rc::ptr_eq(&tab.doc, doc))
+            .cloned()
+            .collect();
+        for tab in views {
+            self.sync_rendered(&tab);
+        }
+    }
+
+    /// The header's toggle: the focused Markdown file's state in a viewport
+    /// that has no title bar of its own. Split tiles carry their own.
+    pub fn header_render_state(&self) -> Option<bool> {
+        let (id, split) = self.model(|window| {
+            (
+                window.focused_tab,
+                window.focused_group().is_some_and(|group| group.is_split()),
+            )
+        })?;
+        if split {
+            return None;
+        }
+        self.tab_by_id(id)?.render_state()
+    }
+
+    /// The focused tile's own state, for the menu.
+    pub fn focused_render_state(&self) -> Option<bool> {
+        let id = self.model(|window| window.focused_tab)?;
+        self.tab_by_id(id)?.render_state()
+    }
+
+    fn refresh_render_buttons(&self) {
+        self.header.set_render_state(self.header_render_state());
+        if let Some(view) = self.split_view.borrow().as_ref() {
+            for tab in self.tabs.borrow().iter() {
+                view.set_render_state(TabId::from_raw(tab.id), tab.render_state());
+            }
+        }
+    }
+
+    /// The tile bar's toggle: focus that tile, then run the command on it.
+    pub fn toggle_tile_rendered(self: &Rc<Self>, id: TabId) {
+        self.focus_view(id);
+        self.state
+            .dispatch(Caller::Ui, Invocation::new("markdown.render"));
+    }
+
     /// A tile bar's right-click menu. Every entry focuses that tile first,
     /// then dispatches its named command.
     pub fn tile_menu(self: &Rc<Self>, id: TabId, anchor: &gtk::Widget, x: f64, y: f64) {
@@ -3141,6 +3406,9 @@ impl EditorWindow {
                     "markdown.preview",
                 ),
             );
+        }
+        if let Some(rendered) = self.tab_by_id(id).and_then(|tab| tab.render_state()) {
+            entries.insert(0, (render_label(rendered), "markdown.render"));
         }
         for (label, command) in entries {
             let button = gtk::Button::new();
@@ -3190,7 +3458,7 @@ impl EditorWindow {
             self.refresh_body(false);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
-                tab.view.grab_focus();
+                tab.focus();
             }
         }
     }
@@ -3675,6 +3943,9 @@ impl EditorWindow {
         if let Some(index) = self.existing_view_for(path) {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
+            if line.is_some() {
+                self.show_source(&tab);
+            }
             if tab.loading.get()
                 && let Some(position) = position(line, column)
             {
@@ -3721,6 +3992,9 @@ impl EditorWindow {
         if let Some(index) = self.existing_view_for(path) {
             self.activate_tab(index);
             let tab = self.tabs.borrow().get(index).cloned()?;
+            if line.is_some() {
+                self.show_source(&tab);
+            }
             tab.put_position(line, column);
             return Some(tab.id);
         }
@@ -4069,6 +4343,11 @@ impl EditorWindow {
         for preview in self.previews.borrow().iter() {
             preview.restyle();
         }
+        for tab in self.tabs.borrow().iter() {
+            if let Some(page) = tab.rendered.borrow().as_ref() {
+                page.restyle();
+            }
+        }
     }
 
     fn style_tab(&self, tab: &Tab) {
@@ -4232,7 +4511,7 @@ impl EditorWindow {
         self.set_active(index);
         self.header.refresh(self);
         if let Some(tab) = self.current_tab() {
-            tab.view.grab_focus();
+            tab.focus();
         }
     }
 
@@ -4872,12 +5151,17 @@ impl EditorWindow {
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroller.set_vexpand(true);
         scroller.set_child(Some(&view));
+        let pane = gtk::Stack::new();
+        pane.add_child(&scroller);
 
         let tab = Rc::new(Tab {
             id: self.state.next_tab_id(),
             doc: doc.clone(),
             view,
             scroller,
+            pane,
+            rendered: RefCell::new(None),
+            pending_render: Cell::new(None),
             vim: RefCell::new(None),
             pending_match: RefCell::new(None),
             loading_path: RefCell::new(None),
@@ -5091,6 +5375,17 @@ impl EditorWindow {
             }
         });
         let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
+        tab.pane.connect_map(move |_| {
+            // Not inside the map itself: rendering swaps the pane's child.
+            let (weak, weak_tab) = (weak.clone(), weak_tab.clone());
+            glib::idle_add_local_once(move || {
+                if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                    ui.sync_rendered(&tab);
+                }
+            });
+        });
+        let weak = Rc::downgrade(self);
         tab.scroller.vadjustment().connect_value_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.state.schedule_session_save();
@@ -5245,7 +5540,7 @@ impl EditorWindow {
             self.sync_vim();
         }
         self.apply_spelling(&tab);
-        tab.view.grab_focus();
+        tab.focus();
         self.update_status();
         #[cfg(debug_assertions)]
         self.maybe_test_split();
@@ -5593,6 +5888,7 @@ impl EditorWindow {
         self.refresh_pill_titles();
         self.update_title();
         self.update_status();
+        self.sync_document_rendered(&tab.doc);
         self.attach_lsp(&tab.doc);
         self.sync_banner();
         self.sync_vim();
@@ -5697,6 +5993,7 @@ impl EditorWindow {
         self.refresh_pill_titles();
         self.update_title();
         self.update_status();
+        self.sync_document_rendered(&tab.doc);
         self.attach_lsp(&tab.doc);
         #[cfg(debug_assertions)]
         self.maybe_test_lsp_edit(tab);
@@ -5919,6 +6216,7 @@ impl EditorWindow {
         self.update_title();
         self.update_status();
         self.sync_banner();
+        self.sync_document_rendered(&tab.doc);
         self.attach_lsp(&tab.doc);
         self.save_lsp_document(&tab.doc);
         crate::log!("admin", "saved {} as administrator", path.display());
@@ -6082,6 +6380,7 @@ impl EditorWindow {
         self.update_title();
         self.update_status();
         self.sync_banner();
+        self.sync_document_rendered(&tab.doc);
         self.attach_lsp(&tab.doc);
         self.save_lsp_document(&tab.doc);
         crate::log!(
@@ -6350,6 +6649,7 @@ impl EditorWindow {
         let Some(view) = self.split_view.borrow().clone() else {
             return;
         };
+        self.refresh_render_buttons();
         let mut titles: Vec<(TabId, String, bool, bool, String)> = self
             .tabs
             .borrow()
@@ -6436,7 +6736,7 @@ impl EditorWindow {
         let formation = self.editor_area.first_child().and_then(|child| {
             tiles
                 .iter()
-                .find(|tile| child == tile.scroller)
+                .find(|tile| child == tile.body)
                 .filter(|_| child.is_mapped() && child.width() > 1 && child.height() > 1)
                 .map(|tile| (tile.id, child.width(), child.height()))
         });
@@ -6462,7 +6762,7 @@ impl EditorWindow {
         *self.split_view.borrow_mut() = Some(view);
         self.shown_group.set(Some(group.id));
         if let Some(tab) = self.current_tab() {
-            tab.view.grab_focus();
+            tab.focus();
         }
     }
 
@@ -6484,17 +6784,17 @@ impl EditorWindow {
         if self
             .editor_area
             .first_child()
-            .is_some_and(|child| child == tab.scroller)
+            .is_some_and(|child| child == tab.pane)
         {
             return;
         }
         while let Some(child) = self.editor_area.first_child() {
             self.editor_area.remove(&child);
         }
-        tab.scroller.set_hexpand(true);
-        tab.scroller.set_vexpand(true);
-        self.editor_area.append(&tab.scroller);
-        tab.view.grab_focus();
+        tab.pane.set_hexpand(true);
+        tab.pane.set_vexpand(true);
+        self.editor_area.append(&tab.pane);
+        tab.focus();
     }
 
     // ----- sessions ------------------------------------------------------
@@ -6537,6 +6837,7 @@ impl EditorWindow {
                             selection: None,
                             scroll_x: 0.0,
                             scroll_y: 0.0,
+                            rendered_line: None,
                         });
                     }
                     let tab = self.tab_by_id(*id)?;
@@ -6591,6 +6892,12 @@ impl EditorWindow {
                             .pending_scroll
                             .get()
                             .map_or_else(|| tab.scroller.vadjustment().value(), |(_, y)| y),
+                        rendered_line: tab
+                            .rendered
+                            .borrow()
+                            .as_ref()
+                            .map(|page| page.top_line())
+                            .or(tab.pending_render.get()),
                     })
                 })
                 .collect();
@@ -6694,6 +7001,9 @@ impl EditorWindow {
                     scroll_x: spec.scroll_x,
                     scroll_y: spec.scroll_y,
                 });
+                if spec.file.is_some() {
+                    tab.pending_render.set(spec.rendered_line);
+                }
                 slots.push(Some(TabId::from_raw(tab.id)));
                 tabs.push(tab);
             }
@@ -8595,6 +8905,7 @@ impl EditorWindow {
                 .or_else(|| diagnostics.last())
         };
         if let Some(diagnostic) = found {
+            self.show_source(&tab);
             tab.select_match(diagnostic.line + 1, diagnostic.start, diagnostic.end);
         }
     }

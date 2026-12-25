@@ -226,6 +226,13 @@ impl EditorWindow {
         if let Some(tab) = self.outline_current_tab()
             && let Some(range) = self.sidebar.outline_page.range(index)
         {
+            // A rendered page scrolls to the heading instead.
+            let page = tab.rendered.borrow().clone();
+            if let Some(page) = page {
+                page.scroll_to_line(range.start.line + 1);
+                page.grab_focus();
+                return;
+            }
             self.jump_outline(&tab, range);
         }
     }

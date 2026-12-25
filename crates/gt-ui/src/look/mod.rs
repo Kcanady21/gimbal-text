@@ -213,6 +213,15 @@ impl Look {
         preview::page_theme(self)
     }
 
+    /// The page theme and backdrop for Markdown rendered in its own viewport.
+    pub fn rendered_theme(&self) -> gt_core::markdown::PageTheme {
+        preview::rendered_theme(self)
+    }
+
+    pub fn rendered_background(&self) -> gtk::gdk::RGBA {
+        preview::rendered_background(self)
+    }
+
     /// The interface family, following the config override or the desktop.
     pub(crate) fn interface_family(&self) -> Option<String> {
         self.font.borrow().clone().or_else(desktop_ui_family)

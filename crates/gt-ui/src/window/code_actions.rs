@@ -840,6 +840,7 @@ impl EditorWindow {
         if !tab.loaded.get() || tab.path.borrow().as_deref() != Some(path) {
             return;
         }
+        self.show_source(tab);
         let (start, end) = match target {
             Jump::Protocol(range) => (
                 navigation_offset(&tab.buffer, range.start),

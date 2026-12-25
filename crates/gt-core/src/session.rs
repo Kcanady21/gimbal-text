@@ -155,6 +155,9 @@ pub struct TabState {
     /// The view's own scroller, in the same units GTK's adjustments use.
     pub scroll_x: f64,
     pub scroll_y: f64,
+    /// A Markdown file shown rendered in place of its editor, with this
+    /// one-based source line at the top. `None` shows the source.
+    pub rendered_line: Option<u32>,
 }
 
 /// A view's selection, as two zero-based line/column points.
@@ -549,6 +552,10 @@ fn read_tab(table: &Table, _home: &Path) -> TabState {
         selection: read_selection(table),
         scroll_x: read_f64(table.get("scroll_x")),
         scroll_y: read_f64(table.get("scroll_y")),
+        rendered_line: table
+            .get("rendered_line")
+            .and_then(Item::as_integer)
+            .map(|line| line.clamp(1, i64::from(i32::MAX)) as u32),
     }
 }
 
@@ -916,6 +923,9 @@ fn tab_table(tab: &TabState) -> Table {
     }
     table.insert("scroll_x", Item::Value(Value::from(tab.scroll_x)));
     table.insert("scroll_y", Item::Value(Value::from(tab.scroll_y)));
+    if let Some(line) = tab.rendered_line {
+        table.insert("rendered_line", Item::Value(Value::from(i64::from(line))));
+    }
     table
 }
 
@@ -1021,6 +1031,7 @@ mod tests {
             }),
             scroll_x: 0.0,
             scroll_y: f64::from(line * 10),
+            rendered_line: None,
         }
     }
 
@@ -1158,6 +1169,7 @@ mod tests {
                 selection: None,
                 scroll_x: 0.0,
                 scroll_y: 120.0,
+                rendered_line: None,
             },
         ];
         session.windows[0].groups[0].columns = vec![vec![0], vec![1]];
@@ -1174,6 +1186,43 @@ mod tests {
         assert_eq!(tabs[1].file.as_deref(), Some(file.as_path()));
         assert_eq!(tabs[1].cursor_line, 7);
         assert_eq!(tabs[1].scroll_y, 120.0);
+    }
+
+    #[test]
+    fn a_rendered_markdown_view_keeps_its_line() {
+        let temp = TempDir::new("rendered");
+        let home = temp.path();
+        let file = temp.write("notes.md", "# Notes\n");
+        let mut session = Session::fresh();
+        let source = tab(Some(file.to_str().unwrap()), 2);
+        let rendered = TabState {
+            rendered_line: Some(41),
+            ..source.clone()
+        };
+        session.windows[0].groups[0].tabs = vec![source, rendered];
+        session.windows[0].groups[0].columns = vec![vec![0], vec![1]];
+        let path = temp.path().join("Default.toml");
+        save(&path, &session).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // A source view writes nothing new, so its entry reads as before.
+        assert_eq!(text.matches("rendered_line").count(), 1, "{text}");
+
+        let loaded = load(&path, home, |_| true);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let tabs = &loaded.session.windows[0].groups[0].tabs;
+        assert_eq!(tabs[0].rendered_line, None);
+        assert_eq!(tabs[1].rendered_line, Some(41));
+        assert_eq!(tabs[1].kind, TabKind::Editor);
+        assert_eq!(tabs[1].cursor_line, 2);
+
+        fs::write(
+            &path,
+            text.replace("rendered_line = 41", "rendered_line = -3"),
+        )
+        .unwrap();
+        let loaded = load(&path, home, |_| true);
+        let tabs = &loaded.session.windows[0].groups[0].tabs;
+        assert_eq!(tabs[1].rendered_line, Some(1), "a bad line is the first");
     }
 
     #[test]

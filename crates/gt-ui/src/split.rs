@@ -28,7 +28,9 @@ pub struct TileInfo {
     pub tooltip: String,
     pub modified: bool,
     pub admin: bool,
-    pub scroller: gtk::ScrolledWindow,
+    /// `Some(rendered)` gives a Markdown file's tile its toggle.
+    pub rendered: Option<bool>,
+    pub body: gtk::Widget,
 }
 
 struct Tile {
@@ -38,7 +40,8 @@ struct Tile {
     slot: gtk::Box,
     frame: gtk::Box,
     bar: gtk::CenterBox,
-    scroller: gtk::ScrolledWindow,
+    render: gtk::Button,
+    body: gtk::Widget,
     pose: Cell<Option<Pose>>,
     slide: Cell<Option<Slide<Pose>>>,
     stuck: Cell<bool>,
@@ -292,7 +295,7 @@ impl SplitView {
             if infos.iter().any(|info| info.id == tile.id) {
                 return true;
             }
-            tile.frame.remove(&tile.scroller);
+            tile.frame.remove(&tile.body);
             self.canvas.remove(&tile.slot);
             false
         });
@@ -333,7 +336,20 @@ impl SplitView {
                 ui.close_view(id);
             }
         });
-        bar.set_end_widget(Some(&close));
+        let render = gtk::Button::new();
+        render.add_css_class("gl-tile-action");
+        render.set_valign(gtk::Align::Center);
+        crate::header::show_render_state(&render, info.rendered);
+        let weak_ui = self.ui.clone();
+        render.connect_clicked(move |_| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.toggle_tile_rendered(id);
+            }
+        });
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        buttons.append(&render);
+        buttons.append(&close);
+        bar.set_end_widget(Some(&buttons));
 
         let click = gtk::GestureClick::new();
         click.set_button(1);
@@ -374,12 +390,12 @@ impl SplitView {
         let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         rule.add_css_class("gl-tile-bar-rule");
         rule.set_can_target(false);
-        let scroller = info.scroller.clone();
-        scroller.set_hexpand(true);
-        scroller.set_vexpand(true);
+        let body = info.body.clone();
+        body.set_hexpand(true);
+        body.set_vexpand(true);
         frame.append(&bar);
         frame.append(&rule);
-        frame.append(&scroller);
+        frame.append(&body);
         slot.append(&frame);
         self.canvas.put(&slot, 0.0, 0.0);
         Tile {
@@ -389,7 +405,8 @@ impl SplitView {
             slot,
             frame,
             bar,
-            scroller,
+            render,
+            body,
             pose: Cell::new(
                 self.formation
                     .get()
@@ -822,6 +839,13 @@ impl SplitView {
         }
     }
 
+    /// Show, hide or flip one tile's Markdown toggle.
+    pub fn set_render_state(&self, id: TabId, state: Option<bool>) {
+        if let Some(tile) = self.tiles.borrow().iter().find(|tile| tile.id == id) {
+            crate::header::show_render_state(&tile.render, state);
+        }
+    }
+
     fn queue_scroll(self: &Rc<Self>, id: TabId) {
         self.pending_scroll.set(Some(id));
         self.ensure_tick();
@@ -932,7 +956,7 @@ impl SplitView {
             ui.gtk_window().remove_controller(&self.capture);
         }
         for tile in self.tiles.borrow_mut().drain(..) {
-            tile.frame.remove(&tile.scroller);
+            tile.frame.remove(&tile.body);
         }
     }
 }

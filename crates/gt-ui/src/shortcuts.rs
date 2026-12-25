@@ -179,6 +179,10 @@ pub const NAMES: &[(&str, &str)] = &[
     ("tab.new", "New tab"),
     ("tab.close", "Close tab"),
     ("markdown.preview", "Show or hide the Markdown preview"),
+    (
+        "markdown.render",
+        "Show Markdown rendered in place, or its source",
+    ),
     ("tab.close-discard", "Close tab and discard"),
     ("tab.save-and-close", "Save and close tab"),
     ("tab.next", "Next tab"),

@@ -1865,6 +1865,11 @@ impl State {
                 return;
             }
         }
+        if command::acts_on_text(invocation.name())
+            && let Some(window) = self.active_window()
+        {
+            window.show_current_source();
+        }
         match invocation.name() {
             "app.quit" => {
                 crate::log!("command", "{caller} quits");
@@ -2351,6 +2356,13 @@ impl State {
                     return;
                 };
                 window.toggle_markdown_preview();
+            }
+            "markdown.render" => {
+                let Some(window) = self.active_window() else {
+                    crate::log!("command", "{caller}: no active window");
+                    return;
+                };
+                window.toggle_markdown_rendered();
             }
             "tab.new" | "tab.close" | "tab.next" | "tab.previous" | "tab.move"
             | "view.goto-line" => {

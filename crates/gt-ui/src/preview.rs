@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Markdown preview tile: a WebKit view beside its document.
+//! The Markdown preview: a WebKit view beside its document
+//! (`markdown.preview`), or in the document's own viewport in place of the
+//! editor (`markdown.render`).
 //!
 //! The page is rendered by `gt-core::markdown`, coloured here with
 //! GtkSourceView's own tags, and reloaded after a 200 ms debounce. The app
@@ -21,7 +23,36 @@ use crate::look::Look;
 use crate::window::Document;
 use gt_core::markdown;
 
-/// The live preview beside one Markdown document.
+/// The script message an in-place page reports its top line with, and the
+/// isolated world its reporter runs in. The page's own content can neither run
+/// a script nor reach this world.
+const TOP_LINE_MESSAGE: &str = "gimbalTopLine";
+const SCRIPT_WORLD: &str = "gimbal";
+
+/// The source line of the block at the top of the page, 1-based.
+const TOP_LINE_JS: &str = "(() => { let line = 1; \
+if (window.scrollY <= 0) return line; \
+for (const el of document.querySelectorAll('[data-line]')) { \
+if (el.getBoundingClientRect().top > 4) break; \
+const value = parseInt(el.getAttribute('data-line'), 10); \
+if (Number.isFinite(value)) line = value; } \
+return line; })()";
+
+/// What a page needs when it stands in for its document's editor.
+struct InPlace {
+    /// The source line at the top of the page now.
+    top_line: Cell<u32>,
+    /// `top_line` just after the page opened at the editor's own place, so
+    /// leaving an unscrolled page leaves the editor exactly where it was.
+    /// `None` when the page opened at a line of its own (a restored session).
+    entry_line: Cell<Option<u32>>,
+    follows_editor: bool,
+    /// The first load has put the page at its starting line.
+    settled: Cell<bool>,
+    on_moved: Box<dyn Fn()>,
+}
+
+/// The live preview of one Markdown document.
 pub struct PreviewTile {
     id: u64,
     source: Weak<Document>,
@@ -42,13 +73,48 @@ pub struct PreviewTile {
     pending_line: Cell<Option<u32>>,
     last_line: Cell<Option<u32>>,
     loading: Cell<bool>,
+    /// Set for a page in the document's own viewport.
+    in_place: Option<InPlace>,
 }
 
 impl PreviewTile {
+    /// A preview tile beside `source`, following its scrolling.
     pub fn new(
         id: u64,
         source: &Rc<crate::window::Tab>,
         look: Rc<Look>,
+        on_open_markdown: impl Fn(PathBuf) + 'static,
+    ) -> Rc<Self> {
+        Self::build(id, source, look, None, on_open_markdown)
+    }
+
+    /// A page for `source`'s own viewport. It opens at `line`, or where the
+    /// editor is; `on_moved` runs whenever its top line changes.
+    pub fn in_place(
+        source: &Rc<crate::window::Tab>,
+        look: Rc<Look>,
+        line: Option<u32>,
+        on_open_markdown: impl Fn(PathBuf) + 'static,
+        on_moved: impl Fn() + 'static,
+    ) -> Rc<Self> {
+        let start = line.unwrap_or_else(|| source.top_line()).max(1);
+        let place = InPlace {
+            top_line: Cell::new(start),
+            entry_line: Cell::new(None),
+            follows_editor: line.is_none(),
+            settled: Cell::new(false),
+            on_moved: Box::new(on_moved),
+        };
+        let page = Self::build(source.id(), source, look, Some(place), on_open_markdown);
+        page.pending_line.set(Some(start));
+        page
+    }
+
+    fn build(
+        id: u64,
+        source: &Rc<crate::window::Tab>,
+        look: Rc<Look>,
+        in_place: Option<InPlace>,
         on_open_markdown: impl Fn(PathBuf) + 'static,
     ) -> Rc<Self> {
         let document = source.document();
@@ -82,9 +148,27 @@ impl PreviewTile {
         settings.set_enable_html5_local_storage(false);
         settings.set_enable_developer_extras(cfg!(debug_assertions));
         settings.set_media_playback_requires_user_gesture(true);
+        let scripts = webkit6::UserContentManager::new();
+        if in_place.is_some() {
+            scripts.register_script_message_handler(TOP_LINE_MESSAGE, Some(SCRIPT_WORLD));
+            scripts.add_script(&webkit6::UserScript::for_world(
+                &format!(
+                    "(() => {{ let queued = false; addEventListener('scroll', () => {{ \
+if (queued) return; queued = true; requestAnimationFrame(() => {{ queued = false; \
+window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }}); \
+}}, {{ passive: true }}); }})();"
+                ),
+                webkit6::UserContentInjectedFrames::TopFrame,
+                webkit6::UserScriptInjectionTime::End,
+                SCRIPT_WORLD,
+                &[],
+                &[],
+            ));
+        }
         let web = webkit6::WebView::builder()
             .settings(&settings)
             .network_session(&session)
+            .user_content_manager(&scripts)
             .build();
         web.add_css_class("gl-preview-web");
 
@@ -94,7 +178,9 @@ impl PreviewTile {
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
         scroller.set_child(Some(&web));
-        scroller.set_tooltip_text(Some("Markdown preview"));
+        if in_place.is_none() {
+            scroller.set_tooltip_text(Some("Markdown preview"));
+        }
 
         let pending_scroll = Rc::new(Cell::new(None));
         let tile = Rc::new(Self {
@@ -117,6 +203,14 @@ impl PreviewTile {
             pending_line: Cell::new(None),
             last_line: Cell::new(None),
             loading: Cell::new(false),
+            in_place,
+        });
+
+        let weak = Rc::downgrade(&tile);
+        scripts.connect_script_message_received(Some(TOP_LINE_MESSAGE), move |_, line| {
+            if let Some(tile) = weak.upgrade() {
+                tile.note_top_line(line.to_int32());
+            }
         });
 
         let weak = Rc::downgrade(&tile);
@@ -127,14 +221,17 @@ impl PreviewTile {
         });
         *tile.buffer_handler.borrow_mut() = Some(handler);
 
-        let weak = Rc::downgrade(&tile);
-        let adjustment = source.scroller().vadjustment();
-        let handler = adjustment.connect_value_changed(move |_| {
-            if let Some(tile) = weak.upgrade() {
-                tile.schedule_scroll_sync(40);
-            }
-        });
-        *tile.scroll_handler.borrow_mut() = Some(handler);
+        // A page in place of the editor scrolls on its own.
+        if tile.in_place.is_none() {
+            let weak = Rc::downgrade(&tile);
+            let adjustment = source.scroller().vadjustment();
+            let handler = adjustment.connect_value_changed(move |_| {
+                if let Some(tile) = weak.upgrade() {
+                    tile.schedule_scroll_sync(40);
+                }
+            });
+            *tile.scroll_handler.borrow_mut() = Some(handler);
+        }
 
         let weak = Rc::downgrade(&tile);
         let source_path_for_policy = source_path.clone();
@@ -237,6 +334,7 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
             }
             if let Some(tile) = weak.upgrade() {
                 tile.resync_scroll();
+                tile.settle();
             }
         });
 
@@ -262,6 +360,105 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
 
     pub fn grab_focus(&self) {
         self.web.grab_focus();
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.web.has_focus()
+    }
+
+    /// Run `focused` when the page takes the keyboard focus, by a click say.
+    pub fn connect_focused(&self, focused: impl Fn() + 'static) {
+        let controller = gtk::EventControllerFocus::new();
+        controller.connect_enter(move |_| focused());
+        self.web.add_controller(controller);
+    }
+
+    /// The source line at the top of an in-place page, 1-based.
+    pub fn top_line(&self) -> u32 {
+        self.in_place
+            .as_ref()
+            .map_or(1, |place| place.top_line.get())
+    }
+
+    /// The first load is done and the page is at its starting line.
+    #[cfg(test)]
+    pub fn is_settled(&self) -> bool {
+        self.in_place
+            .as_ref()
+            .is_some_and(|place| place.settled.get())
+    }
+
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        self.loading.get()
+    }
+
+    /// The line the editor should go to when it takes the viewport back, or
+    /// `None` when the page wasn't scrolled away from the editor's place.
+    pub fn line_to_return_to(&self) -> Option<u32> {
+        let place = self.in_place.as_ref()?;
+        let line = place.top_line.get();
+        // Before the first load there is nothing the reader could have moved.
+        let unmoved =
+            place.follows_editor && (!place.settled.get() || place.entry_line.get() == Some(line));
+        (!unmoved).then_some(line)
+    }
+
+    /// Bring a source line's block to the top of the page.
+    pub fn scroll_to_line(&self, line: u32) {
+        self.pending_line.set(Some(line.max(1)));
+        // A load in flight applies it when it finishes.
+        if !self.loading.get() {
+            self.resync_scroll();
+        }
+    }
+
+    fn note_top_line(&self, line: i32) {
+        let Some(place) = &self.in_place else {
+            return;
+        };
+        let line = line.max(1) as u32;
+        if place.settled.get() && place.top_line.replace(line) != line {
+            (place.on_moved)();
+        }
+    }
+
+    /// The first load reached its starting line: from here on the page's own
+    /// scrolling counts.
+    fn settle(self: &Rc<Self>) {
+        if self
+            .in_place
+            .as_ref()
+            .is_none_or(|place| place.settled.get())
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.web.evaluate_javascript(
+            TOP_LINE_JS,
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let Some(tile) = weak.upgrade() else {
+                    return;
+                };
+                let Some(place) = &tile.in_place else {
+                    return;
+                };
+                if let Ok(value) = result
+                    && value.is_number()
+                    && !place.settled.replace(true)
+                {
+                    let line = value.to_int32().max(1) as u32;
+                    place.top_line.set(line);
+                    if place.follows_editor {
+                        place.entry_line.set(Some(line));
+                    }
+                    crate::log!("preview", "shown in place from line {line}");
+                }
+            },
+        );
     }
 
     /// Restore the preview at its document's saved line. Applying waits for
@@ -301,7 +498,13 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         let started = Instant::now();
         let buffer = document.buffer();
         let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-        let theme = self.look.preview_theme();
+        let theme = if self.in_place.is_some() {
+            self.web
+                .set_background_color(&self.look.rendered_background());
+            self.look.rendered_theme()
+        } else {
+            self.look.preview_theme()
+        };
         let scheme = self.look.style_scheme();
         let folder = self
             .source_path
@@ -372,10 +575,11 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         };
         let line = if let Some(line) = self.pending_line.take() {
             line
+        } else if self.in_place.is_some() {
+            // A re-render keeps the reader's own place.
+            return;
         } else {
-            let value = tab.scroller().vadjustment().value();
-            let (iter, _) = tab.view().line_at_y(value.max(0.0) as i32);
-            (iter.line() + 1).max(1) as u32
+            tab.top_line()
         };
         if self.last_line.get() == Some(line) {
             return;
@@ -383,6 +587,7 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         self.last_line.set(Some(line));
         let script = format!(
             "(() => {{ const line = {line}; let best = null, diff = 1e9; \
+if (line <= 1) {{ window.scrollTo(0, 0); return '1'; }} \
 for (const el of document.querySelectorAll('[data-line]')) {{ \
 const value = parseInt(el.getAttribute('data-line'), 10); \
 if (!Number.isFinite(value)) continue; \
