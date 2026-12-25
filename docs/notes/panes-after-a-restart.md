@@ -20,4 +20,4 @@ Found while fixing `group-numbers.md`. Both were in 0.1.4. Kyle: "Fix both".
 ## For later
 - **A preview that 0.1.4 already saved as "Untitled.md" doesn't come back.** Which file it belonged to isn't written anywhere. Ctrl+Shift+M opens it again.
 - **Renaming a file while its preview is open** leaves the preview with the old name, and the next start skips it. `renamed_path` tells only the page that stands in for an editor. **[observed]** Not fixed here.
-- **Gimbal Terminal has the same `tab_close`,** and mixes the panes up as well. `reorder_tabs` in the same two places should do there **[inferred]**; its file has no positions to look up.
+- Gimbal Terminal had the pane fault as well. It was fixed there the same day (`e0e424d`), in the same two places. **[read]**
