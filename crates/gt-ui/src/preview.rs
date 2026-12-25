@@ -52,17 +52,43 @@ struct InPlace {
     on_moved: Box<dyn Fn()>,
 }
 
+/// A preview's file, and what follows from where that is.
+struct SourceFile {
+    path: PathBuf,
+    title: String,
+    tooltip: String,
+    /// The file's folder, which links and pictures in the page start from.
+    base_uri: String,
+}
+
+impl SourceFile {
+    fn new(path: PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let base_uri = gio::File::for_path(folder_of(&path)).uri();
+        Self {
+            title: format!("Preview: {name}"),
+            tooltip: path.display().to_string(),
+            base_uri: format!("{}/", base_uri.trim_end_matches('/')),
+            path,
+        }
+    }
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("/"))
+}
+
 /// The live preview of one Markdown document.
 pub struct PreviewTile {
     id: u64,
     source: Weak<Document>,
     view: Weak<crate::window::Tab>,
-    source_path: PathBuf,
-    title: String,
-    tooltip: String,
+    file: RefCell<SourceFile>,
     scroller: gtk::ScrolledWindow,
     web: webkit6::WebView,
-    base_uri: String,
     look: Rc<Look>,
     highlighter: Highlighter,
     render_timer: RefCell<Option<gtk::glib::SourceId>>,
@@ -131,18 +157,6 @@ impl PreviewTile {
         on_open_markdown: impl Fn(PathBuf) + 'static,
     ) -> Rc<Self> {
         let document = source.document();
-        let folder = source_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let base_uri = gio::File::for_path(&folder).uri().to_string();
-        let base_uri = format!("{}/", base_uri.trim_end_matches('/'));
-        let name = source_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| document.title());
-        let title = format!("Preview: {name}");
-        let tooltip = source_path.display().to_string();
 
         let session = webkit6::NetworkSession::new_ephemeral();
         let settings = webkit6::Settings::new();
@@ -197,12 +211,9 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
             id,
             source: Rc::downgrade(&document),
             view: Rc::downgrade(source),
-            source_path: source_path.clone(),
-            title,
-            tooltip,
+            file: RefCell::new(SourceFile::new(source_path)),
             scroller,
             web: web.clone(),
-            base_uri,
             look,
             highlighter: Highlighter::default(),
             render_timer: RefCell::new(None),
@@ -244,7 +255,6 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
         }
 
         let weak = Rc::downgrade(&tile);
-        let source_path_for_policy = source_path.clone();
         let web_for_policy = web.clone();
         web.connect_decide_policy(move |_, decision, kind| {
             let Some(tile) = weak.upgrade() else {
@@ -272,10 +282,7 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
                 return true;
             }
             if tile.loading.get()
-                && (uri == tile.base_uri
-                    || uri == tile.base_uri.trim_end_matches('/')
-                    || uri.starts_with("about:")
-                    || uri.starts_with("data:"))
+                && (tile.is_base(&uri) || uri.starts_with("about:") || uri.starts_with("data:"))
             {
                 decision.use_();
                 return true;
@@ -285,7 +292,7 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
                 return true;
             }
             if let Some(path) = local_markdown(&uri)
-                && path != source_path_for_policy
+                && path != tile.source_path()
             {
                 decision.ignore();
                 on_open_markdown(path);
@@ -356,16 +363,21 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         self.id
     }
 
-    pub fn title(&self) -> &str {
-        &self.title
+    pub fn title(&self) -> String {
+        self.file.borrow().title.clone()
     }
 
-    pub fn tooltip(&self) -> &str {
-        &self.tooltip
+    pub fn tooltip(&self) -> String {
+        self.file.borrow().tooltip.clone()
     }
 
     pub fn scroller(&self) -> gtk::ScrolledWindow {
         self.scroller.clone()
+    }
+
+    #[cfg(test)]
+    pub fn web(&self) -> webkit6::WebView {
+        self.web.clone()
     }
 
     pub fn grab_focus(&self) {
@@ -477,8 +489,30 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         self.pending_line.set(Some(line.max(1)));
     }
 
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
+    pub fn source_path(&self) -> PathBuf {
+        self.file.borrow().path.clone()
+    }
+
+    /// Is this a preview of `document`?
+    pub fn shows(&self, document: &Rc<Document>) -> bool {
+        std::ptr::eq(self.source.as_ptr(), Rc::as_ptr(document))
+    }
+
+    /// The document's file is at `path` now. The reader stays where they are;
+    /// the page is drawn again only when the folder changed, for its links and
+    /// pictures.
+    pub fn follow_to(self: &Rc<Self>, path: PathBuf) {
+        let file = SourceFile::new(path);
+        let moved = file.base_uri != self.file.borrow().base_uri;
+        *self.file.borrow_mut() = file;
+        if moved {
+            self.schedule_render(0);
+        }
+    }
+
+    /// Is `uri` the address the page itself is loaded under?
+    fn is_base(&self, uri: &str) -> bool {
+        uri.trim_end_matches('/') == self.file.borrow().base_uri.trim_end_matches('/')
     }
 
     /// Re-render after a theme, font, scale or zoom change.
@@ -516,12 +550,8 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
             self.look.preview_theme()
         };
         let scheme = self.look.style_scheme();
-        let folder = self
-            .source_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let html = markdown::render_with(&text, &folder, &theme, &|code, language| {
+        let path = self.source_path();
+        let html = markdown::render_with(&text, folder_of(&path), &theme, &|code, language| {
             self.highlighter
                 .highlight(&self.look, scheme.as_ref(), code, language)
         });
@@ -544,7 +574,7 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
     fn reload(&self, html: String) {
         let web = self.web.clone();
         let pending = self.pending_scroll.clone();
-        let base = self.base_uri.clone();
+        let base = self.file.borrow().base_uri.clone();
         self.loading.set(true);
         let web_for_load = web.clone();
         web.evaluate_javascript(
@@ -641,13 +671,8 @@ return null; }})()"
         if target.is_empty() {
             return true;
         }
-        let base = self.base_uri.trim_end_matches('/');
-        if target.trim_end_matches('/') == base {
-            return true;
-        }
-        local_file_path(target)
-            .map(|path| path == self.source_path)
-            .unwrap_or(false)
+        self.is_base(target)
+            || local_file_path(target).is_some_and(|path| path == self.source_path())
     }
 }
 

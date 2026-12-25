@@ -3,7 +3,8 @@
 //! a real WebKit page on the test display.
 
 use super::*;
-use crate::window::tests::{buffer_text, settle, test_window_with_project};
+use crate::window::tests::{buffer_text, labels_under, settle, test_window_with_project};
+use webkit6::prelude::*;
 
 /// Headings on lines 1, 5, 9, … with a paragraph after each, long enough to
 /// scroll in any test window.
@@ -75,6 +76,46 @@ fn restarted(ui: &Rc<EditorWindow>, project: &Path) -> Rc<EditorWindow> {
     restored.restore_session(&loaded.session.windows[0], 0);
     settle(|| restored.tabs.borrow().iter().all(|tab| tab.loaded.get()));
     restored
+}
+
+/// The names on the tiles of the one group.
+fn tiles(ui: &EditorWindow) -> Vec<String> {
+    let views = ui.group_views();
+    let split = views.iter().find(|view| view.split).expect("the group");
+    split.tabs.iter().map(|tab| tab.title.clone()).collect()
+}
+
+/// The one preview beside a file.
+fn preview(ui: &EditorWindow) -> Rc<PreviewTile> {
+    let previews = ui.previews.borrow();
+    assert_eq!(previews.len(), 1);
+    previews[0].clone()
+}
+
+/// Where the page has its only picture from, once that is on screen.
+fn picture(tile: &PreviewTile) -> Option<String> {
+    let found = Rc::new(RefCell::new(None));
+    let result = found.clone();
+    tile.web().evaluate_javascript(
+        "(() => { const image = document.images[0]; \
+return image && image.complete && image.naturalWidth > 0 ? image.src : ''; })()",
+        None,
+        None,
+        None::<&gio::Cancellable>,
+        move |value| *result.borrow_mut() = Some(value.map(|value| value.to_string())),
+    );
+    settle(|| found.borrow().is_some());
+    let value = found.borrow_mut().take()?.ok()?;
+    (!value.is_empty()).then_some(value)
+}
+
+/// Save As, without its dialog.
+fn save_as(ui: &Rc<EditorWindow>, tab: &Rc<Tab>, path: &Path) {
+    let saved = Rc::new(Cell::new(false));
+    let flag = saved.clone();
+    let target = gio::File::for_path(path);
+    ui.save_to(tab, target, Box::new(move |_, _| flag.set(true)));
+    settle(|| saved.get());
 }
 
 fn shows_editor(tab: &Tab) -> bool {
@@ -309,10 +350,7 @@ fn a_preview_beside_its_file_survives_every_restart() {
     let first = restarted(&ui, &project);
     let second = restarted(&first, &project);
     for window in [&ui, &first, &second] {
-        let views = window.group_views();
-        let split = views.iter().find(|view| view.split).expect("the group");
-        let titles: Vec<&str> = split.tabs.iter().map(|tab| tab.title.as_str()).collect();
-        assert_eq!(titles, ["notes.md", "Preview: notes.md"]);
+        assert_eq!(tiles(window), ["notes.md", "Preview: notes.md"]);
         assert!(window.markdown_preview_open());
     }
     // The shortcut closes it, and doesn't open one more.
@@ -321,5 +359,94 @@ fn a_preview_beside_its_file_survives_every_restart() {
 
     second.gtk_window().destroy();
     first.gtk_window().destroy();
+    done(&ui, &project);
+}
+
+/// It kept the old name, and the next start took it for a missing file.
+#[gtk::test]
+fn a_preview_beside_its_file_follows_a_rename() {
+    let (ui, project) = window();
+    let (docs, texts) = (project.join("docs"), project.join("texts"));
+    open(&ui, &project, "other.txt", "Another file\n");
+    std::fs::create_dir(&docs).expect("a folder");
+    std::fs::write(
+        docs.join("picture.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>",
+    )
+    .expect("a picture");
+    let tab = open(
+        &ui,
+        &docs,
+        "notes.md",
+        "# Notes\n\n![A picture](picture.svg)\n",
+    );
+    run(&ui, "markdown.preview");
+    let tile = preview(&ui);
+    settle(|| picture(&tile).is_some());
+
+    std::fs::rename(docs.join("notes.md"), docs.join("renamed.md")).expect("a rename");
+    ui.renamed_path(&docs.join("notes.md"), &docs.join("renamed.md"));
+    assert_eq!(tiles(&ui), ["renamed.md", "Preview: renamed.md"]);
+    assert!(ui.markdown_preview_open());
+    assert_eq!(tile.source_path(), docs.join("renamed.md"));
+
+    // The folder gets another name: the page finds its picture there.
+    std::fs::rename(&docs, &texts).expect("a rename");
+    ui.renamed_path(&docs, &texts);
+    assert_eq!(tile.source_path(), texts.join("renamed.md"));
+    let there = gio::File::for_path(texts.join("picture.svg")).uri();
+    settle(|| picture(&tile).as_deref() == Some(there.as_str()));
+
+    let again = restarted(&ui, &project);
+    assert_eq!(tiles(&again), ["renamed.md", "Preview: renamed.md"]);
+    assert!(again.markdown_preview_open());
+
+    // Closing the file closes its preview, too.
+    ui.close_tab_now(ui.index_of(&tab).expect("the file's tab"));
+    assert!(ui.previews.borrow().is_empty());
+
+    again.gtk_window().destroy();
+    done(&ui, &project);
+}
+
+#[gtk::test]
+fn a_preview_beside_its_file_follows_save_as() {
+    let (ui, project) = window();
+    let tab = open(&ui, &project, "notes.md", &long_markdown());
+    run(&ui, "markdown.preview");
+    let tile = preview(&ui);
+    save_as(&ui, &tab, &project.join("copy.md"));
+    assert_eq!(tiles(&ui), ["copy.md", "Preview: copy.md"]);
+    let labels = labels_under(ui.gtk_window().upcast_ref());
+    assert!(labels.iter().any(|label| label == "Preview: copy.md"));
+    assert_eq!(tile.source_path(), project.join("copy.md"));
+    assert!(ui.markdown_preview_open());
+
+    // Any other save leaves it alone.
+    save_as(&ui, &tab, &project.join("copy.md"));
+    assert_eq!(preview(&ui).id(), tile.id());
+
+    // A file that isn't Markdown any more has no preview.
+    save_as(&ui, &tab, &project.join("copy.txt"));
+    assert!(ui.previews.borrow().is_empty());
+    assert!(!ui.markdown_preview_open());
+    assert!(ui.group_views().iter().all(|view| !view.split));
+    done(&ui, &project);
+}
+
+#[gtk::test]
+fn every_view_of_a_renamed_file_keeps_its_page() {
+    let (ui, project) = window();
+    let tab = open(&ui, &project, "notes.md", &long_markdown());
+    run(&ui, "split.show-in-new-tile");
+    let other = ui.current_tab().expect("the second view");
+    run(&ui, "markdown.render");
+    wait_for_page(&other);
+    let (old, new) = (project.join("notes.md"), project.join("renamed.md"));
+    std::fs::rename(&old, &new).expect("a rename");
+    ui.renamed_path(&old, &new);
+    wait_for_page(&other);
+    assert_eq!(page(&other).source_path(), new);
+    assert!(shows_editor(&tab) && !shows_editor(&other));
     done(&ui, &project);
 }

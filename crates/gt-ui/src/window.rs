@@ -356,8 +356,16 @@ impl Document {
         self.path.borrow().clone()
     }
 
-    pub(crate) fn title(&self) -> String {
-        self.name.borrow().clone()
+    fn language_id(&self) -> Option<String> {
+        self.language
+            .borrow()
+            .as_ref()
+            .map(|language| language.id().to_string())
+    }
+
+    /// The language GtkSourceView guessed, for the preview command.
+    pub(crate) fn is_markdown(&self) -> bool {
+        self.language_id().as_deref() == Some("markdown")
     }
 
     /// The server this document is attached to, if any.
@@ -458,11 +466,6 @@ impl Tab {
         self.scroller.clone()
     }
 
-    /// The language GtkSourceView guessed, for the preview command.
-    pub(crate) fn is_markdown(&self) -> bool {
-        self.language_id().as_deref() == Some("markdown")
-    }
-
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -548,13 +551,6 @@ impl Tab {
 
     fn is_modified(&self) -> bool {
         self.buffer.is_modified()
-    }
-
-    fn language_id(&self) -> Option<String> {
-        self.language
-            .borrow()
-            .as_ref()
-            .map(|language| language.id().to_string())
     }
 
     fn language_name(&self) -> String {
@@ -2375,7 +2371,7 @@ impl EditorWindow {
             *tab.file.borrow_mut() = Some(gio::File::for_path(&mapped));
             *tab.name.borrow_mut() = document::title_for_path(&mapped);
             self.watch_monitor(tab);
-            self.sync_rendered(tab);
+            self.sync_document_rendered(&tab.doc);
             if index == active {
                 active_moved = true;
             }
@@ -2510,7 +2506,7 @@ impl EditorWindow {
             });
         }
         self.preview_by_id(id).map(|preview| TabView {
-            title: preview.title().to_string(),
+            title: preview.title(),
             active: self
                 .model(|window| window.focused_tab == id)
                 .unwrap_or(false),
@@ -2534,8 +2530,8 @@ impl EditorWindow {
         }
         self.preview_by_id(id).map(|preview| split::TileInfo {
             id,
-            title: preview.title().to_string(),
-            tooltip: preview.tooltip().to_string(),
+            title: preview.title(),
+            tooltip: preview.tooltip(),
             modified: false,
             admin: false,
             rendered: None,
@@ -2629,7 +2625,7 @@ impl EditorWindow {
                 .tabs
                 .borrow()
                 .iter()
-                .find(|tab| tab.path.borrow().as_deref() == Some(preview.source_path()))
+                .find(|tab| tab.path.borrow().as_deref() == Some(&*preview.source_path()))
                 .cloned();
         }
         let active = self.active.get();
@@ -3327,13 +3323,16 @@ impl EditorWindow {
         }
         let page = tab.rendered.borrow().clone();
         if let Some(page) = page
-            && tab.path.borrow().as_deref() != Some(page.source_path())
+            && tab.path.borrow().as_deref() != Some(&*page.source_path())
         {
             self.show_rendered(tab, Some(page.top_line()));
         }
     }
 
+    /// [`Self::sync_rendered`] for every view of a document, and the same for
+    /// the previews beside it.
     fn sync_document_rendered(self: &Rc<Self>, doc: &Rc<Document>) {
+        self.sync_previews(doc);
         let views: Vec<Rc<Tab>> = self
             .tabs
             .borrow()
@@ -3344,6 +3343,32 @@ impl EditorWindow {
         for tab in views {
             self.sync_rendered(&tab);
         }
+    }
+
+    /// Let the previews beside a document follow it to a new path. One goes
+    /// away when the document was saved as something that isn't Markdown.
+    fn sync_previews(self: &Rc<Self>, doc: &Rc<Document>) {
+        let Some(path) = doc.path() else {
+            return;
+        };
+        let behind: Vec<Rc<PreviewTile>> = self
+            .previews
+            .borrow()
+            .iter()
+            .filter(|preview| preview.shows(doc) && preview.source_path() != path)
+            .cloned()
+            .collect();
+        if behind.is_empty() {
+            return;
+        }
+        for preview in behind {
+            if doc.is_markdown() {
+                preview.follow_to(path.clone());
+            } else {
+                self.close_preview(TabId::from_raw(preview.id()));
+            }
+        }
+        self.refresh_pill_titles();
     }
 
     /// The header's toggle: the focused Markdown file's state in a viewport
@@ -6719,10 +6744,10 @@ impl EditorWindow {
         titles.extend(self.previews.borrow().iter().map(|preview| {
             (
                 TabId::from_raw(preview.id()),
-                preview.title().to_string(),
+                preview.title(),
                 false,
                 false,
-                preview.tooltip().to_string(),
+                preview.tooltip(),
             )
         }));
         view.refresh_titles(&titles);
@@ -6878,12 +6903,14 @@ impl EditorWindow {
                             .tabs
                             .borrow()
                             .iter()
-                            .find(|tab| tab.path.borrow().as_deref() == Some(preview.source_path()))
+                            .find(|tab| {
+                                tab.path.borrow().as_deref() == Some(&*preview.source_path())
+                            })
                             .map(|tab| tab.cursor_place())
                             .unwrap_or((0, 0));
                         return Some(gt_core::session::TabState {
                             kind: gt_core::session::TabKind::Preview,
-                            file: Some(preview.source_path().to_path_buf()),
+                            file: Some(preview.source_path()),
                             cursor_line: line.max(0),
                             cursor_column: column.max(0),
                             selection: None,
