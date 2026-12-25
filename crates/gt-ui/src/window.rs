@@ -68,6 +68,17 @@ thread_local! {
     static TEST_CURSORS_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Where a new view goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabPlace {
+    /// Into the split that shows, or in a tab of its own if none does.
+    Shown,
+    /// In a tab of its own, next to the one that shows.
+    Beside,
+    /// In a tab of its own, after all the others.
+    Last,
+}
+
 /// What the header needs to draw one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabView {
@@ -2687,17 +2698,15 @@ impl EditorWindow {
         (!text.is_empty() && !text.contains('\n')).then_some(text)
     }
 
-    /// Open a new untitled document and make it active.
+    /// Open a new untitled document in a tab of its own, also while a split
+    /// shows (Kyle, Dec 25). A file opened from a split still joins it.
     pub fn new_tab(self: &Rc<Self>) {
-        let number = self.next_untitled.get() + 1;
-        self.next_untitled.set(number);
-        let name = document::untitled_name(number);
-        let tab = self.make_tab(&name, recovery::new_id());
-        self.push_tab(tab);
+        let tab = self.make_untitled_view();
+        self.push_tab_in(tab, TabPlace::Beside);
     }
 
-    /// A new Untitled view for a split command that needs one. It is not in
-    /// the model until the command puts it there.
+    /// A new Untitled view. It is not in the model until the caller puts it
+    /// there.
     fn make_untitled_view(self: &Rc<Self>) -> Rc<Tab> {
         let number = self.next_untitled.get() + 1;
         self.next_untitled.set(number);
@@ -2722,7 +2731,7 @@ impl EditorWindow {
             return;
         }
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
         view.focus();
@@ -2761,7 +2770,7 @@ impl EditorWindow {
             None => return,
         }
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
         view.focus();
@@ -2793,7 +2802,7 @@ impl EditorWindow {
             return;
         }
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
         if let Some(view) = new_view {
@@ -2857,7 +2866,7 @@ impl EditorWindow {
         match self.model_mut(|window| window.move_tile(direction)) {
             Some(Ok(())) => {
                 self.sync_order();
-                self.set_active(self.active.get());
+                self.show_focused();
                 self.refresh_body(true);
                 self.header.refresh(self);
                 crate::log!("split", "moved a tile {direction:?}");
@@ -2884,7 +2893,7 @@ impl EditorWindow {
         }) == Some(true);
         if applied {
             self.sync_order();
-            self.set_active(self.active.get());
+            self.show_focused();
             self.refresh_body(true);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
@@ -2924,7 +2933,7 @@ impl EditorWindow {
         match self.model_mut(|window| window.focus_dir(direction)) {
             Some(Ok(())) => {
                 self.sync_order();
-                self.set_active(self.active.get());
+                self.show_focused();
                 self.header.refresh(self);
                 if let Some(id) = self.model(|window| window.focused_tab)
                     && let Some(preview) = self.preview_by_id(id)
@@ -2945,7 +2954,7 @@ impl EditorWindow {
         match self.model_mut(|window| window.focus_reading(forward)) {
             Some(Ok(())) => {
                 self.sync_order();
-                self.set_active(self.active.get());
+                self.show_focused();
                 self.header.refresh(self);
                 if let Some(id) = self.model(|window| window.focused_tab)
                     && let Some(preview) = self.preview_by_id(id)
@@ -3454,7 +3463,7 @@ impl EditorWindow {
         });
         if matches!(result, Some(Ok(()))) {
             self.sync_order();
-            self.set_active(self.active.get());
+            self.show_focused();
             self.refresh_body(false);
             self.header.refresh(self);
             if let Some(tab) = self.current_tab() {
@@ -3466,7 +3475,7 @@ impl EditorWindow {
     fn focus_pill(self: &Rc<Self>, index: usize) {
         let _ = self.model_mut(|window| window.pill_click(index));
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(false);
         self.header.refresh(self);
     }
@@ -3690,7 +3699,7 @@ impl EditorWindow {
         match self.model_mut(|window| window.group_split()) {
             Some(Ok(_)) => {
                 self.sync_order();
-                self.set_active(self.active.get());
+                self.show_focused();
                 self.refresh_body(true);
                 self.header.refresh(self);
                 crate::log!(
@@ -3712,7 +3721,7 @@ impl EditorWindow {
         match self.model_mut(|window| window.group_add_tab(target)) {
             Some(Ok(())) => {
                 self.sync_order();
-                self.set_active(self.active.get());
+                self.show_focused();
                 self.refresh_body(true);
                 self.header.refresh(self);
             }
@@ -3883,7 +3892,7 @@ impl EditorWindow {
             }
         }
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
         self.update_status();
@@ -3959,7 +3968,12 @@ impl EditorWindow {
             Some(tab) => tab,
             None => {
                 let tab = self.make_tab(&document::title_for_path(path), recovery::new_id());
-                self.push_tab_in(tab.clone(), standalone);
+                let place = if standalone {
+                    TabPlace::Last
+                } else {
+                    TabPlace::Shown
+                };
+                self.push_tab_in(tab.clone(), place);
                 tab
             }
         };
@@ -4604,11 +4618,7 @@ impl EditorWindow {
             }
         }
         self.sync_order();
-        let next = self
-            .active
-            .get()
-            .min(self.tabs.borrow().len().saturating_sub(1));
-        self.set_active(next);
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
         self.update_status();
@@ -4665,7 +4675,7 @@ impl EditorWindow {
     pub fn move_tab(self: &Rc<Self>, from: usize, to: usize) {
         let _ = self.model_mut(|window| window.pill_move(from, to));
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.refresh_body(true);
         self.header.refresh(self);
     }
@@ -5514,26 +5524,30 @@ impl EditorWindow {
     }
 
     fn push_tab(self: &Rc<Self>, tab: Rc<Tab>) {
-        self.push_tab_in(tab, false);
+        self.push_tab_in(tab, TabPlace::Shown);
     }
 
-    fn push_tab_in(self: &Rc<Self>, tab: Rc<Tab>, standalone: bool) {
+    fn push_tab_in(self: &Rc<Self>, tab: Rc<Tab>, place: TabPlace) {
         self.tabs.borrow_mut().push(tab.clone());
         let tab_id = TabId::from_raw(tab.id);
         {
             let mut model = self.workspace.borrow_mut();
             match model.as_mut() {
                 None => *model = Some(workspace::Window::new(tab_id)),
-                Some(window) if standalone => {
-                    window.add_standalone(tab_id, None);
-                }
                 Some(window) => {
-                    window.add_to_focused(tab_id);
+                    match place {
+                        TabPlace::Shown => window.add_to_focused(tab_id),
+                        TabPlace::Beside => {
+                            let shown = window.focused_pill_index();
+                            window.add_standalone(tab_id, shown)
+                        }
+                        TabPlace::Last => window.add_standalone(tab_id, None),
+                    };
                 }
             }
         }
         self.sync_order();
-        self.set_active(self.active.get());
+        self.show_focused();
         self.header.refresh(self);
         if self.state.config().vim_mode {
             self.enable_vim(&tab);
@@ -6627,6 +6641,23 @@ impl EditorWindow {
             let _ = window.focus_tab(TabId::from_raw(tab.id));
         });
         self.active.set(index);
+        self.focus_changed();
+    }
+
+    /// Show the tile the model has focused. A preview has no place in `tabs`,
+    /// and going by [`Self::active`] would move the focus back to an editor.
+    fn show_focused(self: &Rc<Self>) {
+        let editor = self
+            .model(|window| window.focused_tab)
+            .and_then(|id| self.tab_index(id.raw()));
+        match editor {
+            Some(index) => self.set_active(index),
+            None => self.focus_changed(),
+        }
+    }
+
+    /// Bring what follows the focused tile up to date.
+    fn focus_changed(self: &Rc<Self>) {
         self.refresh_body(false);
         self.update_title();
         self.sync_vim();
@@ -10630,6 +10661,66 @@ mod tests {
         ui.close_tab(1);
         assert!(ui.split_view.borrow().is_none(), "the split is gone");
         assert_window_structure(&ui);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// Focusing the next tile used to jump from an editor back to an editor.
+    #[gtk::test]
+    fn the_keyboard_reaches_a_preview_tile() {
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        ui.present();
+        let path = project.join("a.md");
+        std::fs::write(&path, "# One\n").expect("a scratch file");
+        ui.open_path(&path);
+        settle(|| ui.markdown_preview_available());
+        let run = |name: &str| ui.state.dispatch(Caller::Ui, Invocation::new(name));
+        run("markdown.preview");
+        assert!(ui.markdown_preview_open());
+        let editor = ui.focused_tab_id();
+        run("split.focus-next");
+        let preview = ui.focused_tab_id().expect("a focused tile");
+        assert_ne!(Some(preview), editor);
+        assert!(ui.preview_by_id(preview).is_some());
+        run("split.focus-previous");
+        assert_eq!(ui.focused_tab_id(), editor);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// Kyle, Dec 25: the header's + put an empty pane into the split.
+    #[gtk::test]
+    fn a_new_tab_is_a_tab_even_while_a_split_shows() {
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        ui.present();
+        ui.new_tab();
+        ui.new_tab();
+        ui.model_mut(|window| {
+            window.pill_ctrl_click(0).expect("the first pill");
+            window.pill_ctrl_click(1).expect("the second pill");
+        });
+        ui.group_split();
+        assert!(ui.split_view.borrow().is_some(), "the split is shown");
+        assert_eq!(ui.group_count(), 2);
+
+        ui.state.dispatch(Caller::Ui, Invocation::new("tab.new"));
+        let views = ui.group_views();
+        assert_eq!(views.len(), 3, "a tab of its own");
+        assert_eq!(views[0].tabs.len(), 2, "the split keeps its two panes");
+        assert!(views[1].active && !views[1].split, "next to it, and shown");
+        assert!(ui.split_view.borrow().is_none());
+
+        // A file opened from the split still joins it (Kyle, Dec 1).
+        ui.pill_clicked(0, false, false);
+        let path = project.join("one.txt");
+        std::fs::write(&path, "one\n").expect("a scratch file");
+        ui.open_path(&path);
+        let views = ui.group_views();
+        assert_eq!((views.len(), views[0].tabs.len()), (3, 3));
 
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);
