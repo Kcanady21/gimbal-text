@@ -150,6 +150,7 @@ impl Header {
         row.append(&spacer);
 
         let render = gtk::Button::new();
+        render.set_focus_on_click(false);
         render.add_css_class("gl-icon-button");
         render.add_css_class("render");
         render.set_valign(gtk::Align::Center);
@@ -382,6 +383,7 @@ impl Header {
         )));
 
         let close = gtk::Button::new();
+        close.set_focus_on_click(false);
         close.add_css_class("gl-pill-close");
         close.set_valign(gtk::Align::Center);
         let close_label = if view.split {
@@ -491,6 +493,12 @@ impl Header {
         let popover = gtk::Popover::new();
         popover.set_parent(&pill);
         popover.set_has_arrow(false);
+        let weak_ui = Rc::downgrade(ui);
+        popover.connect_closed(move |_| {
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.focus_editor();
+            }
+        });
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
         for (index, view) in views.iter().enumerate() {
@@ -675,8 +683,6 @@ impl Header {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(&self.menu_button);
-        popover.set_has_arrow(false);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
         let config = ui.state().config();
@@ -904,8 +910,7 @@ impl Header {
         ));
         menu_scroller.set_child(Some(&menu));
         popover.set_child(Some(&menu_scroller));
-        popover.connect_closed(|popover| popover.unparent());
-        popover.popup();
+        ui.pop_up(&popover, &self.menu_button);
     }
 }
 
@@ -1471,6 +1476,7 @@ pub(crate) fn show_render_state(button: &gtk::Button, state: Option<bool>) {
 
 fn icon_button(icon_name: &str, extra: &str) -> gtk::Button {
     let button = gtk::Button::new();
+    button.set_focus_on_click(false);
     button.add_css_class("gl-icon-button");
     if !extra.is_empty() {
         button.add_css_class(extra);

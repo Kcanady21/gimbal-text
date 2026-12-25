@@ -171,7 +171,7 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-menu-item:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-menu-accelerator {{ color: alpha({FG}, 0.6); font-size: {tsmall}px; margin-left: {gxl}px; }}
 .gl-menu-note {{ padding: {gs}px {gm}px; color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
-.gl-session-dialog {{ background-color: {BG}; color: {FG}; }}
+.gl-session-dialog {{ color: {FG}; }}
 .gl-session-list {{ background-color: transparent; }}
 .gl-session-row {{ border-radius: {r}px; }}
 .gl-session-row:hover {{ background-color: {HOVER}; }}
@@ -185,7 +185,7 @@ label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-session-button.suggested {{ background-color: {SELECTED}; }}
 .gl-session-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 /* The Settings dialog and its Keyboard Shortcuts page (M2e). */
-.gl-settings-dialog {{ background-color: {BG}; color: {FG}; }}
+.gl-settings-dialog {{ color: {FG}; }}
 .gl-settings-row {{ min-height: {menu_h}px; }}
 .gl-settings-name {{ color: {FG}; font-size: {trow}px; }}
 .gl-settings-dialog .gl-segments {{ margin-left: {gs}px; }}
@@ -623,7 +623,10 @@ mod tests {
     fn the_settings_and_shortcut_rows_use_the_shared_tokens() {
         let plain = css(1.0, None, PLAIN);
         for rule in [
-            ".gl-settings-dialog { background-color: @window_bg_color; color: @window_fg_color; }",
+            // A dialog's node is as large as the window, so a background here
+            // would hide the window behind the settings.
+            ".gl-settings-dialog { color: @window_fg_color; }",
+            ".gl-session-dialog { color: @window_fg_color; }",
             ".gl-settings-row { min-height: 50px; }",
             ".gl-settings-name { color: @window_fg_color; font-size: 20px; }",
             ".gl-settings-dialog .gl-segments { margin-left: 8px; }",

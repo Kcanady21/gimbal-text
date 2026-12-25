@@ -190,6 +190,7 @@ impl SplitView {
         root.append(&scroller);
 
         let add = gtk::Button::new();
+        add.set_focus_on_click(false);
         add.add_css_class("gl-icon-button");
         add.add_css_class("gl-split-add");
         add.set_valign(gtk::Align::Start);
@@ -324,6 +325,7 @@ impl SplitView {
         };
         bar.set_center_widget(Some(&tab_content(&view, 48)));
         let close = gtk::Button::new();
+        close.set_focus_on_click(false);
         close.add_css_class("gl-tile-close");
         close.set_valign(gtk::Align::Center);
         close.set_tooltip_text(Some("Close Tile"));
@@ -337,6 +339,7 @@ impl SplitView {
             }
         });
         let render = gtk::Button::new();
+        render.set_focus_on_click(false);
         render.add_css_class("gl-tile-action");
         render.set_valign(gtk::Align::Center);
         crate::header::show_render_state(&render, info.rendered);

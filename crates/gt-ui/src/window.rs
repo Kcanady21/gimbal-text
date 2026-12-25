@@ -3383,12 +3383,38 @@ impl EditorWindow {
             .dispatch(Caller::Ui, Invocation::new("markdown.render"));
     }
 
+    /// Open a menu made for one use, at `anchor`. When it closes, the keyboard
+    /// goes back to what had it, and then the menu is taken apart. Left to
+    /// itself, GTK gives it to the first button in the window, or to what the
+    /// menu hangs on (gtk-4.22.4/gtk/gtkwindow.c:4899, gtkpopover.c:2420), and
+    /// the next space presses that. In the other order, `anchor` stays drawn as
+    /// focused.
+    pub(crate) fn pop_up(self: &Rc<Self>, popover: &gtk::Popover, anchor: &impl IsA<gtk::Widget>) {
+        let before = GtkWindowExt::focus(&self.window).map(|widget| widget.downgrade());
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |popover| {
+            let before = before.as_ref().and_then(|before| before.upgrade());
+            match before.filter(|before| before.is_mapped()) {
+                Some(before) => {
+                    before.grab_focus();
+                }
+                None => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.focus_editor();
+                    }
+                }
+            }
+            popover.unparent();
+        });
+        popover.popup();
+    }
+
     /// A tile bar's right-click menu. Every entry focuses that tile first,
     /// then dispatches its named command.
     pub fn tile_menu(self: &Rc<Self>, id: TabId, anchor: &gtk::Widget, x: f64, y: f64) {
         let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
-        popover.set_has_arrow(false);
         popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
@@ -3446,8 +3472,7 @@ impl EditorWindow {
             menu.append(&button);
         }
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| popover.unparent());
-        popover.popup();
+        self.pop_up(&popover, anchor);
     }
 
     /// A plain, Ctrl or Shift click on a header pill.
@@ -3541,8 +3566,6 @@ impl EditorWindow {
             .collect();
 
         let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
-        popover.set_has_arrow(false);
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
@@ -3604,6 +3627,8 @@ impl EditorWindow {
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
+                        // The command moves the tab that shows.
+                        ui.focus_pill(index);
                         ui.state().dispatch(
                             Caller::Ui,
                             Invocation::new("group.add-tab").arg("index", position as i64),
@@ -3648,8 +3673,7 @@ impl EditorWindow {
         }
 
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| popover.unparent());
-        popover.popup();
+        self.pop_up(&popover, anchor);
     }
 
     /// A small name entry for Rename…, anchored to the pill.
@@ -3665,8 +3689,6 @@ impl EditorWindow {
             .flatten()
             .unwrap_or_default();
         let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
-        popover.set_has_arrow(false);
         let field = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         field.add_css_class("gl-field");
         let entry = gtk::Entry::new();
@@ -3688,8 +3710,7 @@ impl EditorWindow {
                 );
             }
         });
-        popover.connect_closed(|popover| popover.unparent());
-        popover.popup();
+        self.pop_up(&popover, anchor);
         entry.grab_focus();
         entry.select_region(0, -1);
     }
@@ -10585,6 +10606,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(project);
     }
 
+    #[track_caller]
     pub(super) fn settle(done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -10686,6 +10708,120 @@ mod tests {
         assert!(ui.preview_by_id(preview).is_some());
         run("split.focus-previous");
         assert_eq!(ui.focused_tab_id(), editor);
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// The first button under `widget` with this text or tooltip.
+    fn button(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(button) = current.downcast_ref::<gtk::Button>()
+                && (button.tooltip_text().as_deref() == Some(name)
+                    || labels_under(&current).iter().any(|label| label == name))
+            {
+                return Some(button.clone());
+            }
+            if let Some(found) = button(&current, name) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    /// The menu that is open on `anchor`. Use it before the main loop runs
+    /// again: nobody pressed a button, so the compositor soon closes it.
+    fn menu_on(anchor: &gtk::Widget) -> gtk::Popover {
+        let mut child = anchor.first_child();
+        while let Some(current) = child {
+            if let Some(popover) = current.downcast_ref::<gtk::Popover>()
+                && popover.is_visible()
+            {
+                return popover.clone();
+            }
+            child = current.next_sibling();
+        }
+        panic!("no menu is open");
+    }
+
+    /// GTK gives the keyboard to what a menu hangs on. On ☰ the next space
+    /// opened the menu again, and on a pill it pressed the ✕.
+    #[gtk::test]
+    fn the_keyboard_returns_to_the_editor_after_a_menu() {
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        ui.present();
+        ui.new_tab();
+        let window: gtk::Widget = ui.gtk_window().clone().upcast();
+        settle(|| window.is_mapped());
+        let focus = || GtkWindowExt::focus(ui.gtk_window());
+        let view: gtk::Widget = ui.current_tab().unwrap().view.clone().upcast();
+        ui.focus_editor();
+        assert_eq!(focus().as_ref(), Some(&view));
+
+        let burger = button(&window, "Menu").expect("the ☰ button");
+        burger.emit_clicked();
+        let menu = menu_on(burger.upcast_ref());
+        menu.popdown();
+        settle(|| menu.parent().is_none());
+        assert_eq!(focus().as_ref(), Some(&view));
+        let flags = burger.state_flags();
+        assert!(!flags.contains(gtk::StateFlags::FOCUS_VISIBLE), "{flags:?}");
+
+        let close = button(&window, "Close Tab").expect("a pill's ✕");
+        let pill = close.parent().expect("the pill");
+        ui.pill_menu(0, &pill, 1.0, 1.0);
+        let menu = menu_on(&pill);
+        menu.popdown();
+        settle(|| menu.parent().is_none());
+        assert_eq!(focus().as_ref(), Some(&view));
+
+        // What a menu opens keeps the keyboard.
+        burger.emit_clicked();
+        let menu = menu_on(burger.upcast_ref());
+        button(menu.upcast_ref(), "Find…")
+            .expect("Find")
+            .emit_clicked();
+        settle(|| menu.parent().is_none());
+        let now = focus().expect("something has it");
+        assert!(ui.find.is_open() && now.is_ancestor(ui.find.widget()));
+
+        ui.gtk_window().destroy();
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// It moved the tab that shows, whichever pill was clicked.
+    #[gtk::test]
+    fn add_to_group_moves_the_pill_that_was_clicked() {
+        let (ui, project) = test_window_with_project();
+        ui.state.register_window(&ui);
+        ui.present();
+        let window: gtk::Widget = ui.gtk_window().clone().upcast();
+        settle(|| window.is_mapped());
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            let path = project.join(name);
+            std::fs::write(&path, "x\n").expect("a scratch file");
+            ui.open_path(&path);
+        }
+        let titles = || -> Vec<Vec<String>> {
+            let views = ui.group_views();
+            let names = |view: &GroupView| view.tabs.iter().map(|tab| tab.title.clone()).collect();
+            views.iter().map(names).collect()
+        };
+        settle(|| titles() == [["one.txt"], ["two.txt"], ["three.txt"]]);
+
+        let close = button(&window, "Close Tab").expect("the first pill's ✕");
+        let pill = close.parent().expect("the first pill");
+        ui.pill_menu(0, &pill, 1.0, 1.0);
+        let menu = menu_on(&pill);
+        button(menu.upcast_ref(), "two.txt")
+            .expect("a target")
+            .emit_clicked();
+        settle(|| ui.group_count() == 2);
+        assert_eq!(titles()[1], ["three.txt"], "the tab that showed stays");
+        assert_eq!(titles()[0].len(), 2);
 
         ui.gtk_window().destroy();
         let _ = std::fs::remove_dir_all(project);

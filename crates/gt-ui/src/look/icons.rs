@@ -69,6 +69,8 @@ pub fn image(icon: MockupIcon) -> gtk::Image {
 /// A bare `gl-icon-button` whose child is the SVG paintable.
 pub fn button(icon: MockupIcon) -> gtk::Button {
     let button = gtk::Button::new();
+    // The keyboard stays where it is, or the next space would press this.
+    button.set_focus_on_click(false);
     button.add_css_class("gl-icon-button");
     button.set_child(Some(&image(icon)));
     button
