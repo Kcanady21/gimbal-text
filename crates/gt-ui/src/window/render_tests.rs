@@ -55,6 +55,28 @@ fn wait_for_page(tab: &Tab) {
     });
 }
 
+/// The window as the next start brings it back, by way of the session file.
+fn restarted(ui: &Rc<EditorWindow>, project: &Path) -> Rc<EditorWindow> {
+    let file = project.join("session.toml");
+    let session = gt_core::session::Session {
+        focused_window: 0,
+        windows: vec![ui.session_state()],
+    };
+    gt_core::session::save(&file, &session).expect("a saved session");
+    let loaded = gt_core::session::load(&file, project, Path::exists);
+    assert_eq!(loaded.missing_files, 0);
+    let application = ui
+        .gtk_window()
+        .application()
+        .and_then(|application| application.downcast::<adw::Application>().ok())
+        .expect("the test application");
+    let restored = EditorWindow::new_empty(&ui.state, &application);
+    restored.gtk_window().present();
+    restored.restore_session(&loaded.session.windows[0], 0);
+    settle(|| restored.tabs.borrow().iter().all(|tab| tab.loaded.get()));
+    restored
+}
+
 fn shows_editor(tab: &Tab) -> bool {
     tab.pane.visible_child().as_ref() == Some(tab.scroller.upcast_ref())
 }
@@ -275,5 +297,29 @@ fn a_session_brings_the_page_back_at_its_line() {
 
     restored_ui.gtk_window().destroy();
     done(&restored, &spare);
+    done(&ui, &project);
+}
+
+/// It forgot its file at the first restart, and was gone after the second.
+#[gtk::test]
+fn a_preview_beside_its_file_survives_every_restart() {
+    let (ui, project) = window();
+    open(&ui, &project, "notes.md", &long_markdown());
+    run(&ui, "markdown.preview");
+    let first = restarted(&ui, &project);
+    let second = restarted(&first, &project);
+    for window in [&ui, &first, &second] {
+        let views = window.group_views();
+        let split = views.iter().find(|view| view.split).expect("the group");
+        let titles: Vec<&str> = split.tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(titles, ["notes.md", "Preview: notes.md"]);
+        assert!(window.markdown_preview_open());
+    }
+    // The shortcut closes it, and doesn't open one more.
+    second.toggle_markdown_preview();
+    assert!(second.previews.borrow().is_empty());
+
+    second.gtk_window().destroy();
+    first.gtk_window().destroy();
     done(&ui, &project);
 }

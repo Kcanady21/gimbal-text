@@ -160,6 +160,49 @@ fn closing_a_tile_rebalances_and_removes_an_empty_column() {
     assert!(window.check_invariants().is_ok());
 }
 
+/// A window with one group, as a session file has it.
+fn one_group(tabs: &[u64], places: &[&[usize]]) -> Window {
+    let group = RestoredGroup {
+        name: None,
+        number: 1,
+        tabs: tabs.iter().copied().map(tab).collect(),
+        columns: places.iter().map(|column| column.to_vec()).collect(),
+        heights: vec![Heights::Default; places.len()],
+        widths: vec![Width::Default; places.len()],
+    };
+    Window::restored(vec![group], tab(tabs[0])).unwrap()
+}
+
+#[test]
+fn a_pane_that_moves_over_keeps_its_place_after_a_restart() {
+    let mut window = one_group(&[0, 1, 2, 3, 4, 5, 6], &[&[0, 1], &[2, 3], &[4, 5, 6]]);
+    // The first column gets the bottom one of the third.
+    window.tab_close(tab(1)).unwrap();
+    let expected = [[tab(0), tab(6)], [tab(2), tab(3)], [tab(4), tab(5)]];
+    assert_eq!(columns(&window), expected);
+    assert_eq!(window.order(), expected.concat());
+    let again = Window::restored(saved(&window), window.focused_tab).unwrap();
+    assert_eq!(columns(&again), expected);
+
+    // The same when it is moved to another group.
+    let mut window = one_group(&[0, 1, 2, 3, 4, 5, 6], &[&[0, 1], &[2, 3], &[4, 5, 6]]);
+    window.add_standalone(tab(9), None);
+    window.focus_tab(tab(1)).unwrap();
+    window.group_add_tab(1).unwrap();
+    assert_eq!(window.order()[..6], expected.concat());
+    window.check_invariants().unwrap();
+}
+
+/// Up to 0.1.4 the tabs in a session file weren't always in the order of the
+/// columns.
+#[test]
+fn a_session_window_puts_each_pane_where_the_columns_say() {
+    let window = one_group(&[0, 2, 3, 4, 5, 6], &[&[0, 5], &[1, 2], &[3, 4]]);
+    let expected = [[tab(0), tab(6)], [tab(2), tab(3)], [tab(4), tab(5)]];
+    assert_eq!(columns(&window), expected);
+    assert_eq!(window.order(), expected.concat());
+}
+
 #[test]
 fn closing_the_last_tile_of_a_group_is_the_groups_job() {
     let mut window = Window::new(tab(0));
@@ -488,29 +531,17 @@ fn a_session_window_with_the_same_number_twice_keeps_its_columns() {
 }
 
 #[test]
-fn a_window_keeps_its_groups_whatever_was_done_to_it() {
+fn a_window_comes_back_the_same_whatever_was_done_to_it() {
     // The same steps in every run, but any kind of them.
     let mut dice = 7_u32;
     let mut roll = |sides: usize| {
         dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (dice >> 16) as usize % sides
     };
-    // Which pane is where in the columns isn't compared: a close can still mix
-    // that up (docs/notes/group-numbers.md).
-    let groups = |window: &Window| -> Vec<_> {
-        let pills = window.pills.iter();
-        let groups = pills.map(|pill| {
-            let group = &window.groups[pill];
-            let layout = group.layout.clone();
-            let counts = column_counts(&layout.columns);
-            (group.title(), counts, layout.heights, layout.widths)
-        });
-        groups.collect()
-    };
     let mut several = 0;
     for _ in 0..200 {
         let mut window = window(6);
-        for step in 0..12 {
+        for step in 0..30 {
             let new = tab(100 + step);
             let pill = roll(window.pills.len());
             let order = window.order();
@@ -545,7 +576,7 @@ fn a_window_keeps_its_groups_whatever_was_done_to_it() {
             window.check_invariants().unwrap();
         }
         let again = Window::restored(saved(&window), window.focused_tab).expect("a window");
-        assert_eq!(groups(&again), groups(&window));
+        assert_eq!(saved(&again), saved(&window));
         assert_eq!(again.focused_tab, window.focused_tab);
         let splits = window.groups.values().filter(|group| group.is_split());
         several += usize::from(splits.count() > 1);

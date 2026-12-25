@@ -3155,7 +3155,7 @@ impl EditorWindow {
         };
         let id = self.state.next_tab_id();
         let weak = Rc::downgrade(self);
-        let preview = PreviewTile::new(id, &tab, self.state.look.clone(), move |path| {
+        let preview = PreviewTile::new(id, &tab, path, self.state.look.clone(), move |path| {
             if let Some(ui) = weak.upgrade() {
                 ui.open_path(&path);
             }
@@ -7082,11 +7082,12 @@ impl EditorWindow {
             };
             let id = self.state.next_tab_id();
             let weak = Rc::downgrade(self);
-            let preview = PreviewTile::new(id, &source, self.state.look.clone(), move |path| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.open_path(&path);
-                }
-            });
+            let preview =
+                PreviewTile::new(id, &source, path, self.state.look.clone(), move |path| {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.open_path(&path);
+                    }
+                });
             preview.restore_line(line.max(0) as u32 + 1);
             positions[group_index][tab_index] = Some(TabId::from_raw(id));
             self.previews.borrow_mut().push(preview);

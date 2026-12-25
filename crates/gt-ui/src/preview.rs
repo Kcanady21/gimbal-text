@@ -78,14 +78,17 @@ pub struct PreviewTile {
 }
 
 impl PreviewTile {
-    /// A preview tile beside `source`, following its scrolling.
+    /// A preview tile beside `source`, following its scrolling. `path` is the
+    /// document's file. The document itself has none until it has loaded, and
+    /// a restored preview is made before that.
     pub fn new(
         id: u64,
         source: &Rc<crate::window::Tab>,
+        path: PathBuf,
         look: Rc<Look>,
         on_open_markdown: impl Fn(PathBuf) + 'static,
     ) -> Rc<Self> {
-        Self::build(id, source, look, None, on_open_markdown)
+        Self::build(id, source, path, look, None, on_open_markdown)
     }
 
     /// A page for `source`'s own viewport. It opens at `line`, or where the
@@ -105,7 +108,16 @@ impl PreviewTile {
             settled: Cell::new(false),
             on_moved: Box::new(on_moved),
         };
-        let page = Self::build(source.id(), source, look, Some(place), on_open_markdown);
+        let path = source.document().path();
+        let path = path.unwrap_or_else(|| PathBuf::from("Untitled.md"));
+        let page = Self::build(
+            source.id(),
+            source,
+            path,
+            look,
+            Some(place),
+            on_open_markdown,
+        );
         page.pending_line.set(Some(start));
         page
     }
@@ -113,14 +125,12 @@ impl PreviewTile {
     fn build(
         id: u64,
         source: &Rc<crate::window::Tab>,
+        source_path: PathBuf,
         look: Rc<Look>,
         in_place: Option<InPlace>,
         on_open_markdown: impl Fn(PathBuf) + 'static,
     ) -> Rc<Self> {
         let document = source.document();
-        let source_path = document
-            .path()
-            .unwrap_or_else(|| PathBuf::from("Untitled.md"));
         let folder = source_path
             .parent()
             .map(Path::to_path_buf)

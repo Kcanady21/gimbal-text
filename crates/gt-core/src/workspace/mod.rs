@@ -296,7 +296,7 @@ impl Window {
             let columns: Columns = spec
                 .columns
                 .iter()
-                .map(|column| column.iter().map(|position| flat[*position]).collect())
+                .map(|column| column.iter().map(|at| spec.tabs[*at]).collect())
                 .collect();
             let id = GroupId::from_raw(index as u64 + 1);
             let group = Group {
@@ -551,6 +551,7 @@ impl Window {
             group.layout.widths =
                 widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
             group.layout.columns = new;
+            reorder_tabs(group);
             normalize(&mut self.groups, source);
         }
 
@@ -598,6 +599,7 @@ impl Window {
         group.layout.widths =
             widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
         group.layout.columns = new;
+        reorder_tabs(group);
         normalize(&mut self.groups, group_id);
 
         let next = old_order
@@ -952,6 +954,9 @@ impl Window {
                 return Err(format!(
                     "group {pill}'s columns do not hold exactly its tabs"
                 ));
+            }
+            if group.tabs != group.layout.columns.concat() {
+                return Err(format!("group {pill}'s tabs are not in column order"));
             }
             if group.layout.columns.len() != group.layout.heights.len()
                 || group.layout.columns.len() != group.layout.widths.len()
