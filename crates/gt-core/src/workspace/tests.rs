@@ -27,6 +27,41 @@ fn columns(window: &Window) -> Vec<Vec<TabId>> {
     window.focused_group().unwrap().layout.columns.clone()
 }
 
+/// One more pane beside the focused one, in one of the three ways there are.
+fn add_pane(window: &mut Window, way: usize, new: TabId) {
+    let group = window.focused_group().unwrap().id;
+    match way {
+        0 => window.show_in_new_tile(new).unwrap(),
+        1 => {
+            // A Markdown preview beside its document.
+            window
+                .add_tile_beside(group, new, window.focused_tab)
+                .unwrap();
+        }
+        _ => window.add_column(Some(new)).unwrap(),
+    }
+}
+
+/// A window's groups as a session file has them (`session_state` in gt-ui).
+fn saved(window: &Window) -> Vec<RestoredGroup> {
+    let group = |pill: &GroupId| {
+        let group = &window.groups[pill];
+        let place = |tab: &TabId| group.tabs.iter().position(|other| other == tab).unwrap();
+        let columns = group.layout.columns.iter();
+        RestoredGroup {
+            name: group.name.clone(),
+            number: group.number,
+            tabs: group.tabs.clone(),
+            columns: columns
+                .map(|column| column.iter().map(place).collect())
+                .collect(),
+            heights: group.layout.heights.clone(),
+            widths: group.layout.widths.clone(),
+        }
+    };
+    window.pills.iter().map(group).collect()
+}
+
 #[test]
 fn a_new_window_has_one_pill_and_one_column() {
     let window = Window::new(tab(0));
@@ -284,6 +319,23 @@ fn a_tile_added_beside_a_document_makes_a_new_column_to_its_right() {
 }
 
 #[test]
+fn every_split_has_a_number_of_its_own() {
+    // The first split is Group 1 in any case, so each way also comes second and
+    // third.
+    for first in 0..3 {
+        let mut window = window(3);
+        for pill in 0..3 {
+            window.pill_click(pill).unwrap();
+            add_pane(&mut window, (first + pill) % 3, tab(10 + pill as u64));
+            let group = window.focused_group().unwrap();
+            assert!(group.is_split());
+            assert_eq!(group.title(), format!("Group {}", pill + 1));
+            window.check_invariants().unwrap();
+        }
+    }
+}
+
+#[test]
 fn show_in_new_tile_adds_the_same_tab_id_to_the_shortest_column() {
     let mut window = window(4);
     select(&mut window, &[0, 1, 2, 3]);
@@ -407,6 +459,98 @@ fn a_session_window_restores_three_columns_and_hand_sizes() {
     assert_eq!(group.layout.heights[0], Heights::Hand(vec![420, 260]));
     assert_eq!(group.layout.widths[0], Width::Hand(700));
     assert!(restored.check_invariants().is_ok());
+}
+
+/// Up to 0.1.4 two splits could have the same number, and session files have
+/// them like that.
+#[test]
+fn a_session_window_with_the_same_number_twice_keeps_its_columns() {
+    let split = |number: u32, first: u64| RestoredGroup {
+        name: None,
+        number,
+        tabs: vec![tab(first), tab(first + 1), tab(first + 2)],
+        columns: vec![vec![0, 1], vec![2]],
+        heights: vec![Heights::Hand(vec![420, 260]), Heights::Default],
+        widths: vec![Width::Hand(700), Width::Default],
+    };
+    let groups = vec![split(1, 0), split(1, 3), split(2, 6), split(1, 9)];
+    let restored = Window::restored(groups.clone(), tab(4)).expect("a window");
+    restored.check_invariants().unwrap();
+    assert_eq!(restored.focused_tab, tab(4));
+
+    let mut again = saved(&restored);
+    let numbers: Vec<u32> = again.iter().map(|group| group.number).collect();
+    assert_eq!(numbers, [1, 3, 2, 4], "the first Group 1 and Group 2 stay");
+    for (group, before) in again.iter_mut().zip(&groups) {
+        group.number = before.number;
+    }
+    assert_eq!(again, groups, "nothing else is different");
+}
+
+#[test]
+fn a_window_keeps_its_groups_whatever_was_done_to_it() {
+    // The same steps in every run, but any kind of them.
+    let mut dice = 7_u32;
+    let mut roll = |sides: usize| {
+        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (dice >> 16) as usize % sides
+    };
+    // Which pane is where in the columns isn't compared: a close can still mix
+    // that up (docs/notes/group-numbers.md).
+    let groups = |window: &Window| -> Vec<_> {
+        let pills = window.pills.iter();
+        let groups = pills.map(|pill| {
+            let group = &window.groups[pill];
+            let layout = group.layout.clone();
+            let counts = column_counts(&layout.columns);
+            (group.title(), counts, layout.heights, layout.widths)
+        });
+        groups.collect()
+    };
+    let mut several = 0;
+    for _ in 0..200 {
+        let mut window = window(6);
+        for step in 0..12 {
+            let new = tab(100 + step);
+            let pill = roll(window.pills.len());
+            let order = window.order();
+            let any_tab = order[roll(order.len())];
+            // A step that can't be taken changes nothing.
+            let _ = match roll(11) {
+                way @ 0..=2 => {
+                    window.pill_click(pill).unwrap();
+                    add_pane(&mut window, way, new);
+                    Ok(())
+                }
+                3 => window.group_add_tab(pill),
+                4 => window.move_tile(FocusDir::Right),
+                5 => window.focus_tab(any_tab),
+                6 => window.open_in_own_tab(new),
+                7 => window.group_rename("Tests"),
+                8 => window.tab_close(any_tab).map(drop),
+                9 => {
+                    window.pill_ctrl_click(pill).unwrap();
+                    window.group_split().map(drop)
+                }
+                _ => {
+                    let id = window.focused_group().unwrap().id;
+                    let group = window.groups.get_mut(&id).unwrap();
+                    group.layout.widths[0] = Width::Hand(300 + step as i32);
+                    let count = group.layout.columns[0].len();
+                    group.layout.heights[0] = Heights::Hand(vec![200; count]);
+                    normalize(&mut window.groups, id);
+                    Ok(())
+                }
+            };
+            window.check_invariants().unwrap();
+        }
+        let again = Window::restored(saved(&window), window.focused_tab).expect("a window");
+        assert_eq!(groups(&again), groups(&window));
+        assert_eq!(again.focused_tab, window.focused_tab);
+        let splits = window.groups.values().filter(|group| group.is_split());
+        several += usize::from(splits.count() > 1);
+    }
+    assert!(several > 100, "only {several} of them had several groups");
 }
 
 #[test]

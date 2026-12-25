@@ -232,13 +232,13 @@ impl Window {
     }
 
     /// Rebuild a window from a session's groups, in strip order. The session's
-    /// positional columns become the ids the caller made for each view.
+    /// positional columns become the ids the caller made for each view. Of two
+    /// splits with the same number, the second gets a free one.
     pub fn restored(groups: Vec<RestoredGroup>, focused_tab: TabId) -> Result<Self, String> {
         if groups.is_empty() {
             return Err("the session window has no groups".to_string());
         }
         let mut built = Vec::with_capacity(groups.len());
-        let mut numbers = BTreeSet::new();
         let mut seen_tabs = BTreeSet::new();
         for (index, spec) in groups.into_iter().enumerate() {
             if spec.tabs.is_empty() {
@@ -278,9 +278,6 @@ impl Window {
             let split = flat.len() >= 2;
             if split && spec.columns.len() < 2 {
                 return Err(format!("split group {} has one column", index + 1));
-            }
-            if split && !numbers.insert(spec.number) {
-                return Err(format!("group number {} appears twice", spec.number));
             }
             let count = spec.columns.len();
             let mut heights = spec.heights;
@@ -326,13 +323,21 @@ impl Window {
                 "the focused tab {focused_tab} is outside the window"
             ));
         }
-        let window = Self {
+        let mut window = Self {
             pills: pills.clone(),
             groups,
             focused_tab,
             selection: Selection::new(pills.len()),
             next_group: pills.len() as u64,
         };
+        // Up to 0.1.4 two splits could have the same number, and were saved so.
+        let mut numbers = BTreeSet::new();
+        for id in pills {
+            let group = &window.groups[&id];
+            if group.is_split() && !numbers.insert(group.number) {
+                window.became_split(id);
+            }
+        }
         window.check_invariants()?;
         Ok(window)
     }
@@ -564,11 +569,8 @@ impl Window {
                 reorder_tabs(group);
             }
         }
-        if !target_was_split && self.groups[&target].is_split() {
-            let number = self.free_group_number_excluding(Some(target));
-            if let Some(group) = self.groups.get_mut(&target) {
-                group.number = number;
-            }
+        if !target_was_split {
+            self.became_split(target);
         }
         self.focused_tab = tab;
         self.selection = Selection::new(self.pills.len());
@@ -681,9 +683,19 @@ impl Window {
         }
     }
 
-    /// Add a tile to `group`'s shortest column.
-    pub fn add_tile(&mut self, group: GroupId, tab: TabId) -> usize {
-        let group = self.groups.get_mut(&group).expect("the group exists");
+    /// This group was a single tab, and several of those can have the same
+    /// number. Now it shows the number, so it needs one of its own.
+    fn became_split(&mut self, id: GroupId) {
+        let number = self.free_group_number_excluding(Some(id));
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.number = number;
+        }
+    }
+
+    /// Add a tile to the shortest column of group `id`.
+    pub fn add_tile(&mut self, id: GroupId, tab: TabId) -> usize {
+        let group = self.groups.get_mut(&id).expect("the group exists");
+        let was_split = group.is_split();
         let old = group.layout.columns.clone();
         let column = if group.tabs.is_empty() {
             group.layout.columns = vec![vec![tab]];
@@ -703,6 +715,9 @@ impl Window {
             &group.layout.columns,
         );
         reorder_tabs(group);
+        if !was_split {
+            self.became_split(id);
+        }
         column
     }
 
@@ -712,14 +727,15 @@ impl Window {
     /// the editor's focus.
     pub fn add_tile_beside(
         &mut self,
-        group: GroupId,
+        id: GroupId,
         tab: TabId,
         anchor: TabId,
     ) -> Result<usize, WorkspaceError> {
         let group = self
             .groups
-            .get_mut(&group)
-            .ok_or(WorkspaceError::NoSuchGroup(group))?;
+            .get_mut(&id)
+            .ok_or(WorkspaceError::NoSuchGroup(id))?;
+        let was_split = group.is_split();
         let old = group.layout.columns.clone();
         let (column, _) = locate(&old, anchor).ok_or(WorkspaceError::NoSuchTab(anchor))?;
         let at = column + 1;
@@ -728,6 +744,9 @@ impl Window {
         group.layout.widths.insert(at, Width::Default);
         group.tabs.push(tab);
         reorder_tabs(group);
+        if !was_split {
+            self.became_split(id);
+        }
         Ok(at)
     }
 
@@ -768,6 +787,7 @@ impl Window {
             AddColumn::NewTab => new_tab.ok_or(WorkspaceError::NoSuchTab(self.focused_tab))?,
         };
         let group = self.groups.get_mut(&group_id).expect("the group exists");
+        let was_split = group.is_split();
         let old = group.layout.columns.clone();
         let new = add_column(&old, tile);
         group.tabs.push(tile);
@@ -775,6 +795,9 @@ impl Window {
         group.layout.widths = vec![Width::Default; new.len()];
         group.layout.columns = new;
         reorder_tabs(group);
+        if !was_split {
+            self.became_split(group_id);
+        }
         if plan == AddColumn::NewTab {
             self.focused_tab = tile;
         }
