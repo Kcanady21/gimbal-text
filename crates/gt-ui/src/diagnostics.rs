@@ -142,7 +142,10 @@ pub fn map(buffer: &sourceview5::Buffer, diagnostic: &Diagnostic) -> Option<UiDi
     let line = diagnostic.range.start.line.min(last_line as u32);
     let start_iter = buffer.iter_at_line(line as i32)?;
     let mut end_iter = start_iter;
-    end_iter.forward_to_line_end();
+    // On a blank line this would go on to the end of the next one.
+    if !end_iter.ends_line() {
+        end_iter.forward_to_line_end();
+    }
     let line_text = buffer.text(&start_iter, &end_iter, false);
     let length = line_text.chars().count();
     let end_line = diagnostic.range.end.line;

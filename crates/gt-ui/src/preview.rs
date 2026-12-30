@@ -38,6 +38,9 @@ const value = parseInt(el.getAttribute('data-line'), 10); \
 if (Number.isFinite(value)) line = value; } \
 return line; })()";
 
+/// How long a page nobody can see keeps its WebKit process.
+const REST_AFTER: Duration = Duration::from_secs(60);
+
 /// What a page needs when it stands in for its document's editor.
 struct InPlace {
     /// The source line at the top of the page now.
@@ -46,7 +49,8 @@ struct InPlace {
     /// leaving an unscrolled page leaves the editor exactly where it was.
     /// `None` when the page opened at a line of its own (a restored session).
     entry_line: Cell<Option<u32>>,
-    follows_editor: bool,
+    /// Cleared once the reader has moved a page that then rested.
+    follows_editor: Cell<bool>,
     /// The first load has put the page at its starting line.
     settled: Cell<bool>,
     on_moved: Box<dyn Fn()>,
@@ -97,8 +101,17 @@ pub struct PreviewTile {
     scroll_handler: RefCell<Option<gtk::glib::SignalHandlerId>>,
     pending_scroll: Rc<Cell<Option<f64>>>,
     pending_line: Cell<Option<u32>>,
+    /// The line at the top of a preview beside its file, as the page says.
+    seen_line: Cell<Option<u32>>,
     last_line: Cell<Option<u32>>,
     loading: Cell<bool>,
+    /// The process has a page loaded, which may be scrolled.
+    loaded: Cell<bool>,
+    /// The page has no WebKit process, and its view is not in the window: it
+    /// was never on screen, it rests while nobody can see it, or it was let
+    /// go of.
+    asleep: Rc<Cell<bool>>,
+    rest_timer: RefCell<Option<gtk::glib::SourceId>>,
     /// Set for a page in the document's own viewport.
     in_place: Option<InPlace>,
 }
@@ -130,7 +143,7 @@ impl PreviewTile {
         let place = InPlace {
             top_line: Cell::new(start),
             entry_line: Cell::new(None),
-            follows_editor: line.is_none(),
+            follows_editor: Cell::new(line.is_none()),
             settled: Cell::new(false),
             on_moved: Box::new(on_moved),
         };
@@ -173,22 +186,20 @@ impl PreviewTile {
         settings.set_enable_developer_extras(cfg!(debug_assertions));
         settings.set_media_playback_requires_user_gesture(true);
         let scripts = webkit6::UserContentManager::new();
-        if in_place.is_some() {
-            scripts.register_script_message_handler(TOP_LINE_MESSAGE, Some(SCRIPT_WORLD));
-            scripts.add_script(&webkit6::UserScript::for_world(
-                &format!(
-                    "(() => {{ let queued = false; addEventListener('scroll', () => {{ \
+        scripts.register_script_message_handler(TOP_LINE_MESSAGE, Some(SCRIPT_WORLD));
+        scripts.add_script(&webkit6::UserScript::for_world(
+            &format!(
+                "(() => {{ let queued = false; addEventListener('scroll', () => {{ \
 if (queued) return; queued = true; requestAnimationFrame(() => {{ queued = false; \
 window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }}); \
 }}, {{ passive: true }}); }})();"
-                ),
-                webkit6::UserContentInjectedFrames::TopFrame,
-                webkit6::UserScriptInjectionTime::End,
-                SCRIPT_WORLD,
-                &[],
-                &[],
-            ));
-        }
+            ),
+            webkit6::UserContentInjectedFrames::TopFrame,
+            webkit6::UserScriptInjectionTime::End,
+            SCRIPT_WORLD,
+            &[],
+            &[],
+        ));
         let web = webkit6::WebView::builder()
             .settings(&settings)
             .network_session(&session)
@@ -201,7 +212,6 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
-        scroller.set_child(Some(&web));
         if in_place.is_none() {
             scroller.set_tooltip_text(Some("Markdown preview"));
         }
@@ -222,8 +232,12 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
             scroll_handler: RefCell::new(None),
             pending_scroll: pending_scroll.clone(),
             pending_line: Cell::new(None),
+            seen_line: Cell::new(None),
             last_line: Cell::new(None),
             loading: Cell::new(false),
+            loaded: Cell::new(false),
+            asleep: Rc::new(Cell::new(true)),
+            rest_timer: RefCell::new(None),
             in_place,
         });
 
@@ -248,6 +262,12 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
             let adjustment = source.scroller().vadjustment();
             let handler = adjustment.connect_value_changed(move |_| {
                 if let Some(tile) = weak.upgrade() {
+                    // The editor moved on while the preview was out of sight:
+                    // it comes back there, not where it was left.
+                    if !tile.scroller.is_mapped() {
+                        tile.seen_line.set(None);
+                        tile.pending_line.set(None);
+                    }
                     tile.schedule_scroll_sync(40);
                 }
             });
@@ -255,8 +275,9 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
         }
 
         let weak = Rc::downgrade(&tile);
-        let web_for_policy = web.clone();
-        web.connect_decide_policy(move |_, decision, kind| {
+        // The view comes as the handler's first argument. A handler that held
+        // the view itself would keep it, and its WebKit process, for ever.
+        web.connect_decide_policy(move |web, decision, kind| {
             let Some(tile) = weak.upgrade() else {
                 decision.ignore();
                 return true;
@@ -305,8 +326,7 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
                 decision.ignore();
                 let launcher = gtk::UriLauncher::new(&uri);
                 launcher.launch(
-                    web_for_policy
-                        .root()
+                    web.root()
                         .and_then(|root| root.downcast::<gtk::Window>().ok())
                         .as_ref(),
                     None::<&gio::Cancellable>,
@@ -328,9 +348,15 @@ window.webkit.messageHandlers.{TOP_LINE_MESSAGE}.postMessage({TOP_LINE_JS}); }})
             if event != webkit6::LoadEvent::Finished {
                 return;
             }
-            if let Some(tile) = weak.upgrade() {
-                tile.loading.set(false);
+            let Some(tile) = weak.upgrade() else {
+                return;
+            };
+            // Ending the process ends a load in flight too.
+            if tile.asleep.get() {
+                return;
             }
+            tile.loading.set(false);
+            tile.loaded.set(true);
             web.evaluate_javascript(
                 "Array.from(document.images).map((image) => { \
 const src = image.getAttribute('src'); \
@@ -349,14 +375,93 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
                 let script = format!("window.scrollTo(0, {y:.1});");
                 web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
             }
-            if let Some(tile) = weak.upgrade() {
-                tile.resync_scroll();
-                tile.settle();
-            }
+            tile.resync_scroll();
+            tile.settle();
         });
 
-        tile.render_now();
+        // Each page costs a WebKit process, and one that is resized often
+        // grows to hundreds of MB of graphics memory. So only a page on
+        // screen has one, and for a little while after.
+        let weak = Rc::downgrade(&tile);
+        tile.scroller.connect_map(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.wake();
+            }
+        });
+        let weak = Rc::downgrade(&tile);
+        tile.scroller.connect_unmap(move |_| {
+            if let Some(tile) = weak.upgrade() {
+                tile.rest_later();
+            }
+        });
         tile
+    }
+
+    /// The page is on screen: draw it, unless it still is.
+    fn wake(self: &Rc<Self>) {
+        if let Some(timer) = self.rest_timer.take() {
+            timer.remove();
+        }
+        if !self.asleep.replace(false) {
+            return;
+        }
+        // The view goes into the window only after its process was asked for.
+        // One that starts for a view on screen, which has no size yet or is
+        // still changing it, draws a single frame and then waits for ever
+        // (WebKitGTK 2.54.3): the page shows, but never hears of scrolling.
+        self.render_now();
+        let weak = Rc::downgrade(self);
+        gtk::glib::idle_add_local_once(move || {
+            if let Some(tile) = weak.upgrade()
+                && !tile.asleep.get()
+                && tile.web.parent().is_none()
+            {
+                // The empty scroller holds the keyboard for the page.
+                let focused = tile.scroller.is_focus();
+                tile.scroller.set_child(Some(&tile.web));
+                if focused {
+                    tile.web.grab_focus();
+                }
+            }
+        });
+    }
+
+    fn rest_later(self: &Rc<Self>) {
+        if self.asleep.get() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let timer = gtk::glib::timeout_add_local_once(REST_AFTER, move || {
+            if let Some(tile) = weak.upgrade() {
+                tile.rest_timer.take();
+                tile.rest();
+            }
+        });
+        if let Some(old) = self.rest_timer.replace(Some(timer)) {
+            old.remove();
+        }
+    }
+
+    /// End the WebKit process of a page nobody can see. [`Self::wake`] draws
+    /// it again at the same line.
+    pub fn rest(&self) {
+        if self.asleep.replace(true) {
+            return;
+        }
+        self.loading.set(false);
+        self.loaded.set(false);
+        if let Some(place) = &self.in_place {
+            if self.line_to_return_to().is_some() {
+                place.follows_editor.set(false);
+            }
+            place.settled.set(false);
+            self.pending_line.set(Some(place.top_line.get()));
+        } else if self.pending_line.get().is_none() {
+            self.pending_line.set(self.seen_line.get());
+        }
+        self.scroller.set_child(None::<&gtk::Widget>);
+        self.web.terminate_web_process();
+        crate::log!("preview", "{} rests", self.title());
     }
 
     pub fn id(&self) -> u64 {
@@ -375,17 +480,31 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         self.scroller.clone()
     }
 
+    /// End a page that's no longer shown. Its WebKit process would otherwise
+    /// live for as long as anything holds the view, and GTK does so until its
+    /// next frame, which never comes in a window that has just closed.
+    pub fn release(&self) {
+        self.asleep.set(true);
+        self.scroller.set_child(None::<&gtk::Widget>);
+        self.web.terminate_web_process();
+    }
+
     #[cfg(test)]
     pub fn web(&self) -> webkit6::WebView {
         self.web.clone()
     }
 
+    /// Until the view is in the window, its scroller stands in for it.
     pub fn grab_focus(&self) {
-        self.web.grab_focus();
+        if self.web.parent().is_some() {
+            self.web.grab_focus();
+        } else {
+            self.scroller.grab_focus();
+        }
     }
 
     pub fn has_focus(&self) -> bool {
-        self.web.has_focus()
+        self.web.has_focus() || self.scroller.has_focus()
     }
 
     /// Run `focused` when the page takes the keyboard focus, by a click say.
@@ -415,14 +534,36 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         self.loading.get()
     }
 
+    /// The page is loaded.
+    #[cfg(test)]
+    pub fn is_drawn(&self) -> bool {
+        self.loaded.get() && !self.loading.get()
+    }
+
+    #[cfg(test)]
+    pub fn seen_line(&self) -> Option<u32> {
+        self.seen_line.get()
+    }
+
+    /// It has no process, or it is about to lose it.
+    #[cfg(test)]
+    pub fn rests(&self) -> (bool, bool) {
+        (self.asleep.get(), self.rest_timer.borrow().is_some())
+    }
+
+    #[cfg(test)]
+    pub fn cached_blocks(&self) -> usize {
+        self.highlighter.cache.borrow().len()
+    }
+
     /// The line the editor should go to when it takes the viewport back, or
     /// `None` when the page wasn't scrolled away from the editor's place.
     pub fn line_to_return_to(&self) -> Option<u32> {
         let place = self.in_place.as_ref()?;
         let line = place.top_line.get();
         // Before the first load there is nothing the reader could have moved.
-        let unmoved =
-            place.follows_editor && (!place.settled.get() || place.entry_line.get() == Some(line));
+        let unmoved = place.follows_editor.get()
+            && (!place.settled.get() || place.entry_line.get() == Some(line));
         (!unmoved).then_some(line)
     }
 
@@ -436,10 +577,13 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
     }
 
     fn note_top_line(&self, line: i32) {
+        let line = line.max(1) as u32;
         let Some(place) = &self.in_place else {
+            if !self.asleep.get() && !self.loading.get() {
+                self.seen_line.set(Some(line));
+            }
             return;
         };
-        let line = line.max(1) as u32;
         if place.settled.get() && place.top_line.replace(line) != line {
             (place.on_moved)();
         }
@@ -468,13 +612,16 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
                 let Some(place) = &tile.in_place else {
                     return;
                 };
+                if tile.asleep.get() {
+                    return;
+                }
                 if let Ok(value) = result
                     && value.is_number()
                     && !place.settled.replace(true)
                 {
                     let line = value.to_int32().max(1) as u32;
                     place.top_line.set(line);
-                    if place.follows_editor {
+                    if place.follows_editor.get() {
                         place.entry_line.set(Some(line));
                     }
                     crate::log!("preview", "shown in place from line {line}");
@@ -536,6 +683,9 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
     }
 
     fn render_now(&self) {
+        if self.asleep.get() {
+            return;
+        }
         let Some(document) = self.source.upgrade() else {
             return;
         };
@@ -555,6 +705,7 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
             self.highlighter
                 .highlight(&self.look, scheme.as_ref(), code, language)
         });
+        self.highlighter.forget_the_rest();
         for url in markdown::remote_images(&text) {
             crate::log!("preview", "remote image blocked: {url}");
         }
@@ -576,13 +727,25 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
         let pending = self.pending_scroll.clone();
         let base = self.file.borrow().base_uri.clone();
         self.loading.set(true);
+        // Nothing is there to ask yet. A question put to a process that is
+        // still starting is never answered if that process is ended, and the
+        // question holds the view.
+        if !self.loaded.get() {
+            web.load_html(&html, Some(&base));
+            return;
+        }
         let web_for_load = web.clone();
+        let asleep = self.asleep.clone();
         web.evaluate_javascript(
             "window.scrollY || 0;",
             None,
             None,
             None::<&gio::Cancellable>,
             move |result| {
+                // A load now would start a process for a page that is gone.
+                if asleep.get() {
+                    return;
+                }
                 let y = result
                     .ok()
                     .filter(|value| value.is_number())
@@ -610,16 +773,26 @@ return src ? (image.complete ? 'loaded' : 'pending') + ':' + src : 'blocked:alt-
     }
 
     fn sync_scroll(&self) {
-        let Some(tab) = self.view.upgrade() else {
+        // Before the first load there is nothing to scroll, and see `reload`
+        // for what a question then would cost. Loading ends with this call.
+        if self.asleep.get() || !self.loaded.get() {
             return;
-        };
+        }
+        // A saved line waits for the text it is in, and for that to be drawn.
+        if self.source.upgrade().is_none_or(|doc| doc.is_loading())
+            || (self.in_place.is_none() && self.render_timer.borrow().is_some())
+        {
+            return;
+        }
         let line = if let Some(line) = self.pending_line.take() {
             line
         } else if self.in_place.is_some() {
             // A re-render keeps the reader's own place.
             return;
-        } else {
+        } else if let Some(tab) = self.view.upgrade() {
             tab.top_line()
+        } else {
+            return;
         };
         if self.last_line.get() == Some(line) {
             return;
@@ -707,6 +880,9 @@ impl Drop for PreviewTile {
         if let Some(source) = self.scroll_timer.borrow_mut().take() {
             source.remove();
         }
+        if let Some(source) = self.rest_timer.borrow_mut().take() {
+            source.remove();
+        }
         if let Some(handler) = self.buffer_handler.borrow_mut().take()
             && let Some(document) = self.source.upgrade()
         {
@@ -721,10 +897,13 @@ impl Drop for PreviewTile {
 }
 
 /// GtkSourceView's syntax colours for one code block, cached by text, language
-/// and scheme.
+/// and scheme. Only the blocks of the last render are kept: every pause while
+/// typing in a block makes a new one.
 #[derive(Default)]
 struct Highlighter {
     cache: RefCell<HashMap<(String, String, String), String>>,
+    /// What the render under way has used.
+    used: RefCell<HashMap<(String, String, String), String>>,
 }
 
 impl Highlighter {
@@ -741,8 +920,12 @@ impl Highlighter {
             .map(|scheme| scheme.id().to_string())
             .unwrap_or_default();
         let key = (text.to_string(), language.id().to_string(), scheme_id);
-        if let Some(html) = self.cache.borrow().get(&key) {
+        if let Some(html) = self.used.borrow().get(&key) {
             return Some(html.clone());
+        }
+        if let Some(html) = self.cache.borrow_mut().remove(&key) {
+            self.used.borrow_mut().insert(key, html.clone());
+            return Some(html);
         }
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_syntax(true);
@@ -754,8 +937,13 @@ impl Highlighter {
         buffer.ensure_highlight(&start, &end);
         let html = walk_tags(&start, &end);
         let _ = look;
-        self.cache.borrow_mut().insert(key, html.clone());
+        self.used.borrow_mut().insert(key, html.clone());
         Some(html)
+    }
+
+    /// The render is done: drop every block it didn't use.
+    fn forget_the_rest(&self) {
+        self.cache.replace(self.used.take());
     }
 }
 

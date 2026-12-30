@@ -118,13 +118,16 @@ pub fn manage(state: &Rc<State>, parent: &Rc<EditorWindow>) {
             names.get(row.index().max(0) as usize).cloned()
         }
     };
-    let dialog_for_enter = dialog.clone();
+    // What is inside the dialog holds it weakly, or it would never go.
+    let dialog_for_enter = dialog.downgrade();
     let state_for_enter = state.clone();
     list.connect_row_activated(move |_, row| {
         let Some(name) = names.get(row.index().max(0) as usize).cloned() else {
             return;
         };
-        dialog_for_enter.close();
+        if let Some(dialog) = dialog_for_enter.upgrade() {
+            dialog.close();
+        }
         state_for_enter.dispatch(
             Caller::Ui,
             Invocation::new("session.open").arg("name", name),
@@ -150,12 +153,14 @@ pub fn manage(state: &Rc<State>, parent: &Rc<EditorWindow>) {
     {
         let selected_name = selected_name.clone();
         let state = state.clone();
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         open.connect_clicked(move |_| {
             let Some(name) = selected_name() else {
                 return;
             };
-            dialog.close();
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
             state.dispatch(
                 Caller::Ui,
                 Invocation::new("session.open").arg("name", name),
@@ -165,9 +170,9 @@ pub fn manage(state: &Rc<State>, parent: &Rc<EditorWindow>) {
     {
         let selected_name = selected_name.clone();
         let state = state.clone();
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         rename.connect_clicked(move |_| {
-            let Some(old) = selected_name() else {
+            let (Some(old), Some(dialog)) = (selected_name(), dialog.upgrade()) else {
                 return;
             };
             let initial = old.clone();
@@ -187,12 +192,14 @@ pub fn manage(state: &Rc<State>, parent: &Rc<EditorWindow>) {
     {
         let selected_name = selected_name.clone();
         let state = state.clone();
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         delete.connect_clicked(move |_| {
             let Some(name) = selected_name() else {
                 return;
             };
-            dialog.close();
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
             state.dispatch(
                 Caller::Ui,
                 Invocation::new("session.delete").arg("name", name),
@@ -201,8 +208,11 @@ pub fn manage(state: &Rc<State>, parent: &Rc<EditorWindow>) {
     }
     {
         let state = state.clone();
-        let dialog = dialog.clone();
+        let dialog = dialog.downgrade();
         new.connect_clicked(move |_| {
+            let Some(dialog) = dialog.upgrade() else {
+                return;
+            };
             prompt(
                 &dialog,
                 "New Session",

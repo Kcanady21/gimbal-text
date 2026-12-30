@@ -171,14 +171,33 @@ impl Dispatch<WlRegion, ()> for State {
 /// The bound protocol objects. Kept alive for the life of the window.
 struct Protocol {
     connection: Connection,
-    _queue: EventQueue<State>,
-    _registry: WlRegistry,
+    queue: EventQueue<State>,
+    registry: WlRegistry,
     qh: QueueHandle<State>,
-    manager: ExtBackgroundEffectManagerV1,
+    manager: Option<ExtBackgroundEffectManagerV1>,
     compositor: WlCompositor,
     surface: Option<gdk::Surface>,
     wl_surface: Option<WlSurface>,
     effect: Option<ExtBackgroundEffectSurfaceV1>,
+}
+
+impl Drop for Protocol {
+    /// The connection is GDK's and lives as long as the app. Dropping a proxy
+    /// in Rust doesn't end it there or in the compositor.
+    fn drop(&mut self) {
+        if let Some(effect) = self.effect.take() {
+            effect.destroy();
+        }
+        if let Some(manager) = self.manager.take() {
+            manager.destroy();
+        }
+        // A registry has no request for this; only our side can let go.
+        let _ = self
+            .connection
+            .backend()
+            .destroy_object(&self.registry.id());
+        self.connection.flush().ok();
+    }
 }
 
 struct Inner {
@@ -262,14 +281,27 @@ impl Blur {
             .upgrade()
             .ok_or("GDK's Wayland backend is gone")?;
         let connection = Connection::from_backend(backend);
-        let mut queue = connection.new_event_queue::<State>();
+        let queue = connection.new_event_queue::<State>();
         let qh = queue.handle();
         let registry = wl_display.get_registry(&qh, ());
+        // From here on every way out takes the objects down again.
+        let mut protocol = Protocol {
+            connection,
+            queue,
+            registry,
+            qh,
+            manager: None,
+            compositor,
+            surface: None,
+            wl_surface: None,
+            effect: None,
+        };
         let mut state = State {
             globals: Vec::new(),
             capabilities: None,
         };
-        queue
+        protocol
+            .queue
             .roundtrip(&mut state)
             .map_err(|error| format!("registry roundtrip failed: {error}"))?;
         let (name, version) = state
@@ -282,8 +314,12 @@ impl Blur {
             "blur",
             "global ext_background_effect_manager_v1 v{version} (name {name})"
         );
-        let manager: ExtBackgroundEffectManagerV1 = registry.bind(name, version.min(1), &qh, ());
-        queue
+        let manager = protocol
+            .registry
+            .bind(name, version.min(1), &protocol.qh, ());
+        protocol.manager = Some(manager);
+        protocol
+            .queue
             .roundtrip(&mut state)
             .map_err(|error| format!("capabilities roundtrip failed: {error}"))?;
         let capabilities = state
@@ -294,17 +330,7 @@ impl Blur {
         if !blur {
             return Err("the compositor does not offer blur".into());
         }
-        Ok(Protocol {
-            connection,
-            _queue: queue,
-            _registry: registry,
-            qh,
-            manager,
-            compositor,
-            surface: None,
-            wl_surface: None,
-            effect: None,
-        })
+        Ok(protocol)
     }
 }
 
@@ -343,11 +369,10 @@ impl Inner {
             if protocol.effect.is_some() {
                 return;
             }
-            protocol.effect = Some(protocol.manager.get_background_effect(
-                &wl_surface,
-                &protocol.qh,
-                (),
-            ));
+            protocol.effect = protocol
+                .manager
+                .as_ref()
+                .map(|manager| manager.get_background_effect(&wl_surface, &protocol.qh, ()));
             protocol.wl_surface = Some(wl_surface);
             protocol.surface = Some(surface.clone());
         }

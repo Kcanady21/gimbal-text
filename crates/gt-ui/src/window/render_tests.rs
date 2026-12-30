@@ -8,13 +8,13 @@ use webkit6::prelude::*;
 
 /// Headings on lines 1, 5, 9, … with a paragraph after each, long enough to
 /// scroll in any test window.
-fn long_markdown() -> String {
+pub(super) fn long_markdown() -> String {
     (0..80)
         .map(|index| format!("# Heading {index}\n\nParagraph {index}.\n\n"))
         .collect()
 }
 
-fn open(ui: &Rc<EditorWindow>, project: &Path, name: &str, text: &str) -> Rc<Tab> {
+pub(super) fn open(ui: &Rc<EditorWindow>, project: &Path, name: &str, text: &str) -> Rc<Tab> {
     let path = project.join(name);
     std::fs::write(&path, text).expect("a scratch file");
     ui.open_path(&path);
@@ -26,7 +26,7 @@ fn open(ui: &Rc<EditorWindow>, project: &Path, name: &str, text: &str) -> Rc<Tab
 }
 
 /// A mapped window, since a page is only made for a viewport on screen.
-fn window() -> (Rc<EditorWindow>, PathBuf) {
+pub(super) fn window() -> (Rc<EditorWindow>, PathBuf) {
     let (ui, project) = test_window_with_project();
     ui.state.register_window(&ui);
     ui.gtk_window().present();
@@ -34,20 +34,20 @@ fn window() -> (Rc<EditorWindow>, PathBuf) {
     (ui, project)
 }
 
-fn done(ui: &Rc<EditorWindow>, project: &Path) {
+pub(super) fn done(ui: &Rc<EditorWindow>, project: &Path) {
     ui.gtk_window().destroy();
     let _ = std::fs::remove_dir_all(project);
 }
 
-fn run(ui: &Rc<EditorWindow>, command: &str) {
+pub(super) fn run(ui: &Rc<EditorWindow>, command: &str) {
     ui.state.dispatch(Caller::Ui, Invocation::new(command));
 }
 
-fn page(tab: &Tab) -> Rc<PreviewTile> {
+pub(super) fn page(tab: &Tab) -> Rc<PreviewTile> {
     tab.rendered.borrow().clone().expect("a rendered page")
 }
 
-fn wait_for_page(tab: &Tab) {
+pub(super) fn wait_for_page(tab: &Tab) {
     settle(|| {
         tab.rendered
             .borrow()
@@ -86,7 +86,7 @@ fn tiles(ui: &EditorWindow) -> Vec<String> {
 }
 
 /// The one preview beside a file.
-fn preview(ui: &EditorWindow) -> Rc<PreviewTile> {
+pub(super) fn preview(ui: &EditorWindow) -> Rc<PreviewTile> {
     let previews = ui.previews.borrow();
     assert_eq!(previews.len(), 1);
     previews[0].clone()
@@ -110,7 +110,7 @@ return image && image.complete && image.naturalWidth > 0 ? image.src : ''; })()"
 }
 
 /// Save As, without its dialog.
-fn save_as(ui: &Rc<EditorWindow>, tab: &Rc<Tab>, path: &Path) {
+pub(super) fn save_as(ui: &Rc<EditorWindow>, tab: &Rc<Tab>, path: &Path) {
     let saved = Rc::new(Cell::new(false));
     let flag = saved.clone();
     let target = gio::File::for_path(path);

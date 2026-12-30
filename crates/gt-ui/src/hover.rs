@@ -48,6 +48,14 @@ impl HoverPopover {
         let leave = pointer_inside.clone();
         motion.connect_leave(move |_| leave.set(false));
         popover.add_controller(motion);
+        // Between uses it hangs on nothing: the editor it was over may go.
+        let closed = pointer_inside.clone();
+        popover.connect_closed(move |popover| {
+            closed.set(false);
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        });
         Rc::new(Self {
             popover,
             label,
@@ -58,14 +66,17 @@ impl HoverPopover {
 
     /// Show at `rect` in `view`'s widget coordinates. `markup` is already
     /// escaped Pango markup.
+    /// Nothing opens over an editor that isn't on screen: the answer came after
+    /// the reader went elsewhere, and GTK crashes on a popover with no window.
     pub fn show(&self, view: &sourceview5::View, rect: gdk::Rectangle, markup: &str) {
+        if !view.is_mapped() {
+            return;
+        }
         self.label.set_markup(markup);
         let half = (view.height() / 2).max(1);
         self.scroller.set_max_content_height(half);
         self.scroller.set_min_content_width(0);
-        if self.popover.parent().is_none() {
-            self.popover.set_parent(view);
-        }
+        crate::popover::hang_on(&self.popover, view);
         self.popover.set_pointing_to(Some(&gdk::Rectangle::new(
             rect.x(),
             rect.y(),

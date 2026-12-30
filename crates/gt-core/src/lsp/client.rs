@@ -8,7 +8,7 @@
 //! the crash count and the 2 s shutdown grace, so the GTK loop is never
 //! waiting on a process.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
@@ -224,10 +224,9 @@ pub struct LspManager {
     keys: HashMap<ClientId, ServerKey>,
     sync: HashMap<ClientId, (SyncKind, bool)>,
     features: HashMap<ClientId, ServerFeatures>,
-    /// Per client: URI → how many windows have the document open.
+    /// Per client: URI → how many windows have the document open in its
+    /// process. A process that ends takes them along.
     open: HashMap<ClientId, HashMap<String, usize>>,
-    /// Per client generation: URIs already sent `didOpen` to this process.
-    sent: HashMap<ClientId, HashSet<String>>,
     events: Sender<ServerEvent>,
     receiver: Receiver<ServerEvent>,
     next_id: ClientId,
@@ -256,7 +255,6 @@ impl LspManager {
             sync: HashMap::new(),
             features: HashMap::new(),
             open: HashMap::new(),
-            sent: HashMap::new(),
             events,
             receiver,
             next_id: 1,
@@ -324,12 +322,15 @@ impl LspManager {
     }
 
     pub fn note_event(&mut self, event: &ServerEvent) {
+        // Told to stop while it was starting, it is over, whatever it says.
+        if let ServerEvent::Started { client, .. } | ServerEvent::Ready { client, .. } = event
+            && self.states.get(client) == Some(&ClientState::Stopped)
+        {
+            return;
+        }
         match event {
             ServerEvent::Started { client, .. } => {
                 self.states.insert(*client, ClientState::Starting);
-                // A replacement process has seen no documents yet; the
-                // windows reopen them on Ready.
-                self.sent.remove(client);
             }
             ServerEvent::Ready {
                 client,
@@ -344,24 +345,38 @@ impl LspManager {
             }
             ServerEvent::Stopped { client, .. } => {
                 self.states.insert(*client, ClientState::Stopped);
-                self.clients.retain(|_, handle| handle.id != *client);
+                self.forget(*client);
             }
             ServerEvent::Crashed {
                 client, gave_up, ..
             } => {
                 self.states.insert(*client, ClientState::Crashed);
+                // A replacement process has seen no documents yet; the
+                // windows open them again on Ready.
+                self.open.remove(client);
                 if *gave_up {
                     // The supervisor has given up; a later ensure starts a
                     // fresh process, as `lsp.restart` does.
-                    self.clients.retain(|_, handle| handle.id != *client);
+                    self.forget(*client);
                 }
             }
             ServerEvent::Failed { client, .. } => {
                 self.states.insert(*client, ClientState::Failed);
-                self.clients.retain(|_, handle| handle.id != *client);
+                self.forget(*client);
             }
             _ => {}
         }
+    }
+
+    /// `client` is over for good; its id is never used again. Only how it
+    /// ended is worth keeping.
+    fn forget(&mut self, client: ClientId) {
+        self.clients.retain(|_, handle| handle.id != client);
+        self.names.remove(&client);
+        self.keys.remove(&client);
+        self.sync.remove(&client);
+        self.features.remove(&client);
+        self.open.remove(&client);
     }
 
     pub fn state(&self, client: ClientId) -> ClientState {
@@ -400,8 +415,9 @@ impl LspManager {
         self.clients.get(key).map(|handle| handle.id)
     }
 
-    /// Send `textDocument/didOpen` and remember the document. Calling twice
-    /// for the same URI is harmless; the second call is ignored.
+    /// Send `textDocument/didOpen` and remember the document. When a second
+    /// window shows the same file, the server already has it, so only the
+    /// count moves.
     pub fn did_open(
         &mut self,
         client: ClientId,
@@ -410,19 +426,12 @@ impl LspManager {
         version: i32,
         text: &str,
     ) {
-        let sent = self.sent.entry(client).or_default();
-        let already_sent = !sent.insert(uri.to_string());
         let open = self.open.entry(client).or_default();
-        if !open.contains_key(uri) {
-            open.insert(uri.to_string(), 1);
-        } else if already_sent {
-            // A second window showing the same file: the server already has
-            // this document, so only the reference count moves.
-            *open.get_mut(uri).expect("just checked") += 1;
+        let count = open.entry(uri.to_string()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
             return;
         }
-        // A replacement process gets one didOpen per document; the count does
-        // not move for that reopen.
         let params = json!({
             "textDocument": {
                 "uri": uri,
@@ -509,7 +518,6 @@ impl LspManager {
             None => (true, false),
         };
         if !still_open {
-            self.sent.entry(client).or_default().remove(uri);
             self.notify(
                 client,
                 "textDocument/didClose",
@@ -537,7 +545,8 @@ impl LspManager {
         let handle = self.clients.remove(key)?;
         let id = handle.id;
         let _ = handle.control.send(Control::Stop);
-        self.open.remove(&id);
+        self.states.insert(id, ClientState::Stopped);
+        self.forget(id);
         Some(id)
     }
 
@@ -621,6 +630,7 @@ fn supervise(
                         message: format!("cannot watch the server: {error}"),
                     });
                     let _ = child.kill();
+                    let _ = child.wait();
                     break;
                 }
             }
@@ -644,8 +654,15 @@ fn supervise(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Told to stop and then forgotten, as `stop_key` does: it
+                // keeps its grace, and the loop collects it when it's done.
+                Err(mpsc::RecvTimeoutError::Disconnected) if stopping => {
+                    thread::sleep(Duration::from_millis(25));
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Without the wait it stays a zombie until the app quits.
                     let _ = child.kill();
+                    let _ = child.wait();
                     let _ = events.try_send(ServerEvent::Stopped {
                         client: id,
                         key,

@@ -15,11 +15,12 @@
 //! so it is tested without a display. GTK only supplies the event.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::app::State;
 use crate::look::tokens::{GAP_S, scaled};
 use crate::window::EditorWindow;
 use gt_core::command::{self, Caller, Invocation};
@@ -569,7 +570,8 @@ enum FocusPlace {
 }
 
 pub(crate) struct Editor {
-    ui: Rc<EditorWindow>,
+    ui: Weak<EditorWindow>,
+    state: Rc<State>,
     scale: f64,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
@@ -580,7 +582,8 @@ pub(crate) struct Editor {
     focus: RefCell<Option<(String, FocusPlace)>>,
 }
 
-/// Build the page body and its key controller. The Settings dialog owns the
+/// Build the page body and its key controller. The rows and the search field
+/// hold the editor weakly; Reset All and the dialog's `closed` hold it. The Settings dialog owns the
 /// controller: it is a Capture-phase controller on the dialog so a captured
 /// key never reaches the application accelerators.
 pub(crate) fn page(
@@ -623,7 +626,8 @@ pub(crate) fn page(
     body.append(&list);
 
     let editor = Rc::new(Editor {
-        ui: ui.clone(),
+        ui: Rc::downgrade(ui),
+        state: ui.state().clone(),
         scale,
         list,
         scroller: scroller.clone(),
@@ -643,8 +647,12 @@ pub(crate) fn page(
     });
 
     {
-        let editor = editor.clone();
-        search.connect_search_changed(move |_| editor.rebuild());
+        let editor = Rc::downgrade(&editor);
+        search.connect_search_changed(move |_| {
+            if let Some(editor) = editor.upgrade() {
+                editor.rebuild();
+            }
+        });
     }
 
     editor.rebuild();
@@ -708,9 +716,9 @@ impl Editor {
 
     fn finish_capture(self: &Rc<Self>, command: &str, accelerator: String) {
         *self.capturing.borrow_mut() = None;
-        self.ui.state().restore_shortcuts();
+        self.state.restore_shortcuts();
         *self.focus.borrow_mut() = Some((command.to_string(), FocusPlace::Row));
-        let config = self.ui.state().config();
+        let config = self.state.config();
         if let Some(other) = conflict(&config, command, &accelerator) {
             drop(config);
             *self.notice.borrow_mut() = Some(Notice::Conflict {
@@ -731,7 +739,7 @@ impl Editor {
     }
 
     fn begin_capture(self: &Rc<Self>, command: &str) {
-        self.ui.state().suspend_shortcuts();
+        self.state.suspend_shortcuts();
         *self.capturing.borrow_mut() = Some(command.to_string());
         *self.notice.borrow_mut() = None;
         *self.focus.borrow_mut() = Some((command.to_string(), FocusPlace::Prompt));
@@ -741,7 +749,7 @@ impl Editor {
 
     fn cancel_capture(self: &Rc<Self>) {
         let command = self.capturing.borrow_mut().take();
-        self.ui.state().restore_shortcuts();
+        self.state.restore_shortcuts();
         *self.notice.borrow_mut() = None;
         if let Some(command) = command {
             *self.focus.borrow_mut() = Some((command, FocusPlace::Row));
@@ -753,7 +761,7 @@ impl Editor {
     /// application accelerators back (M2e r2).
     pub(crate) fn abandon_capture(&self) {
         self.capturing.borrow_mut().take();
-        self.ui.state().restore_shortcuts();
+        self.state.restore_shortcuts();
     }
 
     fn cancel_notice(self: &Rc<Self>) {
@@ -786,9 +794,12 @@ impl Editor {
         dialog.add_responses(&[("cancel", "Cancel"), ("reset", "Reset All")]);
         dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
         dialog.set_close_response("cancel");
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
         let editor = self.clone();
         dialog.choose(
-            Some(&self.ui.gtk_window().clone()),
+            Some(ui.gtk_window()),
             None::<&gtk::gio::Cancellable>,
             move |response| {
                 if response.as_str() == "reset" {
@@ -799,7 +810,7 @@ impl Editor {
     }
 
     fn dispatch(self: &Rc<Self>, command: &str, invocation: Invocation) {
-        self.ui.state().dispatch(Caller::Ui, invocation);
+        self.state.dispatch(Caller::Ui, invocation);
         *self.notice.borrow_mut() = None;
         self.rebuild();
         crate::log!("shortcut", "editor ran {command}");
@@ -810,7 +821,7 @@ impl Editor {
             self.list.remove(&child);
         }
 
-        let config = self.ui.state().config();
+        let config = self.state.config();
         let query = self.search.text().to_string();
         let notice = self.notice.borrow().clone();
 
@@ -824,7 +835,7 @@ impl Editor {
             }
             None => None,
         });
-        let live = self.ui.state().desktop_keys();
+        let live = self.state.desktop_keys();
         let mut reveal: Option<gtk::Widget> = None;
         let mut rows = 0;
         let focus = self.focus.borrow().clone();
@@ -955,8 +966,12 @@ impl Editor {
             line.append(&prompt);
             let cancel = gtk::Button::with_label("Cancel");
             cancel.set_valign(gtk::Align::Center);
-            let editor = self.clone();
-            cancel.connect_clicked(move |_| editor.cancel_capture());
+            let editor = Rc::downgrade(self);
+            cancel.connect_clicked(move |_| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.cancel_capture();
+                }
+            });
             line.append(&cancel);
             outer.append(&line);
             outer.append(&self.notice_widget(command, notice));
@@ -1006,9 +1021,13 @@ impl Editor {
                 remove.set_valign(gtk::Align::Center);
                 remove.set_tooltip_text(Some("Remove this shortcut"));
                 remove.update_property(&[gtk::accessible::Property::Label("Remove this shortcut")]);
-                let editor = self.clone();
+                let editor = Rc::downgrade(self);
                 let accelerator = accelerator.clone();
-                remove.connect_clicked(move |_| editor.remove(&accelerator));
+                remove.connect_clicked(move |_| {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.remove(&accelerator);
+                    }
+                });
                 chip.append(&remove);
                 chips.append(&chip);
             }
@@ -1018,8 +1037,12 @@ impl Editor {
         let add = gtk::Button::with_label("Add");
         add.set_valign(gtk::Align::Center);
         add.set_tooltip_text(Some("Add a shortcut"));
-        let editor = self.clone();
-        add.connect_clicked(move |_| editor.begin_capture(command));
+        let editor = Rc::downgrade(self);
+        add.connect_clicked(move |_| {
+            if let Some(editor) = editor.upgrade() {
+                editor.begin_capture(command);
+            }
+        });
         line.append(&add);
         if focus == Some(FocusPlace::Row) {
             let target = add.clone();
@@ -1032,9 +1055,13 @@ impl Editor {
             let reset = gtk::Button::with_label("Reset");
             reset.set_valign(gtk::Align::Center);
             reset.set_tooltip_text(Some("Restore this command's default shortcuts"));
-            let editor = self.clone();
+            let editor = Rc::downgrade(self);
             let command = command.to_string();
-            reset.connect_clicked(move |_| editor.reset(&command));
+            reset.connect_clicked(move |_| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.reset(&command);
+                }
+            });
             line.append(&reset);
         }
 
@@ -1127,19 +1154,26 @@ impl Editor {
                 cancel.set_valign(gtk::Align::Center);
                 line.append(&cancel);
 
-                let editor_replace = self.clone();
+                let editor = Rc::downgrade(self);
                 let command = command.to_string();
                 let accelerator = accelerator.clone();
                 replace.connect_clicked(move |_| {
-                    editor_replace.dispatch(
+                    let Some(editor) = editor.upgrade() else {
+                        return;
+                    };
+                    editor.dispatch(
                         "shortcut.set",
                         Invocation::new("shortcut.set")
                             .arg("accelerator", accelerator.clone())
                             .arg("command", command.clone()),
                     );
                 });
-                let editor_cancel = self.clone();
-                cancel.connect_clicked(move |_| editor_cancel.cancel_notice());
+                let editor = Rc::downgrade(self);
+                cancel.connect_clicked(move |_| {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.cancel_notice();
+                    }
+                });
                 line.upcast()
             }
             _ => {
@@ -1156,7 +1190,7 @@ impl Drop for Editor {
     /// guard still restores the accelerators (M2e r2).
     fn drop(&mut self) {
         if self.capturing.borrow().is_some() {
-            self.ui.state().restore_shortcuts();
+            self.state.restore_shortcuts();
         }
     }
 }
@@ -1557,6 +1591,39 @@ mod tests {
             "{labels:?}"
         );
         dialog.close();
+    }
+
+    /// The page's rows and search field held the editor, and it held them, so
+    /// neither went when Settings closed.
+    #[gtk::test]
+    fn the_editor_goes_with_its_page() {
+        let application = adw::Application::builder()
+            .application_id("io.github.kcanady21.GimbalText.TestEditorGoes")
+            .build();
+        let state = State::new(&application);
+        let _ = state.take_recovery();
+        // A row with Reset.
+        state.set_shortcut("<Control><Alt>F9", "file.reload");
+        let ui = EditorWindow::new(&state, &application);
+        // Once while a row waits for a key, once with a conflict to answer.
+        for conflict in [false, true] {
+            let (body, editor, keys) = page(&ui);
+            editor.begin_capture("file.dismiss-notice");
+            if conflict {
+                let accelerator = state.config().accelerators("view.sidebar").remove(0);
+                let (key, modifiers) = gtk::accelerator_parse(&accelerator).expect("a key");
+                let _ = editor.key_pressed(key, modifiers);
+                assert!(editor.notice.borrow().is_some());
+            }
+            let weak = Rc::downgrade(&editor);
+            drop((body, editor, keys));
+            settle(|| weak.upgrade().is_none());
+            assert!(weak.upgrade().is_none(), "conflict {conflict}");
+        }
+        assert!(
+            !application.accels_for_action("app.view-sidebar").is_empty(),
+            "the keys are back after a capture that never ended"
+        );
     }
 
     #[gtk::test]

@@ -30,6 +30,10 @@ use lsp_types::{
 
 const PROVIDER_PRIORITY: i32 = 100;
 
+/// Where a server's answer to a completion arrives. It closes when the
+/// question is taken back, or the server or the window goes.
+pub(crate) type CompletionAnswer = async_channel::Receiver<Option<serde_json::Value>>;
+
 // ----- the proposal -------------------------------------------------------
 
 mod proposal_imp {
@@ -149,96 +153,19 @@ mod provider_imp {
             context: &sourceview5::CompletionContext,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<gio::ListModel, glib::Error>> + 'static>>
         {
-            let ui = self.ui.borrow().upgrade();
-            let doc = self.doc.borrow().upgrade();
             let context = context.clone();
             let this = self.obj().clone();
             Box::pin(async move {
-                let Some(ui) = ui else {
-                    return Ok(empty_model());
-                };
-                let Some(doc) = doc else {
-                    return Ok(empty_model());
-                };
-                let (Some(client), Some(uri)) = (doc.lsp_client(), doc.lsp_uri()) else {
-                    return Ok(empty_model());
-                };
-                if !doc.lsp_open() {
-                    return Ok(empty_model());
-                }
-                let features = ui.state().lsp.borrow().features(client);
-                if !features.completion {
-                    return Ok(empty_model());
-                }
-                if let Some((old_client, old_id)) = this.imp().last.get() {
-                    ui.cancel_request(old_client, old_id);
-                }
-                let Some(position) = completion_position(&context) else {
-                    return Ok(empty_model());
-                };
                 let word = context.word().to_string();
-                let params = serde_json::json!({
-                    "textDocument": { "uri": uri },
-                    "position": position,
-                    "context": { "triggerKind": 1 },
-                });
-                let Some((id, receiver)) = ui.request_completion(client, params) else {
+                let asked = completion_position(&context)
+                    .and_then(|position| this.ask_server(position, &word));
+                let Some((id, receiver)) = asked else {
                     return Ok(empty_model());
                 };
-                this.imp().last.set(Some((client, id)));
-                crate::log_verbose!(
-                    "completion",
-                    "requested id {id} for {:?} at {}:{}",
-                    word,
-                    position["line"],
-                    position["character"]
-                );
-                let value = receiver.recv().await.ok().flatten();
-                let parsed = requests::parse_completions(value.as_ref());
-                let typed = word.to_lowercase();
-                let mut items = parsed.items;
-                if !parsed.incomplete && !typed.is_empty() {
-                    items.retain(|item| {
-                        let haystack = item.filter_text.as_deref().unwrap_or(&item.label);
-                        sourceview5::Completion::fuzzy_match(Some(haystack), &typed).is_some()
-                    });
-                }
-                items.sort_by(|left, right| {
-                    let left_key = (
-                        left.sort_text.as_deref().unwrap_or(&left.label),
-                        &left.label,
-                    );
-                    let right_key = (
-                        right.sort_text.as_deref().unwrap_or(&right.label),
-                        &right.label,
-                    );
-                    left_key.cmp(&right_key)
-                });
+                let list = this.list(&word, id, receiver).await;
                 #[cfg(debug_assertions)]
-                if let Ok(label) = std::env::var("GIMBAL_TEXT_TEST_COMPLETE")
-                    && !label.is_empty()
-                    && let Some(tab) = this.imp().tab.borrow().upgrade()
-                    && let Some(item) = items.iter().find(|item| item.label == label).cloned()
-                    && let Some(range) = completion_range(&context)
-                {
-                    ui.accept_completion(&tab, &item, range);
-                }
-                let labels: Vec<String> = items
-                    .iter()
-                    .take(10)
-                    .map(|item| item.label.clone())
-                    .collect();
-                let store = gio::ListStore::new::<Proposal>();
-                for item in items {
-                    store.append(&Proposal::new(item));
-                }
-                crate::log_verbose!(
-                    "completion",
-                    "id {id}: {} suggestion(s), incomplete {} {labels:?}",
-                    store.n_items(),
-                    parsed.incomplete
-                );
-                Ok(store.upcast())
+                this.accept_for_test(&context, &list);
+                Ok(list.upcast())
             })
         }
 
@@ -394,6 +321,112 @@ impl Provider {
         *imp.tab.borrow_mut() = std::rc::Rc::downgrade(tab);
         *imp.doc.borrow_mut() = std::rc::Rc::downgrade(&tab.document());
         object
+    }
+
+    /// Ask the document's server for completions at `position`, and take back
+    /// the question before it.
+    pub(crate) fn ask_server(
+        &self,
+        position: serde_json::Value,
+        word: &str,
+    ) -> Option<(i64, CompletionAnswer)> {
+        let imp = self.imp();
+        let ui = imp.ui.borrow().upgrade()?;
+        let doc = imp.doc.borrow().upgrade()?;
+        let (client, uri) = (doc.lsp_client()?, doc.lsp_uri()?);
+        if !doc.lsp_open() || !ui.state().lsp.borrow().features(client).completion {
+            return None;
+        }
+        if let Some((old_client, old_id)) = imp.last.get() {
+            ui.cancel_request(old_client, old_id);
+        }
+        crate::log_verbose!(
+            "completion",
+            "asking for {word:?} at {}:{}",
+            position["line"],
+            position["character"]
+        );
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+            "context": { "triggerKind": 1 },
+        });
+        let (id, receiver) = ui.request_completion(client, params)?;
+        imp.last.set(Some((client, id)));
+        Some((id, receiver))
+    }
+
+    /// Wait for the server's answer and make the list of it.
+    ///
+    /// The window owns the other end of this wait. So nothing here may hold
+    /// the window, or a server that never answers keeps it.
+    pub(crate) async fn list(
+        &self,
+        word: &str,
+        id: i64,
+        answer: CompletionAnswer,
+    ) -> gio::ListStore {
+        let value = answer.recv().await.ok().flatten();
+        let parsed = requests::parse_completions(value.as_ref());
+        let typed = word.to_lowercase();
+        let mut items = parsed.items;
+        if !parsed.incomplete && !typed.is_empty() {
+            items.retain(|item| {
+                let haystack = item.filter_text.as_deref().unwrap_or(&item.label);
+                sourceview5::Completion::fuzzy_match(Some(haystack), &typed).is_some()
+            });
+        }
+        items.sort_by(|left, right| {
+            let left_key = (
+                left.sort_text.as_deref().unwrap_or(&left.label),
+                &left.label,
+            );
+            let right_key = (
+                right.sort_text.as_deref().unwrap_or(&right.label),
+                &right.label,
+            );
+            left_key.cmp(&right_key)
+        });
+        let labels: Vec<String> = items
+            .iter()
+            .take(10)
+            .map(|item| item.label.clone())
+            .collect();
+        let store = gio::ListStore::new::<Proposal>();
+        for item in items {
+            store.append(&Proposal::new(item));
+        }
+        crate::log_verbose!(
+            "completion",
+            "id {id}: {} suggestion(s), incomplete {} {labels:?}",
+            store.n_items(),
+            parsed.incomplete
+        );
+        store
+    }
+
+    /// `GIMBAL_TEXT_TEST_COMPLETE=<label>` accepts that suggestion at once.
+    #[cfg(debug_assertions)]
+    fn accept_for_test(&self, context: &sourceview5::CompletionContext, list: &gio::ListStore) {
+        let Ok(label) = std::env::var("GIMBAL_TEXT_TEST_COMPLETE") else {
+            return;
+        };
+        let item = (0..list.n_items())
+            .filter_map(|index| list.item(index).and_downcast::<Proposal>())
+            .filter_map(|proposal| proposal.item())
+            .find(|item| !label.is_empty() && item.label == label);
+        if let Some(item) = item
+            && let Some(ui) = self.imp().ui.borrow().upgrade()
+            && let Some(tab) = self.imp().tab.borrow().upgrade()
+            && let Some(range) = completion_range(context)
+        {
+            ui.accept_completion(&tab, &item, range);
+        }
+    }
+
+    /// The last completion this provider asked for, answered or not.
+    pub(crate) fn last_request(&self) -> Option<(ClientId, i64)> {
+        self.imp().last.get()
     }
 }
 

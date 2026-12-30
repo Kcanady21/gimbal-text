@@ -45,6 +45,12 @@ impl SignaturePopover {
         scroller.set_propagate_natural_height(true);
         scroller.set_child(Some(&body));
         popover.set_child(Some(&scroller));
+        // Between uses it hangs on nothing: the editor it was over may go.
+        popover.connect_closed(|popover| {
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        });
         Rc::new(Self {
             popover,
             label,
@@ -55,15 +61,18 @@ impl SignaturePopover {
 
     /// Show above `rect` in `view`'s widget coordinates. `markup` is escaped
     /// Pango markup; `footer` is the "1 of 3" line, or empty for none.
+    /// Nothing opens over an editor that isn't on screen: the answer came after
+    /// the reader went elsewhere, and GTK crashes on a popover with no window.
     pub fn show(&self, view: &sourceview5::View, rect: gdk::Rectangle, markup: &str, footer: &str) {
+        if !view.is_mapped() {
+            return;
+        }
         self.label.set_markup(markup);
         self.footer.set_text(footer);
         self.footer.set_visible(!footer.is_empty());
         self.scroller
             .set_max_content_height((view.height() / 3).max(1));
-        if self.popover.parent().is_none() {
-            self.popover.set_parent(view);
-        }
+        crate::popover::hang_on(&self.popover, view);
         self.popover.set_pointing_to(Some(&gdk::Rectangle::new(
             rect.x(),
             rect.y(),

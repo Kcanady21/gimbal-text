@@ -13,6 +13,7 @@ mod log;
 mod look;
 mod outline_page;
 mod platform;
+mod popover;
 mod preview;
 mod quick_open;
 mod root;

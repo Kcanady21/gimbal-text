@@ -380,3 +380,88 @@ fn completion_hover_signature_resolve_and_cancel_flow() {
     });
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A server that was told to stop and then forgotten, as Restart Language
+/// Server does, stayed in the process table until the app quit.
+#[test]
+fn a_restarted_server_leaves_no_zombie() {
+    let root = scratch("zombie");
+    let mut manager = LspManager::new();
+    let receiver = manager.receiver();
+    for _ in 0..2 {
+        let spec = spec(&root, &[]);
+        let key = spec.key.clone();
+        manager.ensure(spec);
+        wait_for(&mut manager, &receiver, "Ready", |event| {
+            matches!(event, ServerEvent::Ready { .. })
+        });
+        manager.stop_key(&key);
+        wait_for(&mut manager, &receiver, "Stopped", |event| {
+            matches!(event, ServerEvent::Stopped { .. })
+        });
+    }
+    let me = std::process::id().to_string();
+    let zombies = || -> Vec<String> {
+        std::fs::read_dir("/proc")
+            .expect("/proc")
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter(|stat| {
+                // After the name in parentheses: state, then parent.
+                let mut rest = stat.rsplit(") ").next().unwrap_or("").split(' ');
+                rest.next() == Some("Z") && rest.next() == Some(me.as_str())
+            })
+            .collect()
+    };
+    // The other tests here have servers too, which are dead for a moment
+    // before they are collected.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !zombies().is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", zombies());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A server that is told to stop while it starts still answers that it's
+/// ready. The next file must not be opened on it.
+#[test]
+fn a_server_stopped_while_starting_stays_stopped() {
+    let root = scratch("early-stop");
+    let mut manager = LspManager::new();
+    let receiver = manager.receiver();
+    // Its last file closed, and Restart Language Server.
+    for restart in [false, true] {
+        let spec = spec(&root, &[]);
+        let key = spec.key.clone();
+        let first = manager.ensure(spec.clone());
+        if restart {
+            manager.stop_key(&key);
+        } else {
+            manager.did_close(first, "file:///a.rs");
+        }
+        assert_eq!(manager.state(first), ClientState::Stopped);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut said_ready = false;
+        loop {
+            assert!(Instant::now() < deadline, "no Stopped event");
+            let Ok(event) = receiver.try_recv() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            manager.note_event(&event);
+            assert_eq!(manager.state(first), ClientState::Stopped, "{event:?}");
+            said_ready |= matches!(event, ServerEvent::Ready { .. });
+            if matches!(event, ServerEvent::Stopped { .. }) {
+                break;
+            }
+        }
+        assert!(said_ready, "this one stopped before it could say so");
+        assert_ne!(manager.ensure(spec), first);
+        manager.stop_key(&key);
+        wait_for(&mut manager, &receiver, "Stopped", |event| {
+            matches!(event, ServerEvent::Stopped { .. })
+        });
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

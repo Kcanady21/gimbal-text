@@ -1101,8 +1101,9 @@ impl Sidebar {
         self.generations.borrow_mut().clear();
         self.expanded.borrow_mut().clear();
         self.fresh.borrow_mut().clear();
-        self.slots.borrow_mut().clear();
+        // The rows first: as they go, they look themselves up in the slots.
         self.root_store.remove_all();
+        self.slots.borrow_mut().clear();
         *self.project.borrow_mut() = root.clone();
         *self.ignorer.borrow_mut() = root
             .as_ref()
@@ -2719,12 +2720,13 @@ impl Sidebar {
 
             let weak = weak.clone();
             let path = entry.path.clone();
-            let expander = expander.clone();
+            // The expander's own handler holds the row.
+            let expander = expander.as_ref().map(|expander| expander.downgrade());
             let handler = row.connect_expanded_notify(move |row| {
                 let Some(sidebar) = weak.upgrade() else {
                     return;
                 };
-                if let Some(expander) = &expander {
+                if let Some(expander) = expander.as_ref().and_then(|expander| expander.upgrade()) {
                     expander.set_icon_name(if row.is_expanded() {
                         "pan-down-symbolic"
                     } else {
@@ -2904,7 +2906,6 @@ impl Sidebar {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
         popover.set_has_arrow(false);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
@@ -2971,7 +2972,7 @@ impl Sidebar {
         ));
 
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| popover.unparent());
+        crate::popover::hang_once(&popover, anchor);
         popover.popup();
     }
 
@@ -2986,7 +2987,6 @@ impl Sidebar {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
         popover.set_has_arrow(false);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
@@ -3054,7 +3054,7 @@ impl Sidebar {
             }
         }
         popover.set_child(Some(&menu));
-        popover.connect_closed(|popover| popover.unparent());
+        crate::popover::hang_once(&popover, anchor);
         popover.popup();
     }
 
@@ -3670,9 +3670,12 @@ fn sidebar_menu_item(
     button.set_child(Some(&row));
     button.set_hexpand(true);
     let state = ui.state().clone();
-    let popover = popover.clone();
+    let popover = popover.downgrade();
     button.connect_clicked(move |_| {
-        popover.popdown();
+        let popover = popover.upgrade();
+        if let Some(popover) = &popover {
+            popover.popdown();
+        }
         state.dispatch(Caller::Ui, invocation.clone());
     });
     button

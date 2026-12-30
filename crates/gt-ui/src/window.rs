@@ -57,6 +57,8 @@ mod code_actions;
 #[cfg(test)]
 mod cursor_tests;
 #[cfg(test)]
+mod leak_tests;
+#[cfg(test)]
 mod m4e_tests;
 mod outline;
 #[cfg(test)]
@@ -227,6 +229,7 @@ pub struct Document {
     view_ids: RefCell<Vec<u64>>,
     /// The language-server client and this file's diagnostics.
     lsp: RefCell<LspDoc>,
+    words: RefCell<Option<sourceview5::CompletionWords>>,
     revision: Cell<u64>,
     loaded_revision: Cell<u64>,
 }
@@ -273,7 +276,22 @@ pub struct Tab {
     /// GtkSourceCompletion is blocked while the trigger is Off, so even the
     /// word provider waits for `editor.complete`.
     completion_blocked: Cell<bool>,
+    /// What this view listens to that may outlive it: the document's buffer,
+    /// while another view shows it, and the scroll adjustments, which
+    /// GtkSourceView never lets go of (5.22.0).
+    listens: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
 }
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        for (object, handler) in self.listens.take() {
+            object.disconnect(handler);
+        }
+    }
+}
+
+/// By request id: the server asked, and where its answer goes.
+type Waiters<T> = RefCell<HashMap<i64, (ClientId, async_channel::Sender<T>)>>;
 
 /// A hover request waiting for its response.
 struct HoverRequest {
@@ -378,6 +396,25 @@ impl Document {
         self.lsp.borrow().uri.clone()
     }
 
+    /// The file's text is still on its way into the buffer.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading.get()
+    }
+
+    /// The word suggestions of this text, for every view of it. The text can
+    /// be registered with only one provider, so each view can't have its own.
+    fn words(&self) -> sourceview5::CompletionWords {
+        let mut slot = self.words.borrow_mut();
+        let words = slot.get_or_insert_with(|| {
+            let words = sourceview5::CompletionWords::new(Some("Words"));
+            words.set_priority(0);
+            words.set_minimum_word_size(3);
+            words.register(&self.buffer);
+            words
+        });
+        words.clone()
+    }
+
     /// The server has this document open.
     pub(crate) fn lsp_open(&self) -> bool {
         self.lsp.borrow().open
@@ -410,6 +447,7 @@ impl Document {
             admin: Cell::new(false),
             view_ids: RefCell::new(Vec::new()),
             lsp: RefCell::new(LspDoc::default()),
+            words: RefCell::new(None),
             revision: Cell::new(0),
             loaded_revision: Cell::new(0),
         })
@@ -459,6 +497,12 @@ impl Tab {
     /// The shared file this view shows.
     pub(crate) fn document(&self) -> Rc<Document> {
         self.doc.clone()
+    }
+
+    /// Keep a handler on something that may outlive this view until then.
+    fn listen(&self, to: &impl IsA<glib::Object>, handler: glib::SignalHandlerId) {
+        let to = to.clone().upcast();
+        self.listens.borrow_mut().push((to, handler));
     }
 
     /// This view's own scroller, for the preview's scroll sync.
@@ -823,8 +867,10 @@ pub struct EditorWindow {
     hover: Rc<HoverPopover>,
     signature_popover: Rc<SignaturePopover>,
     /// Completion and resolve responses waiting for their id.
-    completion_waiters: RefCell<HashMap<i64, async_channel::Sender<Option<serde_json::Value>>>>,
-    resolve_waiters: RefCell<HashMap<i64, async_channel::Sender<serde_json::Value>>>,
+    /// Requests somebody is waiting for, with the server that owes the answer:
+    /// when it goes, dropping the sender ends the wait.
+    completion_waiters: Waiters<Option<serde_json::Value>>,
+    resolve_waiters: Waiters<serde_json::Value>,
     /// The hover request whose response should be shown, if it is still
     /// current. A newer hover bumps `hover_token`.
     hover_pending: RefCell<Option<HoverRequest>>,
@@ -1047,6 +1093,7 @@ impl EditorWindow {
                 ui.shutdown_lsp_for_close();
                 ui.note_tabs_closed();
                 state.unregister_window(window);
+                ui.release_pages();
                 return glib::Propagation::Proceed;
             }
             let modified = ui.modified_tabs();
@@ -1054,6 +1101,7 @@ impl EditorWindow {
                 ui.shutdown_lsp_for_close();
                 ui.note_tabs_closed();
                 state.unregister_window(window);
+                ui.release_pages();
                 return glib::Propagation::Proceed;
             }
             // Nothing is unregistered and no waiter is told anything until
@@ -1069,6 +1117,9 @@ impl EditorWindow {
             }
             if let Some(state) = weak_state.upgrade() {
                 state.unregister_window(window);
+            }
+            if let Some(ui) = weak_ui.upgrade() {
+                ui.release_pages();
             }
         });
         let weak_state = Rc::downgrade(state);
@@ -1810,7 +1861,17 @@ impl EditorWindow {
     }
 
     pub fn focus_editor(&self) {
-        if let Some(tab) = self.current_tab() {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        // A preview alone in its pill is focused, and its file is elsewhere.
+        if !tab.pane.is_mapped()
+            && let Some(preview) = self
+                .model(|window| window.focused_tab)
+                .and_then(|id| self.preview_by_id(id))
+        {
+            preview.grab_focus();
+        } else {
             tab.focus();
         }
     }
@@ -3055,8 +3116,24 @@ impl EditorWindow {
         let Some(preview) = self.preview_by_id(id) else {
             return;
         };
-        match self.model_mut(|window| window.tab_close(id)) {
-            Some(Ok(_)) => {}
+        let closed = self.model_mut(|window| {
+            let focused = window.focused_tab;
+            // Alone in its pill, it takes the pill with it. There is always
+            // another one: a preview never outlives its document.
+            if window.group_of(id).is_some_and(|group| !group.is_split()) {
+                window.focus_tab(id)?;
+                window.group_close()?;
+            } else {
+                window.tab_close(id)?;
+            }
+            // Closing it from elsewhere leaves the focus where it was.
+            if focused != id {
+                window.focus_tab(focused)?;
+            }
+            Ok::<(), workspace::WorkspaceError>(())
+        });
+        match closed {
+            Some(Ok(())) => {}
             Some(Err(error)) => {
                 crate::log!("preview", "cannot close {}: {error}", preview.title());
                 return;
@@ -3067,7 +3144,9 @@ impl EditorWindow {
             .borrow_mut()
             .retain(|item| item.id() != id.raw());
         self.sync_order();
+        self.show_focused();
         self.refresh_body(true);
+        preview.release();
         self.header.refresh(self);
         self.update_status();
         crate::log!("preview", "closed {}", preview.title());
@@ -3275,12 +3354,32 @@ impl EditorWindow {
     }
 
     /// Show the current document's source before a command that works on it.
-    pub fn show_current_source(&self) {
-        if let Some(tab) = self.current_tab()
-            && tab.is_rendered()
-        {
+    pub fn show_current_source(self: &Rc<Self>) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        // A preview alone in its pill is focused, and its file is elsewhere.
+        let id = TabId::from_raw(tab.id);
+        if !tab.pane.is_mapped() && self.model(|window| window.focused_tab) != Some(id) {
+            self.focus_view(id);
+        }
+        if tab.is_rendered() {
             self.show_source(&tab);
             tab.focus();
+        }
+    }
+
+    /// Let go of every page of a closing window, after the session was saved
+    /// with them. Each one has a WebKit process of its own, and something
+    /// that still holds the window must not keep those as well.
+    fn release_pages(&self) {
+        for tab in self.tabs.borrow().iter() {
+            tab.pending_render.set(None);
+            self.drop_page(tab);
+        }
+        let previews = std::mem::take(&mut *self.previews.borrow_mut());
+        for preview in previews {
+            preview.release();
         }
     }
 
@@ -3290,6 +3389,7 @@ impl EditorWindow {
         let page = tab.rendered.borrow_mut().take();
         if let Some(page) = page {
             tab.pane.remove(&page.scroller());
+            page.release();
         }
     }
 
@@ -3415,11 +3515,15 @@ impl EditorWindow {
     /// the next space presses that. In the other order, `anchor` stays drawn as
     /// focused.
     pub(crate) fn pop_up(self: &Rc<Self>, popover: &gtk::Popover, anchor: &impl IsA<gtk::Widget>) {
+        // The header makes its pills again all the time. GTK crashes on a
+        // popover that hangs on one that is out of the window.
+        if !anchor.is_mapped() {
+            return;
+        }
         let before = GtkWindowExt::focus(&self.window).map(|widget| widget.downgrade());
-        popover.set_parent(anchor);
         popover.set_has_arrow(false);
         let weak = Rc::downgrade(self);
-        popover.connect_closed(move |popover| {
+        popover.connect_closed(move |_| {
             let before = before.as_ref().and_then(|before| before.upgrade());
             match before.filter(|before| before.is_mapped()) {
                 Some(before) => {
@@ -3431,8 +3535,8 @@ impl EditorWindow {
                     }
                 }
             }
-            popover.unparent();
         });
+        crate::popover::hang_once(popover, anchor);
         popover.popup();
     }
 
@@ -3481,10 +3585,13 @@ impl EditorWindow {
             row.append(&text);
             button.set_child(Some(&row));
             let weak_ui = Rc::downgrade(self);
-            let weak_popover = popover.clone();
+            let popover = popover.downgrade();
             let command = command.to_string();
             button.connect_clicked(move |_| {
-                weak_popover.popdown();
+                let popover = popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
                 let weak = weak_ui.clone();
                 let command = command.clone();
                 glib::idle_add_local_once(move || {
@@ -3607,10 +3714,13 @@ impl EditorWindow {
             row.append(&text);
             button.set_child(Some(&row));
             let weak_ui = Rc::downgrade(self);
-            let weak_popover = popover.clone();
+            let popover = popover.downgrade();
             let command = command.to_string();
             button.connect_clicked(move |_| {
-                weak_popover.popdown();
+                let popover = popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
                 let weak = weak_ui.clone();
                 let command = command.clone();
                 glib::idle_add_local_once(move || {
@@ -3645,10 +3755,13 @@ impl EditorWindow {
             text.set_hexpand(true);
             button.set_child(Some(&text));
             let weak_ui = Rc::downgrade(self);
-            let weak_popover = popover.clone();
+            let popover = popover.downgrade();
             let position = *position;
             button.connect_clicked(move |_| {
-                weak_popover.popdown();
+                let popover = popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
@@ -3685,11 +3798,14 @@ impl EditorWindow {
             text.set_hexpand(true);
             rename.set_child(Some(&text));
             let weak_ui = Rc::downgrade(self);
-            let weak_popover = popover.clone();
-            let anchor: gtk::Widget = anchor.clone();
+            let weak_popover = popover.downgrade();
+            let anchor = anchor.downgrade();
             rename.connect_clicked(move |_| {
-                weak_popover.popdown();
-                if let Some(ui) = weak_ui.upgrade() {
+                let (popover, anchor) = (weak_popover.upgrade(), anchor.upgrade());
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
+                if let (Some(ui), Some(anchor)) = (weak_ui.upgrade(), anchor) {
                     ui.rename_pill(index, &anchor);
                 }
             });
@@ -3723,10 +3839,13 @@ impl EditorWindow {
         field.append(&entry);
         popover.set_child(Some(&field));
         let weak_ui = Rc::downgrade(self);
-        let weak_popover = popover.clone();
+        let weak_popover = popover.downgrade();
         entry.connect_activate(move |entry| {
             let name = entry.text().to_string();
-            weak_popover.popdown();
+            let popover = weak_popover.upgrade();
+            if let Some(popover) = &popover {
+                popover.popdown();
+            }
             if let Some(ui) = weak_ui.upgrade() {
                 ui.focus_pill(index);
                 ui.state().dispatch(
@@ -3796,16 +3915,15 @@ impl EditorWindow {
             return;
         };
         if !group.is_split() {
-            self.close_tab(self.active.get());
+            self.close_focused_tile();
             return;
         }
         let title = group.title();
         let count = group.tabs.len();
-        let last_group = self
-            .model(|window| window.pills.len() == 1)
-            .unwrap_or(false);
         let ids: Vec<TabId> = group.tabs.clone();
         let tabs: Vec<Rc<Tab>> = ids.iter().filter_map(|id| self.tab_by_id(*id)).collect();
+        // Another pill may hold nothing but a preview of one of these.
+        let last_group = self.tabs.borrow().len() == tabs.len();
         // Only the last view of a modified document counts, so one file shown
         // in two tiles is named once.
         let mut modified: Vec<Rc<Tab>> = Vec::new();
@@ -3882,9 +4000,6 @@ impl EditorWindow {
         };
         let ids: Vec<TabId> = group.tabs.clone();
         let tabs: Vec<Rc<Tab>> = ids.iter().filter_map(|id| self.tab_by_id(*id)).collect();
-        if tabs.is_empty() {
-            return;
-        }
         // A modified document in the group must pass the M1e save check
         // first.
         let mut modified: Vec<Rc<Tab>> = Vec::new();
@@ -3920,16 +4035,25 @@ impl EditorWindow {
                 return;
             }
         };
+        self.leave_tabs(tabs);
         let ids: Vec<u64> = tabs.iter().map(|tab| tab.id).collect();
         self.tabs.borrow_mut().retain(|tab| !ids.contains(&tab.id));
-        self.previews
+        let gone: Vec<Rc<PreviewTile>> = self
+            .previews
             .borrow_mut()
-            .retain(|preview| !closed.tabs.iter().any(|id| id.raw() == preview.id()));
+            .extract_if(.., |preview| {
+                closed.tabs.iter().any(|id| id.raw() == preview.id())
+            })
+            .collect();
         let mut reported: Vec<*const Document> = Vec::new();
         for tab in tabs {
             let pointer = Rc::as_ptr(&tab.doc);
             if self.document_view_count(&tab.doc) == 0 && !reported.contains(&pointer) {
                 reported.push(pointer);
+                // A preview in another pill goes with its document.
+                if let Some(path) = tab.path.borrow().clone() {
+                    self.close_previews_for_path(&path);
+                }
                 self.close_lsp_document(&tab.doc);
                 forget_recovery(tab);
                 for id in tab.doc.view_ids.borrow_mut().drain(..) {
@@ -3940,6 +4064,9 @@ impl EditorWindow {
         self.sync_order();
         self.show_focused();
         self.refresh_body(true);
+        for preview in gone {
+            preview.release();
+        }
         self.header.refresh(self);
         self.update_status();
         self.sidebar.refresh_problems();
@@ -4541,28 +4668,33 @@ impl EditorWindow {
     }
 
     pub fn open_goto_line(self: &Rc<Self>) {
-        let Some(tab) = self.current_tab() else {
+        let Some(tab) = self.current_tab().filter(|tab| tab.view.is_mapped()) else {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(&tab.view);
         popover.set_has_arrow(true);
         let entry = gtk::Entry::new();
         entry.set_placeholder_text(Some("Line number"));
         entry.set_input_purpose(gtk::InputPurpose::Digits);
-        let buffer = tab.buffer.clone();
-        let popover_closed = popover.clone();
+        // The popover owns this entry, and the buffer has to go with its tab.
+        let buffer = tab.buffer.downgrade();
+        let weak_popover = popover.downgrade();
         entry.connect_activate(move |entry| {
-            if let Ok(line) = entry.text().trim().parse::<i32>() {
+            if let Ok(line) = entry.text().trim().parse::<i32>()
+                && let Some(buffer) = buffer.upgrade()
+            {
                 let line = line.clamp(1, buffer.line_count()) - 1;
                 if let Some(iter) = buffer.iter_at_line(line) {
                     buffer.place_cursor(&iter);
                 }
             }
-            popover_closed.popdown();
+            let popover = weak_popover.upgrade();
+            if let Some(popover) = &popover {
+                popover.popdown();
+            }
         });
         popover.set_child(Some(&entry));
-        popover.connect_closed(|popover| popover.unparent());
+        crate::popover::hang_once(&popover, &tab.view);
         popover.popup();
         entry.grab_focus();
     }
@@ -4589,6 +4721,13 @@ impl EditorWindow {
         }
     }
     pub fn close_active_discard(self: &Rc<Self>) {
+        // With a preview focused, `active` is some other document's tab.
+        if let Some(id) = self.model(|window| window.focused_tab)
+            && self.preview_by_id(id).is_some()
+        {
+            self.close_preview(id);
+            return;
+        }
         let index = self.active.get();
         self.close_tab_now(index);
     }
@@ -4624,6 +4763,7 @@ impl EditorWindow {
         let Some(tab) = self.tabs.borrow().get(index).cloned() else {
             return;
         };
+        self.leave_tabs(std::slice::from_ref(&tab));
         let id = TabId::from_raw(tab.id);
         let last_view = self.document_view_count(&tab.doc) == 1;
         if last_view && let Some(path) = tab.path.borrow().clone() {
@@ -5232,6 +5372,7 @@ impl EditorWindow {
             hover_timer: RefCell::new(None),
             hover_word: RefCell::new(None),
             completion_blocked: Cell::new(false),
+            listens: RefCell::new(Vec::new()),
         });
         doc.view_ids.borrow_mut().push(tab.id);
         {
@@ -5255,11 +5396,12 @@ impl EditorWindow {
             }
         });
         let weak = Rc::downgrade(self);
-        tab.buffer.connect_modified_changed(move |buffer| {
+        let handler = tab.buffer.connect_modified_changed(move |buffer| {
             if let Some(ui) = weak.upgrade() {
                 ui.tab_changed(buffer.is_modified());
             }
         });
+        tab.listen(&tab.buffer, handler);
 
         // M4c: the status bar's cursor count follows adds, removals, merges
         // and collapses, which don't always move the primary.
@@ -5283,7 +5425,7 @@ impl EditorWindow {
 
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
-        tab.buffer.connect_cursor_position_notify(move |_| {
+        let handler = tab.buffer.connect_cursor_position_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.update_status();
                 if weak_tab
@@ -5295,15 +5437,17 @@ impl EditorWindow {
                 ui.state.schedule_session_save();
             }
         });
+        tab.listen(&tab.buffer, handler);
 
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
-        tab.buffer.connect_changed(move |_| {
+        let handler = tab.buffer.connect_changed(move |_| {
             let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
                 return;
             };
             ui.schedule_recovery(&tab);
         });
+        tab.listen(&tab.buffer, handler);
 
         // One pair of edit signals per document, however many tiles show it.
         // They are emitted before GTK changes the text, so their iterators name
@@ -5442,17 +5586,21 @@ impl EditorWindow {
             });
         });
         let weak = Rc::downgrade(self);
-        tab.scroller.vadjustment().connect_value_changed(move |_| {
+        let adjustment = tab.scroller.vadjustment();
+        let handler = adjustment.connect_value_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.state.schedule_session_save();
             }
         });
+        tab.listen(&adjustment, handler);
         let weak = Rc::downgrade(self);
-        tab.scroller.hadjustment().connect_value_changed(move |_| {
+        let adjustment = tab.scroller.hadjustment();
+        let handler = adjustment.connect_value_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.state.schedule_session_save();
             }
         });
+        tab.listen(&adjustment, handler);
     }
 
     /// Apply every pending scroll position now that its scroller has an
@@ -6773,9 +6921,9 @@ impl EditorWindow {
                 return;
             }
             self.shown_group.set(Some(group.id));
-            let Some(tab) = self.tab_by_id(focused) else {
+            if self.tab_by_id(focused).is_none() && self.preview_by_id(focused).is_none() {
                 return;
-            };
+            }
             let old = self.split_view.borrow_mut().take();
             if let Some(old) = old {
                 let weak = Rc::downgrade(self);
@@ -6791,7 +6939,7 @@ impl EditorWindow {
                 }
                 old.release();
             }
-            self.show_single_editor(&tab);
+            self.show_single_tile(focused);
             return;
         }
 
@@ -6849,29 +6997,42 @@ impl EditorWindow {
             .borrow()
             .as_ref()
             .is_some_and(|shown| Rc::ptr_eq(shown, view));
-        if is_current && let Some(tab) = self.tab_by_id(id) {
-            self.show_single_editor(&tab);
+        if is_current {
+            self.show_single_tile(id);
         }
     }
 
-    fn show_single_editor(&self, tab: &Tab) {
+    /// Give the whole body to one tile: an editor, or a preview that is alone
+    /// in its pill.
+    fn show_single_tile(&self, id: TabId) {
+        let tab = self.tab_by_id(id);
+        let preview = self.preview_by_id(id);
+        let body: gtk::Widget = match (&tab, &preview) {
+            (Some(tab), _) => tab.pane.clone().upcast(),
+            (None, Some(preview)) => preview.scroller().upcast(),
+            (None, None) => return,
+        };
         if let Some(old) = self.dissolving_split.borrow_mut().take() {
             old.release();
         }
         if self
             .editor_area
             .first_child()
-            .is_some_and(|child| child == tab.pane)
+            .is_some_and(|child| child == body)
         {
             return;
         }
         while let Some(child) = self.editor_area.first_child() {
             self.editor_area.remove(&child);
         }
-        tab.pane.set_hexpand(true);
-        tab.pane.set_vexpand(true);
-        self.editor_area.append(&tab.pane);
-        tab.focus();
+        body.set_hexpand(true);
+        body.set_vexpand(true);
+        self.editor_area.append(&body);
+        if let Some(tab) = tab {
+            tab.focus();
+        } else if let Some(preview) = preview {
+            preview.grab_focus();
+        }
     }
 
     // ----- sessions ------------------------------------------------------
@@ -7463,7 +7624,7 @@ impl EditorWindow {
         // changes, so the cursor is still where the call is.
         let weak = Rc::downgrade(self);
         let weak_tab = Rc::downgrade(tab);
-        tab.buffer.connect_insert_text(move |_, _, text| {
+        let handler = tab.buffer.connect_insert_text(move |_, _, text| {
             let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
                 return;
             };
@@ -7473,31 +7634,35 @@ impl EditorWindow {
                 ui.signature_typed(&tab, ch);
             }
         });
+        tab.listen(&tab.buffer, handler);
 
         // Typing and scrolling close the hover popover.
         let weak = Rc::downgrade(self);
-        tab.buffer.connect_changed(move |_| {
+        let handler = tab.buffer.connect_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.hide_hover();
             }
         });
+        tab.listen(&tab.buffer, handler);
         {
             let adjustment = tab.scroller.vadjustment();
             let weak = Rc::downgrade(self);
-            adjustment.connect_value_changed(move |_| {
+            let handler = adjustment.connect_value_changed(move |_| {
                 if let Some(ui) = weak.upgrade() {
                     ui.hide_hover();
                 }
             });
+            tab.listen(&adjustment, handler);
         }
 
         // The signature closes when the cursor leaves its call.
         let weak = Rc::downgrade(self);
-        tab.buffer.connect_cursor_position_notify(move |_| {
+        let handler = tab.buffer.connect_cursor_position_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
                 ui.signature_cursor_moved();
             }
         });
+        tab.listen(&tab.buffer, handler);
     }
 
     fn apply_word_completion(&self, tab: &Tab) {
@@ -7515,18 +7680,21 @@ impl EditorWindow {
         let wanted = tab.view.is_editable() && self.state.config().word_completion;
         let current = tab.words_provider.borrow().clone();
         if wanted && current.is_none() {
-            let words = sourceview5::CompletionWords::new(Some("Words"));
-            words.set_priority(0);
-            words.set_minimum_word_size(3);
-            words.register(&tab.buffer);
+            let words = tab.doc.words();
             tab.view.completion().add_provider(&words);
             *tab.words_provider.borrow_mut() = Some(words);
         } else if !wanted {
             if let Some(words) = current {
                 tab.view.completion().remove_provider(&words);
-                words.unregister(&tab.buffer);
             }
             *tab.words_provider.borrow_mut() = None;
+            // The last view that lets go of the words ends their scan.
+            let used = self.tabs.borrow().iter().any(|other| {
+                Rc::ptr_eq(&other.doc, &tab.doc) && other.words_provider.borrow().is_some()
+            });
+            if !used && let Some(words) = tab.doc.words.take() {
+                words.unregister(&tab.buffer);
+            }
         }
     }
 
@@ -7613,14 +7781,16 @@ impl EditorWindow {
         &self,
         client: ClientId,
         params: serde_json::Value,
-    ) -> Option<(i64, async_channel::Receiver<Option<serde_json::Value>>)> {
+    ) -> Option<(i64, completion::CompletionAnswer)> {
         let (sender, receiver) = async_channel::unbounded();
         let id = self
             .state
             .lsp
             .borrow_mut()
             .request(client, "textDocument/completion", params)?;
-        self.completion_waiters.borrow_mut().insert(id, sender);
+        self.completion_waiters
+            .borrow_mut()
+            .insert(id, (client, sender));
         Some((id, receiver))
     }
 
@@ -7635,13 +7805,40 @@ impl EditorWindow {
             .lsp
             .borrow_mut()
             .request(client, "completionItem/resolve", item)?;
-        self.resolve_waiters.borrow_mut().insert(id, sender);
+        self.resolve_waiters
+            .borrow_mut()
+            .insert(id, (client, sender));
         Some(receiver)
     }
 
     pub(crate) fn cancel_request(&self, client: ClientId, id: i64) {
         self.completion_waiters.borrow_mut().remove(&id);
         self.state.lsp.borrow().cancel_request(client, id);
+    }
+
+    /// A closed tab's suggestions are no use any more, and the wait for them
+    /// holds its editor.
+    fn cancel_completion(&self, tab: &Tab) {
+        let last = tab
+            .completion_provider
+            .borrow()
+            .as_ref()
+            .and_then(|provider| provider.last_request());
+        if let Some((client, id)) = last
+            && self.completion_waiters.borrow().contains_key(&id)
+        {
+            self.cancel_request(client, id);
+        }
+    }
+
+    /// `client`'s process ended, and its answers with it.
+    fn end_waits(&self, client: ClientId) {
+        self.completion_waiters
+            .borrow_mut()
+            .retain(|_, (owner, _)| *owner != client);
+        self.resolve_waiters
+            .borrow_mut()
+            .retain(|_, (owner, _)| *owner != client);
     }
 
     /// A response to one of M3b's requests. Called for every window by
@@ -7656,11 +7853,11 @@ impl EditorWindow {
         if self.code_response(client, id, result.as_ref(), error.as_ref()) {
             return;
         }
-        if let Some(sender) = self.completion_waiters.borrow_mut().remove(&id) {
+        if let Some((_, sender)) = self.completion_waiters.borrow_mut().remove(&id) {
             let _ = sender.try_send(if error.is_some() { None } else { result });
             return;
         }
-        if let Some(sender) = self.resolve_waiters.borrow_mut().remove(&id) {
+        if let Some((_, sender)) = self.resolve_waiters.borrow_mut().remove(&id) {
             if let Some(result) = result {
                 let _ = sender.try_send(result);
             }
@@ -8015,6 +8212,9 @@ impl EditorWindow {
             &buffer.iter_at_offset(end),
         );
         self.hover.show(tab.view.upcast_ref(), rect, &markup);
+        if !self.hover.is_visible() {
+            return;
+        }
         doc.lsp.borrow_mut().hovering.set(true);
         crate::log!(
             "hover",
@@ -8035,6 +8235,16 @@ impl EditorWindow {
         }
         for doc in self.unique_documents() {
             doc.lsp.borrow_mut().hovering.set(false);
+        }
+    }
+
+    /// Close what hangs over one of `tabs`, and stop waiting for answers that
+    /// would show there. Call it before the tabs go.
+    fn leave_tabs(self: &Rc<Self>, tabs: &[Rc<Tab>]) {
+        self.hide_hover();
+        self.hide_signature();
+        for tab in tabs {
+            self.cancel_completion(tab);
         }
     }
 
@@ -8361,7 +8571,11 @@ impl EditorWindow {
     /// Resolve this document's server, start it if needed, and record the key.
     /// Called after a load and whenever the project or a setting changes.
     fn attach_lsp(self: &Rc<Self>, doc: &Rc<Document>) {
+        let problems = !doc.lsp.borrow().diagnostics.is_empty();
         self.attach_lsp_document(doc);
+        if problems && doc.lsp.borrow().diagnostics.is_empty() {
+            self.sidebar.refresh_problems();
+        }
         self.outline_sync();
     }
 
@@ -8376,6 +8590,7 @@ impl EditorWindow {
             .map(|language| language.id().to_string())
             .map(|id| id.to_string())
         else {
+            self.detach_lsp_document(doc);
             return;
         };
         let project = self.project.borrow().root().map(Path::to_path_buf);
@@ -8383,12 +8598,7 @@ impl EditorWindow {
             .state
             .lsp_server_for(&language, &path, project.as_deref())
         else {
-            let mut lsp = doc.lsp.borrow_mut();
-            lsp.key = None;
-            lsp.client = None;
-            lsp.open = false;
-            lsp.state = ClientState::Stopped;
-            lsp.server_name.clear();
+            self.detach_lsp_document(doc);
             return;
         };
         let key = ServerKey {
@@ -8410,16 +8620,38 @@ impl EditorWindow {
                     .name(client)
                     .unwrap_or("language server")
                     .to_string(),
-                manager.negotiated(client),
+                // A crashed server's answers are those of the process before.
+                manager
+                    .negotiated(client)
+                    .filter(|_| manager.state(client) == ClientState::Ready),
             )
+        };
+        // Leave the server or the name the document was under. A server that
+        // still waits for a document nobody closes is never stopped.
+        let uri = lsp::file_uri(&path);
+        let (old, was_open) = {
+            let lsp = doc.lsp.borrow();
+            (lsp.client.zip(lsp.uri.clone()), lsp.open)
+        };
+        let old_uri = match old {
+            Some((old, _)) if old != client => {
+                self.close_lsp_document(doc);
+                None
+            }
+            Some((_, old)) if was_open && old != uri => Some(old),
+            _ => None,
         };
         {
             let mut lsp = doc.lsp.borrow_mut();
-            if lsp.key.as_ref() == Some(&key) && lsp.client == Some(client) && lsp.open {
+            if lsp.key.as_ref() == Some(&key)
+                && lsp.client == Some(client)
+                && lsp.open
+                && old_uri.is_none()
+            {
                 return;
             }
             lsp.key = Some(key);
-            lsp.uri = Some(lsp::file_uri(&path));
+            lsp.uri = Some(uri);
             lsp.language = Some(language);
             lsp.client = Some(client);
             lsp.state = state;
@@ -8432,7 +8664,24 @@ impl EditorWindow {
         if let Some((sync, include_text)) = negotiated {
             self.lsp_ready_doc(doc, sync, include_text);
         }
+        // After the new name is open: a server stops with its last document.
+        if let Some(old_uri) = old_uri {
+            self.clear_lsp_diagnostics(doc);
+            self.state.lsp.borrow_mut().did_close(client, &old_uri);
+        }
         self.update_status();
+    }
+
+    /// No server serves this document any more.
+    fn detach_lsp_document(self: &Rc<Self>, doc: &Rc<Document>) {
+        self.close_lsp_document(doc);
+        let mut lsp = doc.lsp.borrow_mut();
+        lsp.key = None;
+        lsp.uri = None;
+        lsp.client = None;
+        lsp.open = false;
+        lsp.state = ClientState::Stopped;
+        lsp.server_name.clear();
     }
 
     fn lsp_ready_doc(self: &Rc<Self>, doc: &Rc<Document>, sync: SyncKind, include_text: bool) {
@@ -8519,6 +8768,8 @@ impl EditorWindow {
         );
     }
 
+    /// Take a document off its server. A second call does nothing: another
+    /// window may have the same file open there.
     fn close_lsp_document(self: &Rc<Self>, doc: &Rc<Document>) {
         let (client, uri, was_open) = {
             let mut lsp = doc.lsp.borrow_mut();
@@ -8526,7 +8777,7 @@ impl EditorWindow {
                 timer.remove();
             }
             lsp.pending.clear();
-            let client = lsp.client;
+            let client = lsp.client.take();
             let uri = lsp.uri.clone();
             let was_open = lsp.open;
             lsp.open = false;
@@ -8538,7 +8789,17 @@ impl EditorWindow {
                 "releasing {uri} from client {client} ({} open)",
                 self.state.lsp.borrow().open_count(client)
             );
-            self.state.lsp.borrow_mut().did_close(client, &uri);
+            // A server that is starting has nothing open, so to it this would
+            // look like its last document going. Others may wait for it.
+            let awaited = !was_open
+                && self.state.window_list().iter().any(|ui| {
+                    ui.unique_documents()
+                        .iter()
+                        .any(|other| other.lsp.borrow().client == Some(client))
+                });
+            if !awaited {
+                self.state.lsp.borrow_mut().did_close(client, &uri);
+            }
             if was_open {
                 crate::log_verbose!("lsp", "didClose {uri}");
             }
@@ -8658,6 +8919,8 @@ impl EditorWindow {
             }
             lsp.tooltips.insert(name, diagnostic.tooltip());
             buffer.tag_table().add(&tag);
+            // Known from here on, whatever happens below, so it goes again.
+            lsp.tags.push(tag.clone());
             let Some(start_iter) =
                 buffer.iter_at_line_offset(diagnostic.line as i32, diagnostic.start as i32)
             else {
@@ -8671,7 +8934,6 @@ impl EditorWindow {
             if start_iter.offset() != end_iter.offset() {
                 buffer.apply_tag(&tag, &start_iter, &end_iter);
             }
-            lsp.tags.push(tag);
         }
 
         // One gutter mark per line, even when a line carries several
@@ -8695,6 +8957,13 @@ impl EditorWindow {
     }
 
     pub(crate) fn handle_lsp_event(self: &Rc<Self>, event: &ServerEvent) {
+        // A server that was told to stop while it was starting still says it's
+        // ready. Its files are with the next one by then.
+        if let ServerEvent::Started { client, .. } | ServerEvent::Ready { client, .. } = event
+            && self.state.lsp.borrow().state(*client) == ClientState::Stopped
+        {
+            return;
+        }
         match event {
             ServerEvent::Started {
                 client, key, name, ..
@@ -8705,6 +8974,10 @@ impl EditorWindow {
                         lsp.client = Some(*client);
                         lsp.state = ClientState::Starting;
                         lsp.server_name = name.clone();
+                        // This process has seen no document yet, also not
+                        // one that its predecessor had. Ready opens them.
+                        lsp.open = false;
+                        lsp.pending.clear();
                     }
                 }
             }
@@ -8760,6 +9033,7 @@ impl EditorWindow {
                 gave_up,
                 ..
             } => {
+                self.end_waits(*client);
                 for doc in self.unique_documents() {
                     let mut lsp = doc.lsp.borrow_mut();
                     if lsp.key.as_ref() == Some(key) && lsp.client == Some(*client) {
@@ -8778,6 +9052,7 @@ impl EditorWindow {
                 }
             }
             ServerEvent::Stopped { client, key, .. } | ServerEvent::Failed { client, key, .. } => {
+                self.end_waits(*client);
                 for doc in self.unique_documents() {
                     let mut lsp = doc.lsp.borrow_mut();
                     if lsp.key.as_ref() == Some(key) && lsp.client == Some(*client) {
@@ -10742,7 +11017,7 @@ mod tests {
     }
 
     /// The first button under `widget` with this text or tooltip.
-    fn button(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {
+    pub(super) fn button(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {
         let mut child = widget.first_child();
         while let Some(current) = child {
             if let Some(button) = current.downcast_ref::<gtk::Button>()
@@ -10761,7 +11036,7 @@ mod tests {
 
     /// The menu that is open on `anchor`. Use it before the main loop runs
     /// again: nobody pressed a button, so the compositor soon closes it.
-    fn menu_on(anchor: &gtk::Widget) -> gtk::Popover {
+    pub(super) fn menu_on(anchor: &gtk::Widget) -> gtk::Popover {
         let mut child = anchor.first_child();
         while let Some(current) = child {
             if let Some(popover) = current.downcast_ref::<gtk::Popover>()

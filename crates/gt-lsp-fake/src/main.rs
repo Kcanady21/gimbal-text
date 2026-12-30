@@ -48,6 +48,8 @@ struct Options {
     full_sync: bool,
     flat_symbols: bool,
     no_symbols: bool,
+    /// Never answer a completion, as a server that hangs doesn't.
+    mute_completions: bool,
     symbol_delay_ms: Option<u64>,
     log: Option<File>,
 }
@@ -58,6 +60,7 @@ fn main() {
         full_sync: false,
         flat_symbols: false,
         no_symbols: false,
+        mute_completions: false,
         symbol_delay_ms: None,
         log: None,
     };
@@ -70,6 +73,7 @@ fn main() {
             "--full-sync" => options.full_sync = true,
             "--flat-symbols" => options.flat_symbols = true,
             "--no-symbols" => options.no_symbols = true,
+            "--mute-completions" => options.mute_completions = true,
             "--delay-first-symbols" => {
                 options.symbol_delay_ms = args.next().and_then(|value| value.parse().ok());
             }
@@ -178,6 +182,7 @@ fn main() {
                         publish(&mut output, &mut options, &uri, doc);
                     }
                 }
+                "textDocument/completion" if options.mute_completions => {}
                 "textDocument/completion" => {
                     let items = completion_items(&params);
                     let incomplete = completion_is_incomplete(&params, &docs);

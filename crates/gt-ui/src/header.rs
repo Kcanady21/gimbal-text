@@ -118,6 +118,8 @@ pub struct Header {
     ui_text: Cell<f64>,
     ui: RefCell<Weak<EditorWindow>>,
     wired: Cell<bool>,
+    /// On the desktop's settings, which live as long as the app.
+    layout_watch: RefCell<Option<glib::SignalHandlerId>>,
 }
 
 impl Header {
@@ -194,6 +196,7 @@ impl Header {
             ui_text: Cell::new(1.0),
             ui: RefCell::new(Weak::new()),
             wired: Cell::new(false),
+            layout_watch: RefCell::new(None),
         })
     }
 
@@ -214,9 +217,13 @@ impl Header {
         }
         *self.ui.borrow_mut() = Rc::downgrade(ui);
 
-        let header = self.clone();
-        self.menu_button
-            .connect_clicked(move |_| header.open_menu());
+        // The header owns these buttons, so they may hold it only weakly.
+        let header = Rc::downgrade(self);
+        self.menu_button.connect_clicked(move |_| {
+            if let Some(header) = header.upgrade() {
+                header.open_menu();
+            }
+        });
 
         // Debug-only Broadway hook: `GIMBAL_TEXT_TEST_OPACITY=<percent>` opens
         // the menu so its Opacity row is built; the row then sets its own
@@ -229,16 +236,16 @@ impl Header {
             });
         }
 
-        let header = self.clone();
+        let header = Rc::downgrade(self);
         self.new_tab.connect_clicked(move |_| {
-            if let Some(ui) = header.window_ui() {
+            if let Some(ui) = header.upgrade().and_then(|header| header.window_ui()) {
                 ui.state().dispatch(Caller::Ui, Invocation::new("tab.new"));
             }
         });
 
-        let header = self.clone();
+        let header = Rc::downgrade(self);
         self.render.connect_clicked(move |_| {
-            if let Some(ui) = header.window_ui() {
+            if let Some(ui) = header.upgrade().and_then(|header| header.window_ui()) {
                 ui.state()
                     .dispatch(Caller::Ui, Invocation::new("markdown.render"));
             }
@@ -424,27 +431,31 @@ impl Header {
         let right = gtk::GestureClick::new();
         right.set_button(3);
         let weak_ui = Rc::downgrade(ui);
-        let anchor = pill.clone().upcast::<gtk::Widget>();
-        right.connect_pressed(move |_, _, x, y| {
-            if let Some(ui) = weak_ui.upgrade() {
+        right.connect_pressed(move |gesture, _, x, y| {
+            if let Some(ui) = weak_ui.upgrade()
+                && let Some(anchor) = gesture.widget()
+            {
                 ui.pill_menu(index, &anchor, x, y);
             }
         });
         pill.add_controller(right);
 
         let drag = gtk::GestureDrag::new();
-        let header_begin = self.clone();
+        // The header keeps its pills, so they may hold it only weakly.
+        let header = Rc::downgrade(self);
         drag.connect_drag_begin(move |gesture, _, _| {
-            if let Some((x, y)) = pointer_pos(gesture) {
-                header_begin.drag_begin(index, x, y);
+            if let Some((x, y)) = pointer_pos(gesture)
+                && let Some(header) = header.upgrade()
+            {
+                header.drag_begin(index, x, y);
             }
         });
-        let header_update = self.clone();
+        let header = Rc::downgrade(self);
         drag.connect_drag_update(move |gesture, _, _| {
-            let Some((x, y)) = pointer_pos(gesture) else {
+            let (Some((x, y)), Some(header)) = (pointer_pos(gesture), header.upgrade()) else {
                 return;
             };
-            let Some(state) = header_update.drag.get() else {
+            let Some(state) = header.drag.get() else {
                 return;
             };
             let dx = x - state.start_x;
@@ -457,19 +468,24 @@ impl Header {
             {
                 crate::log!("drag", "claimed the sequence at dx {dx:.1}");
             }
-            header_update.drag_move(x);
+            header.drag_move(x);
         });
-        let header_end = self.clone();
+        let header = Rc::downgrade(self);
         drag.connect_drag_end(move |gesture, _, _| {
+            let Some(header) = header.upgrade() else {
+                return;
+            };
             if let Some((x, _)) = pointer_pos(gesture) {
-                header_end.drag_move(x);
+                header.drag_move(x);
             }
-            header_end.drag_end();
+            header.drag_end();
         });
-        let header_cancel = self.clone();
+        let header = Rc::downgrade(self);
         drag.connect_cancel(move |_, _| {
             crate::log!("drag", "cancel");
-            header_cancel.drag_cancel();
+            if let Some(header) = header.upgrade() {
+                header.drag_cancel();
+            }
         });
         pill.add_controller(drag);
 
@@ -516,9 +532,12 @@ impl Header {
                 48,
             )));
             let weak_ui = Rc::downgrade(ui);
-            let weak_popover = popover.clone();
+            let weak_popover = popover.downgrade();
             choose.connect_clicked(move |_| {
-                weak_popover.popdown();
+                let popover = weak_popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
@@ -535,9 +554,12 @@ impl Header {
             close.update_property(&[gtk::accessible::Property::Label("Close")]);
             close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
             let weak_ui = Rc::downgrade(ui);
-            let weak_popover = popover.clone();
+            let weak_popover = popover.downgrade();
             close.connect_clicked(move |_| {
-                weak_popover.popdown();
+                let popover = weak_popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
                 let weak = weak_ui.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
@@ -561,19 +583,20 @@ impl Header {
 
         let click = gtk::GestureClick::new();
         click.set_button(1);
-        let weak_popover = popover.clone();
-        click.connect_released(move |_, _, _, _| weak_popover.popup());
+        // The pill keeps the popover; nothing in the popover keeps the pill.
+        let shown = popover.clone();
+        click.connect_released(move |_, _, _, _| shown.popup());
         pill.add_controller(click);
 
         let key = gtk::EventControllerKey::new();
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak_popover = popover.clone();
+        let shown = popover.clone();
         key.connect_key_pressed(move |_, keyval, _, _| {
             if matches!(
                 keyval,
                 gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
             ) {
-                weak_popover.popup();
+                shown.popup();
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -581,11 +604,7 @@ impl Header {
         });
         pill.add_controller(key);
 
-        let weak_popover = popover.clone();
-        pill.connect_destroy(move |_| {
-            weak_popover.popdown();
-            weak_popover.unparent();
-        });
+        pill.connect_destroy(move |_| crate::popover::take_down(&popover));
 
         let wrapper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         wrapper.add_css_class("gl-pill-wrap");
@@ -772,11 +791,16 @@ impl Header {
         save_session.add_css_class("gl-menu-item");
         save_session.set_halign(gtk::Align::Fill);
         {
-            let ui = ui.clone();
-            let popover = popover.clone();
+            let ui = Rc::downgrade(&ui);
+            let popover = popover.downgrade();
             save_session.connect_clicked(move |_| {
-                popover.popdown();
-                crate::session_picker::prompt_save_as(ui.state(), &ui);
+                let popover = popover.upgrade();
+                if let Some(popover) = &popover {
+                    popover.popdown();
+                }
+                if let Some(ui) = ui.upgrade() {
+                    crate::session_picker::prompt_save_as(ui.state(), &ui);
+                }
             });
         }
         menu.append(&save_session);
@@ -958,14 +982,13 @@ pub(crate) fn size_row(ui: &Rc<EditorWindow>, kind: SizeKind) -> gtk::Box {
         });
     }
     let weak = Rc::downgrade(ui);
-    let value_label = value.clone();
-    value.connect_clicked(move |_| {
+    value.connect_clicked(move |value| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
         ui.state()
             .dispatch(Caller::Ui, Invocation::new(kind.reset()));
-        value_label.set_label(&size_percent(kind.value(&ui)));
+        value.set_label(&size_percent(kind.value(&ui)));
     });
     row
 }
@@ -1016,14 +1039,13 @@ pub(crate) fn gap_row(ui: &Rc<EditorWindow>) -> gtk::Box {
         });
     }
     let weak = Rc::downgrade(ui);
-    let value_label = value.clone();
-    value.connect_clicked(move |_| {
+    value.connect_clicked(move |value| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
         ui.state()
             .dispatch(Caller::Ui, Invocation::new("view.split-gap-reset"));
-        value_label.set_label(&format!("{} px", ui.state().split_gap()));
+        value.set_label(&format!("{} px", ui.state().split_gap()));
     });
     row
 }
@@ -1203,9 +1225,12 @@ impl Header {
         button.set_hexpand(true);
         button.set_tooltip_text(Some(label));
         let state = ui.state().clone();
-        let popover = popover.clone();
+        let popover = popover.downgrade();
         button.connect_clicked(move |_| {
-            popover.popdown();
+            let popover = popover.upgrade();
+            if let Some(popover) = &popover {
+                popover.popdown();
+            }
             state.dispatch(Caller::Ui, invocation.clone());
         });
         button
@@ -1286,26 +1311,32 @@ impl Header {
         kind: platform::WindowButton,
         maximized: bool,
     ) -> gtk::Button {
+        // The buttons are in the window, so they may hold it only weakly: a
+        // closed window would stay, with everything in it.
+        let window = window.downgrade();
         match kind {
             platform::WindowButton::Minimize => {
-                let window = window.clone();
                 let button = icon_button("window-minimize-symbolic", "winbtn");
                 button.set_tooltip_text(Some("Minimize"));
                 button.update_property(&[gtk::accessible::Property::Label("Minimize")]);
-                button.connect_clicked(move |_| window.minimize());
+                button.connect_clicked(move |_| {
+                    if let Some(window) = window.upgrade() {
+                        window.minimize();
+                    }
+                });
                 button
             }
             platform::WindowButton::Maximize => {
                 let (button, image) = self.maximize_button(maximized);
-                let window = window.clone();
                 button.connect_clicked(move |_| {
-                    platform::toggle_float(&window, platform::FloatAction::Maximize);
+                    if let Some(window) = window.upgrade() {
+                        platform::toggle_float(&window, platform::FloatAction::Maximize);
+                    }
                 });
                 self.win_maximize.borrow_mut().push((button.clone(), image));
                 button
             }
             platform::WindowButton::Float => {
-                let window = window.clone();
                 let button = icons::button(MockupIcon::Float);
                 button.add_css_class("winbtn");
                 button.add_css_class("float");
@@ -1313,19 +1344,24 @@ impl Header {
                 button.set_tooltip_text(Some("Toggle Floating"));
                 button.update_property(&[gtk::accessible::Property::Label("Toggle Floating")]);
                 button.connect_clicked(move |_| {
-                    platform::toggle_float(&window, platform::controls_here().float);
+                    if let Some(window) = window.upgrade() {
+                        platform::toggle_float(&window, platform::controls_here().float);
+                    }
                 });
                 button
             }
             platform::WindowButton::Close => {
-                let window = window.clone();
                 let button = icons::button(MockupIcon::Close);
                 button.add_css_class("winbtn");
                 button.add_css_class("close");
                 button.set_valign(gtk::Align::Center);
                 button.set_tooltip_text(Some("Close"));
                 button.update_property(&[gtk::accessible::Property::Label("Close")]);
-                button.connect_clicked(move |_| window.close());
+                button.connect_clicked(move |_| {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                });
                 button
             }
         }
@@ -1393,11 +1429,12 @@ impl Header {
         if let Some(settings) = gtk::Settings::default() {
             let header = Rc::downgrade(self);
             let weak_ui = Rc::downgrade(ui);
-            settings.connect_gtk_decoration_layout_notify(move |_| {
+            let handler = settings.connect_gtk_decoration_layout_notify(move |_| {
                 if let (Some(header), Some(ui)) = (header.upgrade(), weak_ui.upgrade()) {
                     header.rebuild_window_buttons(&ui);
                 }
             });
+            self.layout_watch.replace(Some(handler));
         }
 
         let header = Rc::downgrade(self);
@@ -1406,6 +1443,16 @@ impl Header {
                 header.sync_maximize_glyph(window.is_maximized());
             }
         });
+    }
+}
+
+impl Drop for Header {
+    fn drop(&mut self) {
+        if let Some(handler) = self.layout_watch.take()
+            && let Some(settings) = gtk::Settings::default()
+        {
+            settings.disconnect(handler);
+        }
     }
 }
 

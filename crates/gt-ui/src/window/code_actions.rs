@@ -380,7 +380,6 @@ impl EditorWindow {
         let popover = gtk::Popover::new();
         popover.add_css_class("gl-code-popover");
         popover.set_has_arrow(false);
-        popover.set_parent(&tab.view);
         let iter = tab.buffer.iter_at_offset(offset);
         let rect = tab.view.iter_location(&iter);
         let (x, y) =
@@ -402,8 +401,8 @@ impl EditorWindow {
                     ui.code.definitions.borrow_mut().clear();
                 }
             }
-            closed.unparent();
         });
+        crate::popover::hang_once(&popover, &tab.view);
         *self.code.popover.borrow_mut() = Some(popover.clone());
         popover
     }

@@ -126,6 +126,10 @@ mod imp {
         /// Whether extra cursors are allowed now (Vim mode says no). The
         /// window sets it; without it they are allowed.
         pub cursors_allowed: RefCell<Option<Box<dyn Fn() -> bool>>>,
+        /// The document's buffer and what this view listens for on it. The
+        /// buffer outlives the view while another view shows the document.
+        pub buffer: glib::WeakRef<gtk::TextBuffer>,
+        pub on_buffer: RefCell<Vec<glib::SignalHandlerId>>,
         /// Tests copy and paste through the real signals into this slot, so a
         /// test run never touches the desktop's clipboard (the UI tests run
         /// on whatever display the shell has).
@@ -144,6 +148,22 @@ mod imp {
         fn constructed(&self) {
             // GtkSourceView builds its completion here; a subclass must chain.
             self.parent_constructed();
+        }
+
+        fn dispose(&self) {
+            // Hover, signature help, Go to Line and the code menus hang on
+            // the view, and GTK's own dispose never gets past them (see
+            // `popover.rs`).
+            crate::popover::take_down_all(&*self.obj());
+            if let Some(buffer) = self.buffer.upgrade() {
+                for handler in self.on_buffer.take() {
+                    buffer.disconnect(handler);
+                }
+                for extra in self.extras.take() {
+                    buffer.delete_mark(&extra.anchor);
+                    buffer.delete_mark(&extra.head);
+                }
+            }
         }
     }
 
@@ -212,31 +232,35 @@ impl GimbalView {
     fn install(&self) {
         let buffer = self.buffer();
         let weak = self.downgrade();
-        buffer.connect_insert_text(move |buffer, location, text| {
+        let insert = buffer.connect_insert_text(move |buffer, location, text| {
             let Some(view) = weak.upgrade() else {
                 return;
             };
             view.record_insert(buffer, location, text);
         });
         let weak = self.downgrade();
-        buffer.connect_delete_range(move |buffer, start, end| {
+        let delete = buffer.connect_delete_range(move |buffer, start, end| {
             let Some(view) = weak.upgrade() else {
                 return;
             };
             view.record_delete(buffer, start, end);
         });
         let weak = self.downgrade();
-        buffer.connect_undo(move |_| {
+        let undo = buffer.connect_undo(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.collapse_cursors();
             }
         });
         let weak = self.downgrade();
-        buffer.connect_redo(move |_| {
+        let redo = buffer.connect_redo(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.collapse_cursors();
             }
         });
+        self.imp().buffer.set(Some(buffer.upcast_ref()));
+        self.imp()
+            .on_buffer
+            .replace(vec![insert, delete, undo, redo]);
 
         // M4c: every movement key reaches GtkTextView's `move-cursor`
         // keybinding signal (`gtk-4.22.4/gtk/gtktextview.c:1262`), with Shift
