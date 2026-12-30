@@ -1216,6 +1216,9 @@ in {
         let elapsed = started.elapsed();
         assert_eq!(symbols[0].children.len(), 10_000);
         eprintln!("10,000 Nix assignments: {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+        // 50 ms is the budget for the build people run. An unoptimised build takes
+        // about four times as long: up to 70 ms on a laptop in a full test run.
+        let budget = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 50 });
+        assert!(elapsed < budget, "{elapsed:?}");
     }
 }
