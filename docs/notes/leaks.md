@@ -49,7 +49,7 @@ An **open** page can still grow to several hundred MB when it's resized. That's 
 - **On the test display a page sometimes stays empty** after its tile was rebuilt or a tab was switched, in 0.1.5 and now alike, at the same steps. Not looked into. If it's ever seen on a real desktop, it's a fault of its own.
 
 ## Found by the review, not part of this
-These are older faults, not leaks, and none is fixed. The first two were tried on the released code **[observed]**, the others are **[read]**:
+These are older faults, not leaks. The first two were tried on the released code **[observed]**, the others are **[read]**. The first three are fixed since, see `closing-and-recovery.md`, which also has the list of what is still open:
 1. **Crash:** type in a file that's open in two tiles, close the tile you typed in within 2 seconds, wait, and type on in the other. The app aborts (`schedule_recovery` keeps a dead timer).
 2. **Unsaved text without a question:** Ctrl+W on the only tab while Settings is open closes Settings, not the window, but marks the window as closing. From then on ✕ closes it without asking. The text is still in the recovery copy.
 3. **Sessions stop being saved** after switching the session, choosing Save All and then cancelling the file dialog.

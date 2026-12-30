@@ -53,6 +53,8 @@ use lsp_types::{CompletionItem, Position, Range, SignatureHelp};
 
 #[cfg(test)]
 mod block_tests;
+#[cfg(test)]
+mod close_tests;
 mod code_actions;
 #[cfg(test)]
 mod cursor_tests;
@@ -415,6 +417,29 @@ impl Document {
         words.clone()
     }
 
+    fn encoding_name(&self) -> String {
+        self.encoding
+            .borrow()
+            .as_ref()
+            .map(|encoding| encoding.charset().to_string())
+            .unwrap_or_else(|| "UTF-8".to_string())
+    }
+
+    fn newline_ending(&self) -> LineEnding {
+        match self.newline.get() {
+            sourceview5::NewlineType::Lf => LineEnding::Lf,
+            sourceview5::NewlineType::CrLf => LineEnding::CrLf,
+            sourceview5::NewlineType::Cr => LineEnding::Cr,
+            _ => LineEnding::Lf,
+        }
+    }
+
+    fn cursor_place(&self) -> (i32, i32) {
+        let offset = self.buffer.cursor_position();
+        let iter = self.buffer.iter_at_offset(offset);
+        (iter.line(), iter.line_offset())
+    }
+
     /// The server has this document open.
     pub(crate) fn lsp_open(&self) -> bool {
         self.lsp.borrow().open
@@ -603,29 +628,6 @@ impl Tab {
             .as_ref()
             .map(|language| language.name().to_string())
             .unwrap_or_else(|| "Plain Text".to_string())
-    }
-
-    fn encoding_name(&self) -> String {
-        self.encoding
-            .borrow()
-            .as_ref()
-            .map(|encoding| encoding.charset().to_string())
-            .unwrap_or_else(|| "UTF-8".to_string())
-    }
-
-    fn newline_ending(&self) -> LineEnding {
-        match self.newline.get() {
-            sourceview5::NewlineType::Lf => LineEnding::Lf,
-            sourceview5::NewlineType::CrLf => LineEnding::CrLf,
-            sourceview5::NewlineType::Cr => LineEnding::Cr,
-            _ => LineEnding::Lf,
-        }
-    }
-
-    fn cursor_place(&self) -> (i32, i32) {
-        let offset = self.buffer.cursor_position();
-        let iter = self.buffer.iter_at_offset(offset);
-        (iter.line(), iter.line_offset())
     }
 
     /// One zero-based line and column as a character offset, clamped to the
@@ -1087,17 +1089,12 @@ impl EditorWindow {
             let (Some(ui), Some(state)) = (weak_ui.upgrade(), weak_state.upgrade()) else {
                 return glib::Propagation::Proceed;
             };
-            if ui.closing.get() || state.session_ending() {
-                // The decision was made already, or the session is ending:
-                // silent, and recovery keeps the edits (M1c).
-                ui.shutdown_lsp_for_close();
-                ui.note_tabs_closed();
-                state.unregister_window(window);
-                ui.release_pages();
-                return glib::Propagation::Proceed;
-            }
+            // With the decision made already, or the session ending, it is
+            // silent, and recovery keeps the edits (M1c).
+            let decided = ui.closing.get() || state.session_ending();
             let modified = ui.modified_tabs();
-            if modified.is_empty() {
+            if decided || modified.is_empty() {
+                ui.close_dialogs();
                 ui.shutdown_lsp_for_close();
                 ui.note_tabs_closed();
                 state.unregister_window(window);
@@ -1393,8 +1390,49 @@ impl EditorWindow {
             return;
         }
         crate::log!("window", "closing the window");
-        self.shutdown_lsp_for_close();
+        // Under a dialog, `close` would only close the dialog.
+        self.close_dialogs();
         self.window.close();
+        // A window that is still here isn't closing. Marked as if it were, it
+        // would go the next time without asking about unsaved text.
+        if self.state.is_open(self) {
+            crate::log!("window", "it stays open");
+            self.closing.set(false);
+        }
+    }
+
+    /// Close what is open over this window, the topmost first. A question
+    /// among them counts as cancelled.
+    fn close_dialogs(&self) {
+        if let Some(window) = self.window.downcast_ref::<adw::ApplicationWindow>() {
+            let open: Vec<adw::Dialog> = window.dialogs().iter::<adw::Dialog>().flatten().collect();
+            for dialog in open.iter().rev() {
+                dialog.force_close();
+            }
+            return;
+        }
+        // With the desktop's title bar each dialog is a window of its own, and
+        // so is a question over it. They would stay behind.
+        let this = self.window.upcast_ref::<gtk::Window>();
+        let is_over_this = |window: &gtk::Window| {
+            let mut below = window.transient_for();
+            while let Some(window) = below {
+                if &window == this {
+                    return true;
+                }
+                below = window.transient_for();
+            }
+            false
+        };
+        let open: Vec<gtk::Window> = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Window>().ok())
+            .filter(is_over_this)
+            .collect();
+        // The newest comes first.
+        for window in open {
+            window.close();
+        }
     }
 
     /// Save the modified tabs one at a time. A failed or cancelled save simply
@@ -1406,11 +1444,11 @@ impl EditorWindow {
         after: Box<dyn FnOnce()>,
     ) {
         let weak = Rc::downgrade(self);
-        let finish: Box<dyn FnOnce()> = Box::new(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.proceed_close();
-            }
-            after();
+        let finish: Box<dyn FnOnce()> = Box::new(move || match weak.upgrade() {
+            // Saving takes a while, with a password even longer, and somebody
+            // may have typed on. Then it asks again.
+            Some(ui) => ui.request_close(after),
+            None => after(),
         });
         self.save_tabs_then(tabs, index, finish);
     }
@@ -1471,6 +1509,7 @@ impl EditorWindow {
         dialog.set_default_response(Some("save"));
         dialog.set_close_response("cancel");
         let weak = Rc::downgrade(self);
+        let title = title.to_string();
         dialog.choose(
             Some(&self.window),
             None::<&gio::Cancellable>,
@@ -1479,7 +1518,28 @@ impl EditorWindow {
                     return;
                 };
                 match close_answer(response.as_str()) {
-                    CloseAnswer::SaveAll => ui.save_tabs_then(modified, 0, after),
+                    CloseAnswer::SaveAll => {
+                        let tabs = modified.clone();
+                        let saved = Box::new(move || {
+                            let Some(ui) = weak.upgrade() else {
+                                return;
+                            };
+                            // Somebody typed on in one while another was saved.
+                            let left: Vec<Rc<Tab>> = modified
+                                .into_iter()
+                                .filter(|tab| tab.is_modified() && ui.index_of(tab).is_some())
+                                .collect();
+                            if left.is_empty() {
+                                after();
+                                return;
+                            }
+                            let names: Vec<String> =
+                                left.iter().map(|tab| tab.name.borrow().clone()).collect();
+                            let body = close_dialog_body(&names);
+                            ui.confirm_save_all_titled(&title, body, left, after, cancelled);
+                        });
+                        ui.save_tabs_then(tabs, 0, saved);
+                    }
                     CloseAnswer::DiscardAll => {
                         for tab in &modified {
                             forget_recovery(tab);
@@ -4747,22 +4807,19 @@ impl EditorWindow {
     }
 
     fn close_tab_now(self: &Rc<Self>, index: usize) {
-        let len = self.tabs.borrow().len();
-        if index >= len {
+        let Some(tab) = self.tabs.borrow().get(index).cloned() else {
             return;
-        }
-        if len == 1 {
+        };
+        if self.tabs.borrow().len() == 1 {
             crate::log_verbose!("tab", "closing the window for its last tab");
             // The decision to close this tab was already made (Ctrl+W's
             // dialog, Save and Close, or Discard), so the window's
             // `close-request` must not ask again. `close` still unregisters
             // the window and reports the tab closed, which wakes `--wait`.
+            forget_recovery(&tab);
             self.proceed_close();
             return;
         }
-        let Some(tab) = self.tabs.borrow().get(index).cloned() else {
-            return;
-        };
         self.leave_tabs(std::slice::from_ref(&tab));
         let id = TabId::from_raw(tab.id);
         let last_view = self.document_view_count(&tab.doc) == 1;
@@ -5396,9 +5453,10 @@ impl EditorWindow {
             }
         });
         let weak = Rc::downgrade(self);
+        let weak_tab = Rc::downgrade(tab);
         let handler = tab.buffer.connect_modified_changed(move |buffer| {
-            if let Some(ui) = weak.upgrade() {
-                ui.tab_changed(buffer.is_modified());
+            if let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) {
+                ui.document_changed(&tab.doc, buffer.is_modified());
             }
         });
         tab.listen(&tab.buffer, handler);
@@ -5445,7 +5503,7 @@ impl EditorWindow {
             let (Some(ui), Some(tab)) = (weak.upgrade(), weak_tab.upgrade()) else {
                 return;
             };
-            ui.schedule_recovery(&tab);
+            ui.schedule_recovery(&tab.doc);
         });
         tab.listen(&tab.buffer, handler);
 
@@ -6441,7 +6499,7 @@ impl EditorWindow {
         if whole {
             recovery_store().remove(&tab.recovery_id);
         } else {
-            self.schedule_recovery(tab);
+            self.schedule_recovery(&tab.doc);
         }
     }
 
@@ -6689,49 +6747,42 @@ impl EditorWindow {
 
     // ----- recovery -------------------------------------------------------
 
-    fn schedule_recovery(self: &Rc<Self>, tab: &Rc<Tab>) {
-        if tab.loading.get() || !tab.buffer.is_modified() {
+    /// Keep a copy of a changed document for a start after a crash, once
+    /// nobody has typed for 2 seconds.
+    ///
+    /// The timer's id is in the document, so the timer looks for the document.
+    /// It used to look for the tile that was typed in. With that tile closed
+    /// there was no copy, and its spent id made the next edit panic.
+    fn schedule_recovery(&self, doc: &Rc<Document>) {
+        // Whether the text differs from the file is asked when the time is up.
+        // For the first change since a save, GTK says so only after this.
+        if doc.loading.get() {
             return;
         }
-        let Some(store) = recovery_store_opt() else {
-            return;
-        };
-        if let Some(source) = tab.snapshot.borrow_mut().take() {
+        if let Some(source) = doc.snapshot.borrow_mut().take() {
             source.remove();
         }
-        let weak = Rc::downgrade(tab);
-        let id = tab.recovery_id.clone();
+        let weak = Rc::downgrade(doc);
         let source = glib::timeout_add_local_once(Duration::from_secs(2), move || {
-            let Some(tab) = weak.upgrade() else {
-                return;
-            };
-            // The source has fired: clear its slot before doing any work, so a
-            // later edit's `schedule_recovery` does not try to remove it.
-            *tab.snapshot.borrow_mut() = None;
-            if !tab.buffer.is_modified() {
-                store.remove(&id);
-                return;
-            }
-            let text = tab
-                .buffer
-                .text(&tab.buffer.start_iter(), &tab.buffer.end_iter(), true)
-                .to_string();
-            let (line, column) = tab.cursor_place();
-            let meta = Meta {
-                path: tab.path.borrow().clone(),
-                encoding: Some(tab.encoding_name()),
-                newline: Some(tab.newline_ending().as_config().to_string()),
-                implicit_trailing_newline: Some(tab.buffer.is_implicit_trailing_newline()),
-                cursor_line: i64::from(line),
-                cursor_column: i64::from(column),
-                saved_at: recovery::now_seconds(),
-                disk: tab.disk_stamp.get().and_then(DiskStamp::on_disk),
-            };
-            if let Err(error) = store.save(&id, &text, &meta) {
-                crate::log!("recovery", "cannot write {id}: {error}");
+            if let Some(doc) = weak.upgrade() {
+                // The source has fired: clear its slot before doing any work,
+                // so a later edit does not try to remove it.
+                *doc.snapshot.borrow_mut() = None;
+                write_recovery(&doc);
             }
         });
-        *tab.snapshot.borrow_mut() = Some(source);
+        *doc.snapshot.borrow_mut() = Some(source);
+    }
+
+    /// The session is ending, and nobody is asked. Write the copies that were
+    /// still waiting for a pause in the typing.
+    pub(crate) fn keep_copies(&self) {
+        for doc in self.unique_documents() {
+            if let Some(source) = doc.snapshot.borrow_mut().take() {
+                source.remove();
+                write_recovery(&doc);
+            }
+        }
     }
 
     pub(crate) fn open_recovered(self: &Rc<Self>, recovered: Recovered) {
@@ -9301,12 +9352,11 @@ impl EditorWindow {
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    fn tab_changed(self: &Rc<Self>, modified: bool) {
-        if let Some(tab) = self.current_tab()
-            && !tab.loading.get()
-            && !modified
-        {
-            recovery_store().remove(&tab.recovery_id);
+    /// `doc` differs from its file now, or no longer does. Then its recovery
+    /// copy goes, and only its own: another file may show meanwhile.
+    fn document_changed(self: &Rc<Self>, doc: &Rc<Document>, modified: bool) {
+        if !doc.loading.get() && !modified {
+            recovery_store().remove(&doc.recovery_id);
         }
         self.header.refresh(self);
         self.update_title();
@@ -9396,8 +9446,45 @@ fn recovery_store() -> recovery::Store {
         .unwrap_or_else(|| recovery::Store::new(std::env::temp_dir().join("gimbal-text-recovery")))
 }
 
-fn recovery_store_opt() -> Option<recovery::Store> {
+/// The app's own store. A test gets one of its own, or its text would turn up
+/// in the real app at the next start.
+pub(crate) fn recovery_store_opt() -> Option<recovery::Store> {
+    if cfg!(test) {
+        let name = format!("gimbal-text-recovery-{}", std::process::id());
+        return Some(recovery::Store::new(std::env::temp_dir().join(name)));
+    }
     recovery::Store::default_store()
+}
+
+/// Write the copy of a document that differs from its file, or remove the
+/// copy of one that no longer does.
+fn write_recovery(doc: &Document) {
+    let Some(store) = recovery_store_opt() else {
+        return;
+    };
+    let id = &doc.recovery_id;
+    if !doc.buffer.is_modified() {
+        store.remove(id);
+        return;
+    }
+    let text = doc
+        .buffer
+        .text(&doc.buffer.start_iter(), &doc.buffer.end_iter(), true)
+        .to_string();
+    let (line, column) = doc.cursor_place();
+    let meta = Meta {
+        path: doc.path.borrow().clone(),
+        encoding: Some(doc.encoding_name()),
+        newline: Some(doc.newline_ending().as_config().to_string()),
+        implicit_trailing_newline: Some(doc.buffer.is_implicit_trailing_newline()),
+        cursor_line: i64::from(line),
+        cursor_column: i64::from(column),
+        saved_at: recovery::now_seconds(),
+        disk: doc.disk_stamp.get().and_then(DiskStamp::on_disk),
+    };
+    if let Err(error) = store.save(id, &text, &meta) {
+        crate::log!("recovery", "cannot write {id}: {error}");
+    }
 }
 
 /// A tab is being discarded: drop its pending snapshot and the one on disk, so

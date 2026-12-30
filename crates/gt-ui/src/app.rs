@@ -122,7 +122,7 @@ impl State {
             crate::log!("desktop-keys", "{warning}");
         }
         let look = Look::new(&config);
-        let recovered = gt_core::recovery::Store::default_store()
+        let recovered = crate::window::recovery_store_opt()
             .map(|store| store.scan())
             .unwrap_or_default();
         if !recovered.is_empty() {
@@ -191,6 +191,9 @@ impl State {
                 // Logout: save silently, then let the windows close without a
                 // prompt; recovery keeps the edits, as M1e decided.
                 state.save_session_now();
+                for window in state.window_list() {
+                    window.keep_copies();
+                }
                 state.session_ending.set(true);
                 crate::log!(
                     "session",
@@ -821,8 +824,6 @@ impl State {
             self.ensure_started(true);
             return;
         }
-        self.save_session_now();
-        self.session_switching.set(true);
         let windows = self.window_list();
         self.check_windows_for_switch(windows, 0, name.to_string());
     }
@@ -839,9 +840,13 @@ impl State {
         }
         let state = self.clone();
         let window = windows[index].clone();
+        // Closed while another window was asking. Nobody could answer it.
+        if !self.is_open(&window) {
+            self.check_windows_for_switch(windows, index + 1, name);
+            return;
+        }
         window.session_check(Box::new(move |ok| {
             if !ok {
-                state.session_switching.set(false);
                 crate::log!("session", "switch to {name} cancelled");
                 return;
             }
@@ -850,6 +855,11 @@ impl State {
     }
 
     fn finish_session_switch(self: &Rc<Self>, windows: Vec<Rc<EditorWindow>>, name: String) {
+        // The old session as it is after the questions. It mustn't lose its
+        // windows as they close, so from here on nothing is saved. Not before:
+        // a question that is never answered would stop the saving for good.
+        self.save_session_now();
+        self.session_switching.set(true);
         for window in windows {
             window.finish_session_switch();
         }
@@ -1657,7 +1667,13 @@ impl State {
         window.request_close(Box::new(move || state.quit_windows(windows, index + 1)));
     }
 
-    fn is_open(&self, window: &Rc<EditorWindow>) -> bool {
+    /// Nothing is saved to a session now.
+    #[cfg(test)]
+    pub(crate) fn session_is_held(&self) -> bool {
+        self.session_switching.get()
+    }
+
+    pub(crate) fn is_open(&self, window: &Rc<EditorWindow>) -> bool {
         self.windows
             .borrow()
             .iter()

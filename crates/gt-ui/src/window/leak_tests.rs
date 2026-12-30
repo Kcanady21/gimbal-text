@@ -21,7 +21,7 @@ fn frees<T: IsA<glib::Object>>(weak: &glib::WeakRef<T>) {
 }
 
 /// Let the main loop run for a while.
-fn rest(milliseconds: u64) {
+pub(super) fn rest(milliseconds: u64) {
     let until = std::time::Instant::now() + Duration::from_millis(milliseconds);
     settle(|| std::time::Instant::now() > until);
 }
