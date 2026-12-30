@@ -127,27 +127,31 @@ fn initialize_open_diagnostics_incremental_sync_and_shutdown() {
         TextEdit::new(2, 0, 2, 0, "😀 done\n"),
     ];
     manager.did_change_incremental(id, uri, 2, &edits);
-    wait_for(
+    // Its copy comes on stderr and its report on stdout, through a thread
+    // each. Either can be first.
+    let mut copied = false;
+    let mut report = None;
+    let event = wait_for(
         &mut manager,
         &receiver,
-        "the fake's document copy",
+        "the fake's document copy and diagnostics version 2",
         |event| {
-            matches!(event, ServerEvent::Stderr { line, .. }
-            if line.contains("fake: doc")
-                && line.contains("v2")
-                && line.contains("café OK")
-                && line.contains("😀 done"))
+            match event {
+                ServerEvent::Stderr { line, .. } => {
+                    copied |= line.contains("fake: doc")
+                        && line.contains("v2")
+                        && line.contains("café OK")
+                        && line.contains("😀 done");
+                }
+                ServerEvent::Diagnostics {
+                    version: Some(2), ..
+                } => report = Some(event.clone()),
+                _ => {}
+            }
+            copied && report.is_some()
         },
     );
-    let event = wait_for(&mut manager, &receiver, "diagnostics version 2", |event| {
-        matches!(
-            event,
-            ServerEvent::Diagnostics {
-                version: Some(2),
-                ..
-            }
-        )
-    });
+    let event = report.unwrap_or(event);
     let ServerEvent::Diagnostics { diagnostics, .. } = event else {
         unreachable!()
     };
